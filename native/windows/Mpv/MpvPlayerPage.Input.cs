@@ -297,6 +297,7 @@ internal sealed partial class MpvPlayerPage
     private void ToggleMini()
     {
         if (_mini) { LeaveMini(); return; }
+        if (_error.Visibility == Visibility.Visible || _still is not null) return;
         _menu.CloseAll();
         ClosePanel();
         _adjuster?.Finish();
@@ -307,6 +308,7 @@ internal sealed partial class MpvPlayerPage
         var maximized = presenter.State == OverlappedPresenterState.Maximized;
         if (maximized) presenter.Restore();
         _before = (new(window.Position.X, window.Position.Y, window.Size.Width, window.Size.Height), maximized, wasFull);
+        _info.Visibility = Visibility.Collapsed;
         _mini = true;
         presenter.SetBorderAndTitleBar(true, false);
         presenter.IsAlwaysOnTop = true;
@@ -334,7 +336,8 @@ internal sealed partial class MpvPlayerPage
 
     private void ShowMini(bool on)
     {
-        _miniTitle.Text = _title.Text;
+        _miniPress = null;
+        if (!on) _miniHover = false;
         _miniOverlay.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         _osd.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
         _hit.IsHitTestVisible = !on;

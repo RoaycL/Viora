@@ -1022,6 +1022,7 @@ impl EmbyClient {
         ]);
         query.extend(Self::image_query());
         let mut items = Vec::new();
+        let mut bytes = 0;
         let mut seen = HashSet::new();
         let favorites = query
             .iter()
@@ -1060,6 +1061,9 @@ impl EmbyClient {
                 Error::InvalidResponse(_) => invalid("malformed_page"),
                 other => other,
             })?;
+            if page.start_index.is_some_and(|start| start != offset) {
+                return Err(invalid("wrong_offset"));
+            }
             let rows = page.items.ok_or_else(|| invalid("missing_items"))?;
             let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
             let next = match total {
@@ -1089,10 +1093,16 @@ impl EmbyClient {
                 None => return Err(invalid("missing_total")),
             };
             for row in rows {
+                match row.kind.as_deref() {
+                    Some("Movie" | "Series") => {}
+                    None | Some("") => return Err(invalid("missing_type")),
+                    _ => return Err(invalid("unexpected_media_type")),
+                }
                 let item = parse_item(row).ok_or_else(|| invalid("missing_id"))?;
                 if !seen.insert(item.id.clone()) {
                     return Err(invalid("duplicate_id"));
                 }
+                item.charge_catalog(&mut bytes)?;
                 items.push(item);
             }
             let Some(start) = next else { return Ok(items) };
@@ -1299,6 +1309,7 @@ struct RawUser {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct RawPage<T> {
+    start_index: Option<i32>,
     items: Option<Vec<T>>,
     total_record_count: Option<i32>,
 }

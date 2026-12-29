@@ -126,7 +126,13 @@ impl Bif {
                 if time == u32::MAX {
                     return None;
                 }
-                times.push(i64::from(time) * unit);
+                let ms = i64::from(time).checked_mul(unit)?;
+                // partition_point needs a nondecreasing timeline. Keep equal
+                // timestamps: the last frame at that time wins.
+                if times.last().is_some_and(|last| *last > ms) {
+                    return None;
+                }
+                times.push(ms);
             }
         }
         Some(Self {
@@ -247,6 +253,19 @@ mod tests {
         let half = Bif::parse(bif(500, &[(0, b"a"), (3, b"b")])).unwrap();
         assert_eq!(half.index(1_499), 0);
         assert_eq!(half.index(1_500), 1);
+    }
+
+    #[test]
+    fn bif_seeks_require_ordered_representable_timestamps() {
+        let unsorted = bif(1000, &[(0, b"a"), (20, b"b"), (10, b"c")]);
+        assert!(Bif::parse(unsorted).is_none());
+        let boundary = 1u32 << 31;
+        assert!(Bif::parse(bif(u32::MAX, &[(boundary + 1, b"a")])).is_none());
+        let valid = bif(u32::MAX, &[(0, b"a"), (boundary, b"b"), (boundary, b"c")]);
+        let b = Bif::parse(valid).unwrap();
+        let at = i64::from(boundary) * i64::from(u32::MAX);
+        assert_eq!(b.index(at - 1), 0);
+        assert_eq!(b.index(at), 2);
     }
 
     #[test]

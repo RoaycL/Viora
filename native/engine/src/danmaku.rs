@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -21,7 +22,7 @@ use url::Url;
 use crate::error::check_status;
 use crate::log::{emit, Level};
 use crate::models::{ItemKind, MediaItem};
-use crate::store::Store;
+use crate::store::{storage, Store};
 use crate::Error;
 
 const BUILTIN_SERVER: &str = "https://api.dandanplay.net";
@@ -31,6 +32,8 @@ const BUILTIN_APP_SECRET: Option<&str> = option_env!("VIORA_DANDANPLAY_APP_SECRE
 /// A popular episode has 10–20k comments, a few MB.
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const RAW_CACHE: usize = 4;
+// Keep small episodes for filter changes. Never retain four giant responses.
+const RAW_EPISODE_BYTES: usize = 8 * 1024 * 1024;
 const CHOICES_KEY: &str = "danmaku.choices.v1";
 const CHOICES_MAX: usize = 300;
 
@@ -249,12 +252,12 @@ pub fn dandanplay_signature(
 }
 
 /// One request; `what` names the endpoint (never the server's token path).
-async fn call(
+async fn fetch(
     server: &str,
     endpoint: &str,
     query: &[(&str, &str)],
     body: Option<Value>,
-) -> Result<Value, Error> {
+) -> Result<(String, Vec<u8>), Error> {
     let mut url = url_of(server, endpoint)?;
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
@@ -299,19 +302,39 @@ async fn call(
         &format!("{what} [{host}] -> {status} ({ms} ms)"),
     );
     check_status(status).map_err(|e| e.context(&format!("{what} -> HTTP {status}")))?;
-    let mut bytes = Vec::new();
+    let too_large = || {
+        emit(Level::Warn, &format!("operation=danmaku stage=download outcome=failed reason=body_too_large max={MAX_BODY}"));
+        Error::InvalidResponse(format!(
+            "{what}: 弹幕服务单次返回超过 64 MiB，请减少服务端合并的弹幕来源后重试 (reason=body_too_large max={MAX_BODY})"
+        ))
+    };
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BODY as u64)
+    {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(16 * 1024);
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| Error::from(e).context(&what))?
     {
-        if bytes.len() + chunk.len() > MAX_BODY {
-            return Err(Error::InvalidResponse(format!(
-                "{what}: response over {MAX_BODY} bytes"
-            )));
+        if chunk.len() > MAX_BODY - bytes.len() {
+            return Err(too_large());
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok((what, bytes))
+}
+
+async fn call(
+    server: &str,
+    endpoint: &str,
+    query: &[(&str, &str)],
+    body: Option<Value>,
+) -> Result<Value, Error> {
+    let (what, bytes) = fetch(server, endpoint, query, body).await?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Error::InvalidResponse(format!("{what}: body is not JSON")))?;
     if !value.is_object() {
@@ -326,6 +349,13 @@ async fn call(
         return Err(Error::ServerError(format!("{what}: {message}")));
     }
     Ok(value)
+}
+
+fn list<'a>(v: &'a Value, field: &str) -> Result<&'a [Value], Error> {
+    v[field]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| Error::InvalidResponse(format!("danmaku: expected array '{field}'")))
 }
 
 fn int(v: &Value) -> Option<i64> {
@@ -378,9 +408,8 @@ fn episode_of(server: &str, j: &Value) -> DanmakuEpisode {
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn danmaku_test(server: String) -> Result<(), Error> {
     let server = danmaku_normalize_server(server);
-    call(&server, "/api/v2/search/anime", &[("keyword", "")], None)
-        .await
-        .map(|_| ())
+    let j = call(&server, "/api/v2/search/anime", &[("keyword", "")], None).await?;
+    list(&j, "animes").map(drop)
 }
 
 /// Searches every server at once. The user's servers come first; a
@@ -398,31 +427,39 @@ pub async fn danmaku_search(
     for (i, server) in servers.iter().cloned().enumerate() {
         let keyword = keyword.clone();
         tasks.spawn(async move {
-            let found = match call(
+            let found = call(
                 &server,
                 "/api/v2/search/anime",
                 &[("keyword", &keyword)],
                 None,
             )
             .await
-            {
-                Ok(j) => j["animes"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter(|a| a.is_object())
-                            .map(|a| anime_of(&server, a))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
+            .and_then(|j| {
+                Ok(list(&j, "animes")?
+                    .iter()
+                    .filter(|a| a.is_object())
+                    .map(|a| anime_of(&server, a))
+                    .collect())
+            });
             (i, found)
         });
     }
-    let mut results: Vec<Vec<DanmakuAnime>> = vec![Vec::new(); servers.len()];
-    while let Some(Ok((i, found))) = tasks.join_next().await {
-        results[i] = found;
+    let mut results = vec![Vec::new(); servers.len()];
+    while let Some(reply) = tasks.join_next().await {
+        match reply {
+            Ok((i, Ok(found))) => results[i] = found,
+            Ok((i, Err(e))) => emit(
+                Level::Warn,
+                &format!(
+                    "operation=danmaku_search serverIndex={i} errorCode={}",
+                    e.code()
+                ),
+            ),
+            Err(_) => emit(
+                Level::Error,
+                "operation=danmaku_search stage=join outcome=failed",
+            ),
+        }
     }
     let blocked = split_keywords(&config.search_block_words);
     merge_search(&servers, results, &keyword, season, movie, &blocked)
@@ -436,27 +473,33 @@ fn merge_search(
     movie: bool,
     blocked: &[String],
 ) -> Vec<DanmakuAnime> {
-    // A blocked result doesn't count: it must not hide the clean built-in one.
-    let own_titles: std::collections::HashSet<String> = servers
+    // Filter before claiming an ID. A blocked hit must not hide a clean
+    // response from this server or a backup.
+    let mut results = results;
+    for hits in &mut results {
+        hits.retain(|a| {
+            !a.title.trim().is_empty() && !blocked.iter().any(|w| a.title.contains(w.as_str()))
+        });
+    }
+    let own_titles: std::collections::HashSet<_> = servers
         .iter()
         .zip(&results)
         .filter(|(s, _)| !is_builtin(s))
-        .flat_map(|(_, r)| r.iter())
-        .filter(|a| !blocked.iter().any(|w| a.title.contains(w.as_str())))
-        .map(|a| same_title_key(&a.title))
+        .flat_map(|(_, hits)| hits.iter().map(|a| same_title_key(&a.title)))
         .collect();
     let mut seen = std::collections::HashSet::new();
     let mut merged = Vec::new();
     for (server, found) in servers.iter().zip(results) {
         let builtin = is_builtin(server);
         for a in found {
-            let id = format!("{}#{}", if builtin { "b" } else { "u" }, a.anime_id);
-            if seen.insert(id) && (!builtin || !own_titles.contains(&same_title_key(&a.title))) {
+            if (!builtin || !own_titles.contains(&same_title_key(&a.title)))
+                && seen.insert((builtin, a.anime_id))
+            {
                 merged.push(a);
             }
         }
     }
-    rank_animes(merged, keyword, season, movie, blocked)
+    rank_animes(merged, keyword, season, movie, &[])
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -468,15 +511,11 @@ pub async fn danmaku_episodes(anime: DanmakuAnime) -> Result<Vec<DanmakuEpisode>
         None,
     )
     .await?;
-    Ok(j["bangumi"]["episodes"]
-        .as_array()
-        .map(|eps| {
-            eps.iter()
-                .filter(|e| e.is_object())
-                .map(|e| episode_of(&anime.server, e))
-                .collect()
-        })
-        .unwrap_or_default())
+    Ok(list(&j["bangumi"], "episodes")?
+        .iter()
+        .filter(|e| e.is_object())
+        .map(|e| episode_of(&anime.server, e))
+        .collect())
 }
 
 struct Matched {
@@ -518,7 +557,14 @@ async fn auto_match(servers: &[String], file_name: &str) -> Option<Matched> {
     // slower backups as soon as all servers ahead of a match have missed.
     let mut replies: Vec<_> = (0..servers.len()).map(|_| (false, None)).collect();
     let mut next = 0;
-    while let Some(Ok((i, found))) = tasks.join_next().await {
+    while let Some(reply) = tasks.join_next().await {
+        let Ok((i, found)) = reply else {
+            emit(
+                Level::Error,
+                "operation=danmaku_match stage=join outcome=failed",
+            );
+            continue;
+        };
         replies[i] = (true, found);
         while let Some((true, reply)) = replies.get_mut(next) {
             if reply.is_some() {
@@ -548,10 +594,11 @@ pub async fn danmaku_load(
         let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
         raw.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
     };
-    let raw = match cached {
-        Some(raw) => raw,
-        None => {
-            let j = call(
+    let response = if cached.is_some() {
+        None
+    } else {
+        Some(
+            fetch(
                 &server,
                 &format!("/api/v2/comment/{episode_id}"),
                 &[
@@ -561,36 +608,50 @@ pub async fn danmaku_load(
                 ],
                 None,
             )
-            .await?;
-            let parsed = Arc::new(
-                tokio::task::spawn_blocking(move || parse_comments(&j))
-                    .await
-                    .unwrap_or_default(),
-            );
-            // A server that failed to scrape answers 0 comments: ask again next time.
-            if !parsed.is_empty() {
-                let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-                raw.retain(|(k, _)| *k != key);
-                raw.push_back((key, parsed.clone()));
-                while raw.len() > RAW_CACHE {
-                    raw.pop_front();
-                }
-            }
-            parsed
-        }
-    };
-    let comments = tokio::task::spawn_blocking(move || {
-        process_comments(
-            &raw,
-            config.convert,
-            &split_keywords(&config.block_words),
-            config.max_count,
-            config.color_mode,
-            &mut Rng::seeded(),
+            .await?,
         )
+    };
+    let (comments, parsed) = tokio::task::spawn_blocking(move || {
+        let mut rng = Rng::seeded();
+        let blocked = split_keywords(&config.block_words);
+        let mut sample = Sample::new(config.convert, &blocked, config.max_count, &mut rng);
+        let mut parsed = None;
+        if let Some((what, bytes)) = response {
+            // Account for Vec's spare capacity too. Once over budget this episode
+            // still contributes to the sample, but won't be retained after playback.
+            let mut raw = Vec::new();
+            let mut cost = 0;
+            decode_comments(&what, &bytes, |row| {
+                sample.push(&row);
+                if cost <= RAW_EPISODE_BYTES {
+                    cost += 2 * std::mem::size_of::<DanmakuComment>() + row.text.capacity();
+                    if cost <= RAW_EPISODE_BYTES {
+                        raw.push(row);
+                    } else {
+                        raw = Vec::new();
+                    }
+                }
+            })?;
+            if !raw.is_empty() {
+                parsed = Some(Arc::new(raw));
+            }
+        } else if let Some(rows) = cached {
+            for row in rows.iter() {
+                sample.push(row);
+            }
+        }
+        Ok::<_, Error>((sample.finish(config.color_mode), parsed))
     })
     .await
-    .unwrap_or_default();
+    .map_err(|_| Error::Cancelled("danmaku_load: parse worker stopped".into()))??;
+    if let Some(parsed) = parsed {
+        let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+        raw.retain(|(k, _)| *k != key);
+        raw.push_back((key, parsed));
+        while raw.len() > RAW_CACHE {
+            raw.pop_front();
+        }
+    }
     Ok(DanmakuTrack {
         comments,
         source,
@@ -739,60 +800,58 @@ async fn load_episode_of(
 
 // ---- remembered choices ---------------------------------------------------
 
-fn choices(store: &Store) -> Result<Vec<(String, DanmakuChoice)>, Error> {
-    let Some(raw) = store.setting(CHOICES_KEY.into())? else {
+fn choices(db: &rusqlite::Connection) -> Result<Vec<Value>, Error> {
+    let Some(raw) = Store::read_setting(db, CHOICES_KEY.into())? else {
         return Ok(Vec::new());
     };
-    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&raw) else {
-        return Ok(Vec::new());
-    };
-    Ok(rows
-        .iter()
-        .filter_map(|r| {
-            Some((
-                r["key"].as_str()?.to_owned(),
-                DanmakuChoice {
-                    server: r["server"].as_str().map(str::to_owned),
-                    anime_id: r["animeId"].as_i64(),
-                    anime_title: r["animeTitle"].as_str().map(str::to_owned),
-                    offset: r["offset"]
-                        .as_i64()
-                        .and_then(|n| i32::try_from(n).ok())
-                        .unwrap_or(0),
-                    shift_ms: r["shiftMs"].as_i64().unwrap_or(0),
-                },
-            ))
-        })
-        .collect())
+    serde_json::from_str(&raw)
+        .map_err(|_| Error::Storage("danmaku.choices: invalid stored list".into()))
 }
 
 #[uniffi::export]
 pub fn danmaku_choice(store: Arc<Store>, key: String) -> Result<Option<DanmakuChoice>, Error> {
-    Ok(choices(&store)?
+    Ok(choices(&store.conn())?
         .into_iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, c)| c))
+        .find(|r| r["key"].as_str() == Some(&key))
+        .map(|r| DanmakuChoice {
+            server: r["server"].as_str().map(str::to_owned),
+            anime_id: r["animeId"].as_i64(),
+            anime_title: r["animeTitle"].as_str().map(str::to_owned),
+            offset: r["offset"]
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .unwrap_or(0),
+            shift_ms: r["shiftMs"].as_i64().unwrap_or(0),
+        }))
 }
 
-/// Remembers a manual pick or time shift; the oldest go past 300.
+/// Serialize the read and write across all open connections to this DB.
 #[uniffi::export]
 pub fn danmaku_set_choice(
     store: Arc<Store>,
     key: String,
     choice: DanmakuChoice,
 ) -> Result<(), Error> {
-    let mut all = choices(&store)?;
-    all.retain(|(k, _)| *k != key);
-    all.push((key, choice));
-    let start = all.len().saturating_sub(CHOICES_MAX);
-    let rows: Vec<Value> = all[start..]
-        .iter()
-        .map(|(k, c)| {
-            json!({"key": k, "server": c.server, "animeId": c.anime_id, "animeTitle": c.anime_title,
-                   "offset": c.offset, "shiftMs": c.shift_ms})
-        })
-        .collect();
-    store.set_setting(CHOICES_KEY.into(), Some(Value::Array(rows).to_string()))
+    if key.trim().is_empty() {
+        return Err(Error::InvalidArgument(
+            "danmaku_set_choice: empty key".into(),
+        ));
+    }
+    let mut db = store.conn();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let mut rows = choices(&tx)?;
+    rows.retain(|r| r["key"].as_str() != Some(&key));
+    rows.push(json!({"key": key, "server": choice.server, "animeId": choice.anime_id,
+                     "animeTitle": choice.anime_title, "offset": choice.offset, "shiftMs": choice.shift_ms}));
+    rows.drain(..rows.len().saturating_sub(CHOICES_MAX));
+    Store::write_setting(
+        &tx,
+        CHOICES_KEY.into(),
+        Some(Value::Array(rows).to_string()),
+    )?;
+    tx.commit().map_err(storage)
 }
 
 // ---- comments: parse, filter, colour --------------------------------------
@@ -800,57 +859,140 @@ pub fn danmaku_set_choice(
 /// `/api/v2/comment` body. `p` is "time,mode,color,…"; with 8+ parts it is
 /// bilibili's "time,mode,size,color,…". Mode 4 = bottom, 5 = top, else scroll.
 pub fn parse_comments(json: &Value) -> Vec<DanmakuComment> {
-    let mut out = Vec::new();
-    for c in json["comments"]
+    let mut rows: Vec<_> = json["comments"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        if !c.is_object() {
-            continue;
-        }
-        let message = if c.get("m").is_some_and(|m| !m.is_null()) {
-            &c["m"]
-        } else {
-            &c["message"]
-        };
-        let message = text(message);
-        let message = message.trim();
-        let p = text(&c["p"]);
-        if message.is_empty() || p.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = p.split(',').collect();
-        let Some(time) = parts[0]
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|t| t.is_finite() && *t >= 0.0)
-        else {
-            continue;
-        };
-        let mode = parts
-            .get(1)
-            .and_then(|m| m.trim().parse::<i64>().ok())
-            .unwrap_or(1);
-        let color_at = if parts.len() >= 8 { 3 } else { 2 };
-        let color = parts
-            .get(color_at)
-            .and_then(|c| c.trim().parse::<i64>().ok())
-            .unwrap_or(0xFF_FFFF);
-        out.push(DanmakuComment {
-            time_ms: (time * 1000.0).round() as i64,
-            text: message.split_whitespace().collect::<Vec<_>>().join(" "),
-            mode: match mode {
-                4 => DanmakuMode::Bottom,
-                5 => DanmakuMode::Top,
-                _ => DanmakuMode::Scroll,
-            },
-            color: (color & 0xFF_FFFF) as u32,
-        });
+        .into_iter()
+        .flatten()
+        .filter_map(parse_comment)
+        .collect();
+    rows.sort_by_key(|row| row.time_ms);
+    rows
+}
+
+fn parse_comment(c: &Value) -> Option<DanmakuComment> {
+    let value = c
+        .get("m")
+        .filter(|m| !m.is_null())
+        .or_else(|| c.get("message"))?;
+    let message = text(value);
+    let mut words = message.split_whitespace();
+    let mut text = words.next()?.to_owned();
+    for word in words {
+        text.push(' ');
+        text.push_str(word);
     }
-    out.sort_by_key(|c| c.time_ms);
-    out
+    let p = c.get("p")?;
+    let number;
+    let p = if let Some(s) = p.as_str() {
+        s
+    } else {
+        number = p.to_string();
+        &number
+    };
+    let mut fields = p.split(',');
+    let time = fields
+        .next()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|t| t.is_finite() && *t >= 0.0)?;
+    let integer = |field: &str| field.trim().parse::<i64>().ok();
+    let mode = fields.next().and_then(integer).unwrap_or(1);
+    let color = fields.next();
+    let bili = fields.next();
+    let color = if fields.nth(3).is_some() { bili } else { color };
+    Some(DanmakuComment {
+        time_ms: (time * 1000.0).round() as i64,
+        text,
+        mode: match mode {
+            4 => DanmakuMode::Bottom,
+            5 => DanmakuMode::Top,
+            _ => DanmakuMode::Scroll,
+        },
+        color: (color.and_then(integer).unwrap_or(0xFF_FFFF) & 0xFF_FFFF) as u32,
+    })
+}
+
+// One JSON row at a time. Keep accepting mixed numeric/text values and either
+// message spelling without building a tree of every provider's extra fields.
+struct Comments<'a>(&'a mut dyn FnMut(DanmakuComment));
+
+impl<'de> DeserializeSeed<'de> for &mut Comments<'_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut Comments<'_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("danmaku comment array")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(row) = seq.next_element::<Value>()? {
+            if let Some(c) = parse_comment(&row) {
+                (self.0)(c)
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Visitor<'de> for Comments<'_> {
+    type Value = Result<(), Error>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("danmaku response object")
+    }
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut found, mut failed, mut message) = (false, false, Value::Null);
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "comments" if !found => {
+                    found = true;
+                    map.next_value_seed(&mut self)?;
+                }
+                "comments" => return Err(serde::de::Error::duplicate_field("comments")),
+                "success" => failed = map.next_value::<Value>()? == Value::Bool(false),
+                "errorMessage" => message = map.next_value::<Value>()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(if failed {
+            Err(Error::ServerError(
+                message
+                    .as_str()
+                    .unwrap_or("server returned an error")
+                    .into(),
+            ))
+        } else if !found {
+            Err(Error::InvalidResponse("expected array 'comments'".into()))
+        } else {
+            Ok(())
+        })
+    }
+}
+
+fn decode_comments(
+    what: &str,
+    bytes: &[u8],
+    mut row: impl FnMut(DanmakuComment),
+) -> Result<(), Error> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let invalid = |e: serde_json::Error| {
+        Error::InvalidResponse(format!(
+            "{what}: invalid comment response at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    };
+    let result = decoder
+        .deserialize_map(Comments(&mut row))
+        .map_err(invalid)?;
+    decoder.end().map_err(invalid)?;
+    result.map_err(|e| e.context(what))
 }
 
 /// Red, yellow, orange, pink, purple, light blue, light green.
@@ -915,38 +1057,80 @@ pub fn process_comments(
     color_mode: DanmakuColorMode,
     rng: &mut Rng,
 ) -> Vec<DanmakuComment> {
-    let mut list: Vec<DanmakuComment> = input
-        .iter()
-        .map(|c| {
-            let text = match convert {
-                DanmakuConvert::None => return c.clone(),
-                DanmakuConvert::T2s => fast2s::convert(&c.text),
-                DanmakuConvert::S2t => simplified_to_traditional(&c.text),
-            };
-            DanmakuComment { text, ..c.clone() }
-        })
-        .filter(|c| !block_words.iter().any(|w| c.text.contains(w.as_str())))
-        .collect();
-    let max = usize::try_from(max_count).unwrap_or(0);
-    if max > 0 && list.len() > max {
-        // Partial Fisher–Yates: the first `max` are a uniform sample.
-        for i in 0..max {
-            let j = i + rng.below(list.len() - i);
-            list.swap(i, j);
-        }
-        list.truncate(max);
-        list.sort_by_key(|c| c.time_ms);
+    let mut sample = Sample::new(convert, block_words, max_count, rng);
+    for row in input {
+        sample.push(row);
     }
-    if color_mode != DanmakuColorMode::None {
-        for c in &mut list {
-            c.color = match color_mode {
-                DanmakuColorMode::White => 0xFF_FFFF,
-                DanmakuColorMode::Partial if rng.next() & 1 == 0 => 0xFF_FFFF,
-                _ => PALETTE[rng.below(PALETTE.len())],
-            };
+    sample.finish(color_mode)
+}
+
+/// Reservoir sampling keeps a uniform selection across the whole episode
+/// without first cloning every comment. Apply blocking before counting rows.
+struct Sample<'a> {
+    convert: DanmakuConvert,
+    blocked: &'a [String],
+    limit: usize,
+    seen: usize,
+    list: Vec<DanmakuComment>,
+    rng: &'a mut Rng,
+}
+
+impl<'a> Sample<'a> {
+    fn new(
+        convert: DanmakuConvert,
+        blocked: &'a [String],
+        max_count: i32,
+        rng: &'a mut Rng,
+    ) -> Self {
+        Self {
+            convert,
+            blocked,
+            limit: usize::try_from(max_count).unwrap_or(0),
+            seen: 0,
+            list: Vec::new(),
+            rng,
         }
     }
-    list
+
+    fn push(&mut self, row: &DanmakuComment) {
+        let text = match self.convert {
+            DanmakuConvert::None => std::borrow::Cow::Borrowed(row.text.as_str()),
+            DanmakuConvert::T2s => std::borrow::Cow::Owned(fast2s::convert(&row.text)),
+            DanmakuConvert::S2t => std::borrow::Cow::Owned(simplified_to_traditional(&row.text)),
+        };
+        if self.blocked.iter().any(|w| text.contains(w.as_str())) {
+            return;
+        }
+        self.seen += 1;
+        let entry = || DanmakuComment {
+            text: text.into_owned(),
+            time_ms: row.time_ms,
+            mode: row.mode,
+            color: row.color,
+        };
+        if self.limit == 0 || self.list.len() < self.limit {
+            self.list.push(entry());
+        } else {
+            let index = self.rng.below(self.seen);
+            if index < self.limit {
+                self.list[index] = entry();
+            }
+        }
+    }
+
+    fn finish(mut self, color_mode: DanmakuColorMode) -> Vec<DanmakuComment> {
+        self.list.sort_by_key(|c| c.time_ms);
+        if color_mode != DanmakuColorMode::None {
+            for c in &mut self.list {
+                c.color = match color_mode {
+                    DanmakuColorMode::White => 0xFF_FFFF,
+                    DanmakuColorMode::Partial if self.rng.next() & 1 == 0 => 0xFF_FFFF,
+                    _ => PALETTE[self.rng.below(PALETTE.len())],
+                };
+            }
+        }
+        self.list
+    }
 }
 
 // ---- matching rules -------------------------------------------------------
@@ -1060,15 +1244,15 @@ pub fn chinese_number(s: &str) -> i64 {
                 current = 1;
             }
             if unit >= last_unit {
-                result = (result + current) * unit;
+                result = result.saturating_add(current).saturating_mul(unit);
             } else {
-                result += current * unit;
+                result = result.saturating_add(current * unit);
             }
             last_unit = unit;
             current = 0;
         }
     }
-    result + current
+    result.saturating_add(current)
 }
 
 /// Season 1 matches 「作品(2025)」; season 2 matches 「作品 第二季」 or 「作品2」.
@@ -1266,6 +1450,10 @@ mod tests {
 
     #[test]
     fn numbers_seasons_and_episodes() {
+        assert_eq!(
+            season_of_title(&format!("作品第{}季", "十".repeat(100)), "作品"),
+            None
+        );
         assert_eq!(chinese_number("十二"), 12);
         assert_eq!(chinese_number("二十"), 20);
         assert_eq!(chinese_number("叁"), 3);

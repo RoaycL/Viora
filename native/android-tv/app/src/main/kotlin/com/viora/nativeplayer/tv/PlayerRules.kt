@@ -23,10 +23,16 @@ internal data class PlayerSource(
     val serverId: String, val serverName: String, val kind: ServerKind, val item: MediaItem, val source: MediaSource,
     val accountScope: String,
 ) {
+    data class Version(val server: String, val account: String, val item: String, val source: String)
+    val version = Version(serverId, accountScope, item.id, source.id)
+
     fun sameItem(other: PlayerSource?) = other != null && serverId == other.serverId &&
         accountScope == other.accountScope && item.id == other.item.id
 
-    fun sameVersion(other: PlayerSource) = sameItem(other) && source.id == other.source.id
+    fun sameVersion(other: PlayerSource) = version == other.version
+
+    /** A refresh can omit the playing version, or return it with changed metadata. */
+    fun panelOptions(available: List<PlayerSource>) = (listOf(this) + available).distinctBy { it.version }
 
     // The aggregate index holds the parent series, while playback points at one episode.
     fun libraryCopy(copies: List<ServerItem>): ServerItem? {
@@ -142,22 +148,29 @@ internal object PlayerRules {
     fun posterLine(card: TmdbCard) = join(" · ", card.year?.toString(), score(card.rating))
         .ifEmpty { if (card.isTv) "剧集" else "电影" }
 
-    /** One card a series in 继续观看: its newest. */
-    fun oncePerTitle(items: List<ServerItem>): List<ServerItem> = items.distinctBy { (server, i) ->
+    /** Limit the cards, not the episodes. A single long series must not crowd out other titles. */
+    fun oncePerTitle(items: List<ServerItem>, limit: Int = Int.MAX_VALUE): List<ServerItem> = items.asSequence().distinctBy { (server, i) ->
         when {
-            i.kind != ItemKind.EPISODE -> i.tmdbId?.takeIf { it.isNotBlank() }?.let { i.kind to it } ?: Triple(i.kind, i.name, i.year)
-            !i.seriesName.isNullOrBlank() -> ItemKind.EPISODE to i.seriesName
-            !i.seriesId.isNullOrBlank() -> Triple("series", server, i.seriesId)
-            else -> Triple("episode", server, i.id)
+            i.kind == ItemKind.EPISODE && !i.seriesName.isNullOrBlank() -> i.kind to i.seriesName
+            i.kind == ItemKind.EPISODE && !i.seriesId.isNullOrBlank() -> Triple("series", server, i.seriesId)
+            i.kind != ItemKind.EPISODE && !i.tmdbId.isNullOrBlank() -> i.kind to i.tmdbId
+            i.kind != ItemKind.EPISODE && i.name.isNotBlank() -> Triple(i.kind, i.name, i.year)
+            else -> Triple(i.kind, server, i.id)
         }
-    }
+    }.take(limit).toList()
 
     /** Where a series goes on: the last episode begun, or the one after the last one finished. Null when nothing was watched. */
-    fun startEpisode(episodes: List<MediaItem>): MediaItem? {
-        val last = episodes.filter { e ->
-            (e.seasonNumber ?: 0) > 0 && e.episodeNumber != null && e.userData?.let { it.played || it.positionMs > 0 } == true
-        }.maxWithOrNull(compareBy<MediaItem>({ it.userData?.lastPlayedMs ?: 0L }, { it.seasonNumber }, { it.episodeNumber })) ?: return null
-        return if (last.userData?.played != true) last else neighbour(episodes, last.id, 1) ?: last
+    fun startEpisode(episodes: List<MediaItem>, singleServer: Boolean = false): MediaItem? {
+        // The same episode may have different IDs on different servers. Advance by
+        // season and episode number, never by an offset in the merged list.
+        val numbered = episodes.asSequence().filter { (it.seasonNumber ?: 1) > 0 && it.episodeNumber != null }
+        val sequence = compareBy<MediaItem>({ it.seasonNumber ?: 1 }, { it.episodeNumber ?: Int.MAX_VALUE })
+        val last = numbered.filter { it.userData?.let { d -> d.played || d.positionMs > 0 } == true }
+            .maxWithOrNull(compareBy<MediaItem> { it.userData?.lastPlayedMs ?: 0L }.then(sequence)) ?: return null
+        if (last.userData?.played != true) return last
+        // Only the single-server mobile picker can identify an unnumbered file by its local ID.
+        val candidates = if (singleServer) episodes.asSequence() else numbered
+        return candidates.filter { sequence.compare(it, last) > 0 }.minWithOrNull(sequence) ?: last
     }
 
     /** TMDB's episodes of a season and the server's own on top (aired ahead, or not on TMDB yet). */
@@ -166,7 +179,7 @@ internal object PlayerRules {
         for (e in listed) if (e.season == season) all[e.number] = e
         for (item in library) {
             val number = item.episodeNumber ?: continue
-            if (item.seasonNumber == season && !all.containsKey(number)) {
+            if ((item.seasonNumber ?: 1) == season && !all.containsKey(number)) {
                 all[number] = TmdbEpisode(season, number, item.name, item.overview.orEmpty(), null, null, item.runtimeMs?.let { (it / 60_000).toInt() })
             }
         }
@@ -177,38 +190,44 @@ internal object PlayerRules {
     fun seasonList(listed: List<TmdbSeason>, library: List<MediaItem>): List<Pair<Int, String>> {
         val all = LinkedHashMap<Int, String>()
         for (s in listed) all.getOrPut(s.number) { s.name.ifEmpty { seasonLabel(s.number) } }
-        for (n in library.mapNotNull { it.seasonNumber }) all.getOrPut(n) { seasonLabel(n) }
+        for (item in library) (item.seasonNumber ?: 1).let { n -> all.getOrPut(n) { seasonLabel(n) } }
         return all.toList().sortedBy { if (it.first == 0) Int.MAX_VALUE else it.first }
     }
 
     /**
      * 资源排序: the server this title was last watched on, then by [order]. 画质: resolution, line speed,
      * bitrate, with the server being browsed first; 速度: line speed first; 指定服务器: that one first.
-     * Lines within 80 ms are equally fast.
+     * Same anchored 80 ms bands and stable tie-breaks as native/core/src/sources.rs.
      */
     fun rank(
         options: List<PlayerSource>, home: String?, order: SourceOrder = SourceOrder.QUALITY, pinned: String? = null,
         remembered: String? = null, latency: (String) -> Int? = { null },
     ): List<PlayerSource> {
         val first = remembered ?: home.takeIf { order == SourceOrder.QUALITY }
-        fun on(o: PlayerSource, server: String?) = if (server != null && o.serverId == server) 1 else 0
-        fun size(o: PlayerSource) = when (resolution(o.source)) { "4K" -> 3; "1080P" -> 2; "720P" -> 1; else -> 0 }
-        fun compare(a: PlayerSource, b: PlayerSource): Int {
-            (on(b, first) - on(a, first)).let { if (it != 0) return it }
-            if (order == SourceOrder.SERVER) (on(b, pinned) - on(a, pinned)).let { if (it != 0) return it }
-            val late = ((latency(a.serverId) ?: 99_999) - (latency(b.serverId) ?: 99_999)).let { if (abs(it) <= 80) 0 else it }
-            val bigger = size(b) - size(a)
-            val by = if (order == SourceOrder.SPEED) (if (late != 0) late else bigger) else if (bigger != 0) bigger else late
-            return if (by != 0) by else (b.source.bitrate ?: 0L).compareTo(a.source.bitrate ?: 0L)
+        if (options.size < 2) return options
+        val pin = pinned.takeIf { order == SourceOrder.SERVER }
+        class Candidate(val option: PlayerSource) {
+            val quality = when (resolution(option.source)) { "4K" -> 3; "1080P" -> 2; "720P" -> 1; else -> 0 }
+            val delay = latency(option.serverId)?.takeIf { it >= 0 }?.toLong() ?: Long.MAX_VALUE
         }
-        // 「As fast as」 is not transitive, which a library sort refuses: insertion always ends.
-        val out = ArrayList<PlayerSource>()
-        for (option in options.distinctBy { Triple(it.serverId, it.item.id, it.source.id) }) {
-            var at = out.size
-            while (at > 0 && compare(option, out[at - 1]) < 0) at--
-            out.add(at, option)
+        val priority = compareBy<Candidate> { it.option.serverId != first }
+            .thenBy { it.option.serverId != pin }
+            .thenByDescending { if (order == SourceOrder.SPEED) 0 else it.quality }
+        val withinBand = compareByDescending<Candidate> { it.quality }
+            .thenByDescending { it.option.source.bitrate ?: 0L }
+            .thenBy { it.option.serverId }.thenBy { it.option.accountScope }
+            .thenBy { it.option.item.id }.thenBy { it.option.source.id }
+        val rows = options.distinctBy { it.version }.mapTo(ArrayList()) { Candidate(it) }
+        rows.sortWith(priority.thenBy { it.delay })
+        var start = 0
+        while (start < rows.size) {
+            val anchor = rows[start]
+            var end = start + 1
+            while (end < rows.size && priority.compare(rows[end], anchor) == 0 && rows[end].delay - anchor.delay <= 80) end++
+            if (end > start + 1) rows.subList(start, end).sortWith(withinBand)
+            start = end
         }
-        return out
+        return rows.map { it.option }
     }
 
     /** 「S1E3」. */
@@ -343,7 +362,7 @@ internal data class ManualMark(val introStartMs: Long? = null, val introEndMs: L
 
     fun segments(durationMs: Long): List<SkipSegment> = buildList {
         if (introEndMs != null && introEndMs in 1 until durationMs) {
-            add(SkipSegment(SegmentType.INTRO, introStartMs?.takeIf { it < introEndMs } ?: 0L, introEndMs, "manual", 1.0))
+            add(SkipSegment(SegmentType.INTRO, introStartMs?.takeIf { it in 0L until introEndMs } ?: 0L, introEndMs, "manual", 1.0))
         }
         if (creditsFromEndMs != null && creditsFromEndMs in 1 until durationMs && (introEndMs == null || durationMs - creditsFromEndMs > introEndMs)) {
             add(SkipSegment(SegmentType.CREDITS, durationMs - creditsFromEndMs, durationMs, "manual", 1.0))

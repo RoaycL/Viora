@@ -349,6 +349,16 @@ internal class SearchPage(app: EngineTvActivity) : TvPage(app) {
     }
 }
 
+/** During the 300 ms redraw interval a cancel must never become a file deletion. */
+internal fun DownloadState.allowsAction(current: DownloadState, remove: Boolean): Boolean = when {
+    remove -> (this == DownloadState.DONE) == (current == DownloadState.DONE)
+    else -> when (this) {
+        DownloadState.QUEUED, DownloadState.DOWNLOADING -> current == DownloadState.QUEUED || current == DownloadState.DOWNLOADING
+        DownloadState.PAUSED, DownloadState.FAILED -> current == DownloadState.PAUSED || current == DownloadState.FAILED
+        DownloadState.DONE -> current == DownloadState.DONE
+    }
+}
+
 /** 下载 (lib/features/downloads/downloads_page.dart). */
 internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
     private class Block(val line: LineBox, val status: android.widget.TextView, val track: View, val bar: View, val buttons: LinearLayout) { var drawn = "" }
@@ -456,21 +466,27 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
         block.buttons.removeAllViews()
         val queue = browser.downloads(app.downloadDir)
         // The newest state counts when the button is pressed, not the one drawn with it.
-        fun now(act: (DownloadEntry) -> Unit) { queue.entries().firstOrNull { it.id == e.id }?.let(act) }
-        fun go() = now { one -> run { browser.resumeDownload(one, app.downloadDir); draw() } }
+        fun now(remove: Boolean = false, act: suspend (DownloadEntry) -> Unit) = run {
+            try {
+                val current = browser.currentDownload(e.id, app.downloadDir)
+                if (!e.state.allowsAction(current.state, remove)) throw FormException("下载状态已变更，请重新选择操作")
+                act(current)
+            } finally {
+                if (isActive) draw()
+            }
+        }
+        fun go() = now { browser.resumeDownload(it, app.downloadDir) }
         val main = when (e.state) {
             DownloadState.DONE -> PillButton(app, if (goes) "继续播放" else "播放", Icon.PLAY_ARROW) { now { app.startActivity(EnginePlayerActivity.offline(app, it)) } }
-            DownloadState.DOWNLOADING, DownloadState.QUEUED -> PillButton(app, "暂停", Icon.PAUSE) { queue.pause(e.id); draw() }
+            DownloadState.DOWNLOADING, DownloadState.QUEUED -> PillButton(app, "暂停", Icon.PAUSE) { now { queue.pause(it.id) } }
             DownloadState.PAUSED -> PillButton(app, "继续下载", Icon.DOWNLOAD) { go() }
             DownloadState.FAILED -> PillButton(app, "重试", Icon.REFRESH) { go() }
         }
         block.buttons.addView(main)
         block.buttons.addView(CircleButton(app, Icon.DELETE_OUTLINE, if (e.state == DownloadState.DONE) "删除下载的文件" else "取消下载") {
-            now { one ->
-                fun remove() = run { queue.remove(one.id); draw() }
-                // A finished file is gone for good; one still on its way starts again with a click.
-                if (one.state == DownloadState.DONE) stage.confirm("删除下载的文件？", "《${PlayerRules.title(one.item)}》会从这台设备上删除，要看的话得重新下载。", "删除", Icon.DELETE_FOREVER, danger = true) { remove() } else remove()
-            }
+            fun remove() = now(remove = true) { queue.remove(it.id) }
+            if (e.state == DownloadState.DONE) stage.confirm("删除下载的文件？", "《${PlayerRules.title(e.item)}》会从这台设备上删除，要看的话得重新下载。", "删除", Icon.DELETE_FOREVER, danger = true) { remove() }
+            else remove()
         }, linear(68, 68, start = 16))
         if (had) main.requestFocus()
     }

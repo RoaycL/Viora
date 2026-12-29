@@ -2,6 +2,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -40,8 +41,12 @@ internal sealed partial class ShellWindow
         internal void Jump() => Scroll.ChangeView(null, Scroll.ScrollableHeight * .75, null, true);
     }
 
-    private async Task VerifyWallLifetime(Action<string> note)
+    private async Task VerifyWallLifetime(Action<string> note, string backdrop)
     {
+        // A real hover is remembered as the entry cell. Keep the pointer in the
+        // empty gutter, away from the wall, for this keyboard-only sequence.
+        RateSmokeInput.RequireHostedProcess();
+        MoveFixtureHomePointer(new Windows.Foundation.Point(84, 44));
         var pages = new System.Collections.Generic.List<WeakReference>();
         for (var round = 1; round <= 6; round++)
         {
@@ -50,11 +55,14 @@ internal sealed partial class ShellWindow
             var grid = new ShotWall();
             pages.Add(new WeakReference(grid));
             Go(grid, deeper: true);
-            for (var wait = 0; wait < 30 && CardPicture.Decoded < 1; wait++) await Task.Delay(100);
+            for (var wait = 0; wait < 30 && (!grid.IsLoaded || grid.Built < 2 || CardPicture.Decoded < 1); wait++)
+                await Task.Delay(100);
             var decoded = CardPicture.Decoded;
-            if (!grid.FocusFirst(FocusState.Keyboard) || !grid.Navigate(Windows.System.VirtualKey.Right) ||
-                FocusManager.GetFocusedElement(_root.XamlRoot) is not Button next || AutomationProperties.GetName(next) != "Test 1")
-                throw new InvalidOperationException("Grid keyboard navigation failed");
+            string FocusedCard() => FocusManager.GetFocusedElement(_root.XamlRoot) is Button b ? AutomationProperties.GetName(b) : "(none)";
+            if (!grid.FocusFirst(FocusState.Keyboard) || FocusedCard() != "Test 0")
+                throw new InvalidOperationException($"Grid entry failed in round {round}, focus={FocusedCard()}");
+            if (!grid.Navigate(Windows.System.VirtualKey.Right) || FocusedCard() != "Test 1")
+                throw new InvalidOperationException($"Grid Right failed in round {round}, focus={FocusedCard()}");
             grid.Jump();
             await Task.Delay(450);
             if (decoded < 1 || grid.Furthest < 50000 || grid.Built >= 200)
@@ -76,6 +84,74 @@ internal sealed partial class ShellWindow
             note($"collected: round={round} livePages={retained} managed={GC.GetTotalMemory(false)} private={process.PrivateMemorySize64} handles={process.HandleCount} threads={process.Threads.Count}");
             if (retained > 1) throw new InvalidOperationException("Unloaded library pages are still rooted");
         }
+        // Hold Settings still while sampling; no forced collection during the burst.
+        using var current = System.Diagnostics.Process.GetCurrentProcess();
+        var before = current.HandleCount;
+        var gen2 = GC.CollectionCount(2);
+        for (int i = 0; i < 32; i++) AppLog.Sample("idle_probe");
+        current.Refresh();
+        note($"idle samples=32 handlesBefore={before} handlesAfter={current.HandleCount} gen2Delta={GC.CollectionCount(2) - gen2}");
+
+        // Exercise real XAML transitions and late image replies independently of
+        // the demo library. Hiding Home keeps its position but releases both layers.
+        backdrop = Path.GetFullPath(backdrop);
+        if (!File.Exists(backdrop)) throw new FileNotFoundException("Missing Home screenshot for artwork test");
+        var home = new EngineHomeSurface([], "resume") { IsHitTestVisible = false };
+        _root.Children.Add(home);
+        try
+        {
+            var logo = new MediaArt(Path.Combine(AppContext.BaseDirectory, "Assets", "Images", "app_icon.png"), 220);
+            for (var wait = 0; wait < 30 && !home.IsLoaded; wait++) await Task.Delay(100);
+            if (!home.IsLoaded) throw new InvalidOperationException("Home fixture was not loaded");
+            using (var sample = await new MediaArt(backdrop, 960).Decode())
+                if (sample is not { PixelWidth: > 0 and <= 960, PixelHeight: > 0 and <= 1920 })
+                    throw new InvalidOperationException("The Home screenshot exceeded its decode budget");
+            using (var sample = await logo.Decode())
+                if (sample is not { PixelWidth: > 0 and <= 220, PixelHeight: > 0 and <= 440 })
+                    throw new InvalidOperationException("The Home logo exceeded its decode budget");
+            int warmHandles = 0;
+            long warmPrivate = 0;
+            for (var i = 0; i < 6; i++)
+            {
+                home.Visibility = Visibility.Visible;
+                // Reuse the full-size walkthrough screenshot as input. Vary
+                // width to exercise the real decoder and overlapping fades.
+                for (var j = 0; j < 12; j++)
+                {
+                    var image = new MediaArt(backdrop, 960 - j);
+                    home.Features([new HomeFeature($"hero-{i}-{j}", "Hero", "test", "test", () => { })
+                    {
+                        Backdrop = () => Task.FromResult<MediaArt?>(image),
+                        Logo = async () => await logo.Decode(),
+                    }]);
+                    await Task.Delay(320);
+                }
+                for (var n = 0; n < 60 && (MediaArt.BackdropBytes == 0 || MediaArt.HomeLogoBytes == 0); n++)
+                    await Task.Delay(50);
+                note($"hero attach={i + 1} loaded={home.IsLoaded} backdropBytes={MediaArt.BackdropBytes} homeLogoBytes={MediaArt.HomeLogoBytes} decodedTotal={MediaArt.DecodedBytesTotal} {home.Describe}");
+                if (MediaArt.BackdropBytes <= 0 || MediaArt.HomeLogoBytes <= 0)
+                    throw new InvalidOperationException("Home artwork was never attached");
+                home.Visibility = Visibility.Collapsed;
+                await Task.Delay(400);
+                AppLog.Sample("hero_release");
+                current.Refresh();
+                note($"hero release={i + 1} backdropBytes={MediaArt.BackdropBytes} homeLogoBytes={MediaArt.HomeLogoBytes} decodedTotal={MediaArt.DecodedBytesTotal} private={current.PrivateMemorySize64} managed={GC.GetTotalMemory(false)} gen2={GC.CollectionCount(2)} handles={current.HandleCount}");
+                if (MediaArt.BackdropBytes != 0 || MediaArt.HomeLogoBytes != 0)
+                    throw new InvalidOperationException("Collapsed Home still holds artwork");
+                // Slot counts also reached zero with the old decoder. Check the process
+                // after warm-up, without forcing collections between rounds.
+                if (i == 0) (warmHandles, warmPrivate) = (current.HandleCount, current.PrivateMemorySize64);
+                if (i == 5)
+                {
+                    var handles = current.HandleCount - warmHandles;
+                    var bytes = current.PrivateMemorySize64 - warmPrivate;
+                    note($"hero growth handles={handles} private={bytes}");
+                    if (handles > 128 || bytes > 48L * 1024 * 1024)
+                        throw new InvalidOperationException($"Home churn retained {handles} handles and {bytes} private bytes");
+                }
+            }
+        }
+        finally { _root.Children.Remove(home); }
     }
 
     private void StartEngineShots()
@@ -162,6 +238,17 @@ internal sealed partial class ShellWindow
                     cards.ShotAsk();
                     await Shot("2c-library-remove", 2);
                     cards.Dismiss();
+                    if (testInput)
+                    {
+                        var prior = AppWindow.Size;
+                        AppWindow.Resize(new Windows.Graphics.SizeInt32(700, 410));
+                        await Task.Delay(500);
+                        cards.ShotAsk(string.Concat(Enumerable.Repeat("超长名称", 120)));
+                        await Shot("2c-confirm-long", 1);
+                        cards.Dismiss();
+                        AppWindow.Resize(prior);
+                        await Task.Delay(500);
+                    }
                     ShowRemoved("测试一");
                     var oldNotice = _homeNotice!;
                     await Task.Delay(1350);
@@ -261,6 +348,17 @@ internal sealed partial class ShellWindow
                     Go(new WallPage(this, record.Id, library), deeper: true);
                     await Shot("4-library-grid", 8);
                     CheckCaption(true);
+                    if (testInput && _enginePage is WallPage wall &&
+                        Find<TextBlock>(wall, t => t.Text == library.Name) is { } title)
+                    {
+                        var prior = AppWindow.Size;
+                        AppWindow.Resize(new Windows.Graphics.SizeInt32(600, 530));
+                        title.Text = string.Concat(Enumerable.Repeat("带有很长名称的媒体库", 6));
+                        await Shot("4-library-narrow", 1);
+                        title.Text = library.Name;
+                        AppWindow.Resize(prior);
+                        await Task.Delay(500);
+                    }
                     var items = await Engine.Items(library.Id);
                     if (items.FirstOrDefault() is { } item)
                     {
@@ -316,10 +414,21 @@ internal sealed partial class ShellWindow
                                 mpv.ShotOpen("slider-done");
                                 var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
                                 Note($"mpv picture: {(probe is { } p ? $"top 0x{p.Top:X8} bottom 0x{p.Bottom:X8}" : "none")}");
+                                var prior = AppWindow.Size;
+                                if (testInput)
+                                {
+                                    AppWindow.Resize(new Windows.Graphics.SizeInt32(800, 420));
+                                    await Task.Delay(500);
+                                    mpv.ShotOpen("subtitles");
+                                    await Shot("5b-player-narrow-subtitles", 1, mpv);
+                                    mpv.ShotOpen("info");
+                                    await Shot("5b-player-narrow-info", 1, mpv);
+                                }
                                 mpv.ShotOpen("small");
                                 await Shot("5b-player-small", 2, mpv);
                                 Note($"small window: {AppWindow.Size.Width}x{AppWindow.Size.Height}");
                                 mpv.ShotOpen("small-done");
+                                if (testInput) { AppWindow.Resize(prior); await Task.Delay(500); }
                                 Note($"online subtitles: {await mpv.ShotOnlineSubtitles()}");
                                 if (testInput) Note($"handover: {await mpv.ShotSwitch()}");
                                 Note($"transcode fallback started: {mpv.ShotTranscode()}");
@@ -374,6 +483,48 @@ internal sealed partial class ShellWindow
                     {
                         settings.Navigate(Windows.System.VirtualKey.Right);
                         await Shot($"9-settings-{i}", 2);
+                        if (i == SettingsPage.Network)
+                        {
+                            // Unlike a XAML bitmap, the native popup capture can only see the
+                            // part of a window on the desktop. Keep the whole client on screen.
+                            var original = new Windows.Graphics.RectInt32(AppWindow.Position.X, AppWindow.Position.Y, AppWindow.Size.Width, AppWindow.Size.Height);
+                            if (testInput && Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Nearest) is { } display)
+                            {
+                                var work = display.WorkArea;
+                                AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(work.X, work.Y, Math.Min(original.Width, work.Width), Math.Min(original.Height, work.Height)));
+                                await Task.Delay(500);
+                            }
+                            var proxy = Find<Button>(settings, b => AutomationProperties.GetName(b)?.StartsWith("跟随 Windows 系统代理，", StringComparison.Ordinal) == true)
+                                ?? throw new InvalidOperationException("Missing system proxy switch");
+                            // BringIntoView may decide the switch is visible already. Position the
+                            // services below it in the viewport as well, without moving keyboard focus.
+                            for (var at = VisualTreeHelper.GetParent(proxy); at is not null; at = VisualTreeHelper.GetParent(at))
+                                if (at is ScrollViewer panel)
+                                {
+                                    var top = panel.VerticalOffset + proxy.TransformToVisual(panel).TransformPoint(default).Y;
+                                    panel.ChangeView(null, top - 64, null, true);
+                                    break;
+                                }
+                            await Shot("9-settings-services", 1);
+                            if (testInput)
+                            {
+                                var mark = Find<Border>(proxy, b => AutomationProperties.GetName(b) == "说明");
+                                if (mark is null || ToolTipService.GetToolTip(mark) is not ToolTip { Content: TextBlock words } tip)
+                                    throw new InvalidOperationException("Missing system proxy help");
+                                RateSmokeInput.RequireHostedProcess();
+                                MoveFixtureHomePointer(mark.TransformToVisual(_root).TransformPoint(new Windows.Foundation.Point(mark.ActualWidth / 2, mark.ActualHeight / 2)));
+                                for (var wait = 0; wait < 60 && (!tip.IsOpen || tip.ActualWidth < 1); wait++) await Task.Delay(50);
+                                Note($"settings help: open={tip.IsOpen} width={tip.ActualWidth:F1} height={tip.ActualHeight:F1} font={words.FontSize:F1}");
+                                if (!tip.IsOpen || tip.ActualWidth is < 1 or > 305 || words.FontSize != 13 || words.IsTextTrimmed)
+                                    throw new InvalidOperationException("Proxy help did not open or fit");
+                                await Task.Delay(200); // let the native popup finish fading in
+                                if (!tip.IsOpen) throw new InvalidOperationException("Proxy help dismissed too early");
+                                await Shot("9-settings-help", 0, includePopup: true);
+                                MoveFixtureHomePointer(new Windows.Foundation.Point(84, 44));
+                                AppWindow.MoveAndResize(original);
+                                await Task.Delay(500);
+                            }
+                        }
                     }
                     CheckFocus("关于与更新");
                     settings.Navigate(Windows.System.VirtualKey.Down);
@@ -441,10 +592,25 @@ internal sealed partial class ShellWindow
                     await Shot("9-settings-order-narrow", 1);
                     CheckPicker("资源排序", "指定服务器优先");
                     settings.Dismiss();
+                    if (testInput)
+                    {
+                        AppWindow.Resize(new Windows.Graphics.SizeInt32(620, 520));
+                        await Task.Delay(500);
+                        foreach (var form in new[] { "receive", "webdav", "send" })
+                        {
+                            await settings.ShotOpenAsync(form);
+                            await Shot($"9-settings-{form}-compact", 1);
+                            if (!settings.HasDialog || _rail.Visibility != Visibility.Collapsed || _top.Visibility != Visibility.Collapsed)
+                                throw new InvalidOperationException($"Shell overlaps compact {form} dialog");
+                            settings.Dismiss();
+                            if (_rail.Visibility != Visibility.Visible || _top.Visibility != Visibility.Visible)
+                                throw new InvalidOperationException($"Shell missing after compact {form} dialog");
+                        }
+                    }
                     AppWindow.Resize(normal);
                     await Task.Delay(500);
                 }
-                if (testInput) await VerifyWallLifetime(Note);
+                if (testInput) await VerifyWallLifetime(Note, Path.Combine(dir, "1-home.png"));
                 Note("done");
             }
             catch (Exception e)
@@ -458,21 +624,103 @@ internal sealed partial class ShellWindow
                 Close();
             }
 
-            async Task Shot(string name, int settleSeconds, UIElement? what = null)
+            async Task Shot(string name, int settleSeconds, UIElement? what = null, bool includePopup = false)
             {
                 await Task.Delay(TimeSpan.FromSeconds(settleSeconds));
-                var capture = new RenderTargetBitmap();
-                await capture.RenderAsync(what ?? _root);
-                var pixels = (await capture.GetPixelsAsync()).ToArray();
+                if (testInput)
+                {
+                    // Record geometry only. No labels, addresses, PINs or values.
+                    var root = what ?? _root;
+                    using var trace = File.CreateText(Path.Combine(dir, name + ".tsv"));
+                    trace.WriteLine("id\tparent\ttype\tx\ty\twidth\theight\ttrimmed\tscroll");
+                    var count = 0;
+                    void Inspect(DependencyObject node, int parent, int scroll)
+                    {
+                        if (node is UIElement element && (element.Visibility != Visibility.Visible || element.Opacity == 0)) return;
+                        if (node is FrameworkElement f && f.IsLoaded && f.ActualWidth > 0 && f.ActualHeight > 0 &&
+                            f is Button or TextBox or PasswordBox or TextBlock or Viewbox or Image or ScrollViewer or Mpv.PlayerMenu or Mpv.PreviewThumb)
+                        {
+                            var r = f.TransformToVisual(root).TransformBounds(new Windows.Foundation.Rect(0, 0, f.ActualWidth, f.ActualHeight));
+                            trace.WriteLine(FormattableString.Invariant($"{++count}\t{parent}\t{f.GetType().Name}\t{r.X:F1}\t{r.Y:F1}\t{r.Width:F1}\t{r.Height:F1}\t{f is TextBlock { IsTextTrimmed: true }}\t{scroll}"));
+                            parent = count;
+                            if (f is ScrollViewer) scroll = count;
+                        }
+                        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
+                            Inspect(VisualTreeHelper.GetChild(node, i), parent, scroll);
+                    }
+                    Inspect(root, 0, 0);
+                }
+                int width, height;
+                byte[] pixels;
+                if (includePopup) pixels = CaptureTestClient(out width, out height);
+                else
+                {
+                    var capture = new RenderTargetBitmap();
+                    await capture.RenderAsync(what ?? _root);
+                    width = capture.PixelWidth;
+                    height = capture.PixelHeight;
+                    pixels = (await capture.GetPixelsAsync()).ToArray();
+                }
+                if (width < 1 || height < 1 || pixels.Length != checked(width * height * 4))
+                    throw new InvalidOperationException($"Empty capture of {name} ({width}x{height})");
                 using var stream = File.Create(Path.Combine(dir, name + ".png")).AsRandomAccessStream();
                 var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, stream);
                 encoder.SetPixelData(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
-                    (uint)capture.PixelWidth, (uint)capture.PixelHeight, 96, 96, pixels);
+                    (uint)width, (uint)height, 96, 96, pixels);
                 await encoder.FlushAsync();
-                Note($"{name}: {capture.PixelWidth}x{capture.PixelHeight}");
+                Note($"{name}: {width}x{height}");
             }
         }
     }
+
+    // ToolTip is composited outside the main XAML tree. RenderTargetBitmap returns
+    // zero pixels for it. Only on the hosted Debug runner, copy our foreground
+    // client rectangle, as in windows-reference.ps1.
+    private byte[] CaptureTestClient(out int width, out int height)
+    {
+        RateSmokeInput.RequireHostedProcess();
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        var origin = new HomeProbePoint();
+        if (hwnd == IntPtr.Zero || HomeProbeForeground() != hwnd || !HomeProbeClientRect(hwnd, out var bounds) ||
+            !HomeProbeClientToScreen(hwnd, ref origin) || bounds.Right < 1 || bounds.Bottom < 1)
+            throw new InvalidOperationException("Missing foreground test client");
+        width = bounds.Right;
+        height = bounds.Bottom;
+        var pixels = new byte[checked(width * height * 4)];
+        var screen = HomeProbeGetDC(IntPtr.Zero);
+        if (screen == IntPtr.Zero) throw new InvalidOperationException("Missing test display");
+        IntPtr dc = IntPtr.Zero, bitmap = IntPtr.Zero, old = IntPtr.Zero;
+        try
+        {
+            dc = CreateCompatibleDC(screen);
+            // Top-down BITMAPINFOHEADER, 1 plane, 32 bits per pixel, BI_RGB.
+            int[] header = [40, width, -height, 1 | (32 << 16), 0, 0, 0, 0, 0, 0];
+            bitmap = CreateDIBSection(screen, header, 0, out var bits, IntPtr.Zero, 0);
+            if (dc == IntPtr.Zero || bitmap == IntPtr.Zero || bits == IntPtr.Zero ||
+                (old = SelectObject(dc, bitmap)) == IntPtr.Zero || HomeProbeForeground() != hwnd ||
+                !BitBlt(dc, 0, 0, width, height, screen, origin.X, origin.Y, 0x40CC0020) || !GdiFlush() ||
+                HomeProbeForeground() != hwnd)
+                throw new InvalidOperationException("Failed to capture the test client with its popup");
+            Marshal.Copy(bits, pixels, 0, pixels.Length);
+            for (var i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            return pixels;
+        }
+        finally
+        {
+            if (old != IntPtr.Zero) SelectObject(dc, old);
+            if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+            if (dc != IntPtr.Zero) DeleteDC(dc);
+            HomeProbeReleaseDC(IntPtr.Zero, screen);
+        }
+    }
+
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr source);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc, [In] int[] info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dst, int x, int y, int width, int height, IntPtr source, int sx, int sy, uint op);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
 
     // Exercise physical mouse input over a card, including release on the same card.
     private async Task VerifyRowInput(EngineRowsPage owner, ScrollViewer page, ScrollViewer row, Action<string> note)

@@ -116,6 +116,11 @@ internal sealed class EngineDetailSurface : EngineRowsPage
 
     // ---- the top ----
 
+    public void DetachLogo()
+    {
+        if (_words.Children.Count > 0 && _words.Children[0] is Image logo) logo.Source = null;
+    }
+
     public void Say(DetailWords w)
     {
         _words.Children.Clear();

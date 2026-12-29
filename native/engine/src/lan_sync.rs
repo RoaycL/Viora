@@ -16,8 +16,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::log::{self, Level};
 use crate::Error;
@@ -111,7 +110,7 @@ impl Drop for LanReceiver {
 }
 
 /// Opens the receiver on the first free port of 8090–8093 (`ports` overrides
-/// them, for tests). Fails when none is free.
+/// them, for tests). A zero requests an OS-assigned port without a bind race.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn lan_receive(
     device_name: String,
@@ -123,11 +122,11 @@ pub async fn lan_receive(
     let mut bound = None;
     for p in &ports {
         if let Ok(l) = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, *p))).await {
-            bound = Some((l, *p));
+            bound = Some(l);
             break;
         }
     }
-    let Some((listener, port)) = bound else {
+    let Some(listener) = bound else {
         return Err(Error::Transport(format!(
             "端口 {} 都被占用",
             ports
@@ -137,6 +136,10 @@ pub async fn lan_receive(
                 .join("、")
         )));
     };
+    let port = listener
+        .local_addr()
+        .map_err(|e| Error::Transport(format!("无法读取接收端口：{e}")))?
+        .port();
     let state = Arc::new(Mutex::new(State {
         code: new_code(),
         failures: 0,
@@ -148,23 +151,29 @@ pub async fn lan_receive(
         ping: json!({"app": "viora", "name": device_name, "version": app_version}).to_string(),
         state: state.clone(),
         handler,
-        touched: Notify::new(),
     });
     let task = tokio::spawn(async move {
+        // Closing the page must also cancel half-read requests, not just
+        // close the listener. Completed requests never extend the idle window.
+        let mut requests = JoinSet::new();
+        let mut deadline = tokio::time::Instant::now() + IDLE;
         loop {
             let accepted = tokio::select! {
                 a = listener.accept() => a,
-                _ = idle(&shared) => {
-                    shared.state.lock().expect("lan state").closed_by_timeout = true;
-                    shared.state.lock().expect("lan state").running = false;
+                Some(_) = requests.join_next() => continue,
+                _ = tokio::time::sleep_until(deadline) => {
+                    let mut state=shared.state.lock().expect("lan state");
+                    state.closed_by_timeout=true;
+                    state.running=false;
+                    drop(state);
                     shared.handler.changed();
                     return;
                 }
             };
             let Ok((socket, _)) = accepted else { continue };
-            shared.touched.notify_one();
+            deadline = tokio::time::Instant::now() + IDLE;
             let receiver = shared.clone();
-            tokio::spawn(async move {
+            requests.spawn(async move {
                 if let Err(e) = receiver.serve(socket).await {
                     log::emit(Level::Debug, &format!("lan sync: {e}"));
                 }
@@ -179,24 +188,11 @@ pub async fn lan_receive(
     }))
 }
 
-/// Resolves after five minutes with no request.
-async fn idle(receiver: &Receiver) {
-    loop {
-        if tokio::time::timeout(IDLE, receiver.touched.notified())
-            .await
-            .is_err()
-        {
-            return;
-        }
-    }
-}
-
 struct Receiver {
     page: String,
     ping: String,
     state: Arc<Mutex<State>>,
     handler: Arc<dyn LanImportHandler>,
-    touched: Notify,
 }
 
 impl Receiver {
@@ -258,11 +254,18 @@ impl Receiver {
         };
         {
             let mut state = self.state.lock().expect("lan state");
+            if !state.running {
+                return (400, json!({"error":"接收已关闭"}));
+            }
             if given != state.code {
                 state.failures += 1;
                 if state.failures >= 5 {
                     state.failures = 0;
-                    state.code = new_code();
+                    let mut next = new_code();
+                    while next == state.code {
+                        next = new_code();
+                    }
+                    state.code = next;
                     drop(state);
                     self.handler.changed();
                     return (
@@ -503,6 +506,11 @@ pub async fn lan_send(address: String, code: String, payload: String) -> Result<
         lan_parse_address(address).ok_or_else(|| Error::InvalidAddress("设备地址不对".into()))?;
     let payload: Value = serde_json::from_str(&payload)
         .map_err(|_| Error::InvalidArgument("配置内容不对".into()))?;
+    if !payload["viora"].is_number() {
+        return Err(Error::InvalidArgument(
+            "发送配置必须包含 viora 版本号".into(),
+        ));
+    }
     let http = http()?;
     let res = http
         .post(format!("http://{target}/viora/import"))
@@ -534,6 +542,11 @@ pub async fn lan_send(address: String, code: String, payload: String) -> Result<
         } else {
             Error::InvalidArgument(message)
         });
+    }
+    if j["ok"] != true {
+        return Err(Error::InvalidResponse(
+            "接收设备未确认导入，请检查对方的同步记录".into(),
+        ));
     }
     Ok(j["message"].as_str().unwrap_or("已发送").to_owned())
 }

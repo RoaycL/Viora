@@ -27,7 +27,7 @@ internal sealed record HomeFeature(string Key, string Title, string Badge, strin
     /// <summary>播放; none for a TMDB title, where a click on the picture opens the detail.</summary>
     public Action? Play { get; init; }
     public Func<Task<MediaArt?>>? Backdrop { get; init; }
-    public Func<Task<ImageSource?>>? Logo { get; init; }
+    public Func<Task<DecodedArt?>>? Logo { get; init; }
 }
 
 /// <summary>
@@ -54,6 +54,12 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private readonly Grid _hero = new();
     private readonly Button _heroHit;
     private readonly StackPanel _info = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Bottom, IsHitTestVisible = false };
+    private DecodedArt? _logoArt;
+    private readonly Image _logo = new()
+    {
+        Stretch = Stretch.Uniform, MaxWidth = 620, HorizontalAlignment = HorizontalAlignment.Left,
+        VerticalAlignment = VerticalAlignment.Bottom,
+    };
     private readonly Button _play;
     private readonly StackPanel _dots = new()
     {
@@ -64,7 +70,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private Action? _resting;
     private HomeFeature? _shown, _wanted;
     private int _index, _generation;
-    private bool _preview, _hovered, _compact;
+    private bool _preview, _hovered, _compact, _covered;
 
     /// <param name="order">The rows from top to bottom, by id.</param>
     /// <param name="wide">The row (继续观看) that shows whole under the first screen when it is there.</param>
@@ -118,25 +124,43 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         long visibilityToken = 0;
         Loaded += (_, _) =>
         {
-            visibilityToken = RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => Arm());
+            visibilityToken = RegisterPropertyChangedCallback(VisibilityProperty, (_, _) => VisibilityChanged());
             _rotate.Tick += Rotate;
             _rest.Tick += Rest;
             _settle.Tick += Settle;
-            Arm();
+            VisibilityChanged();
         };
         Unloaded += (_, _) =>
         {
             UnregisterPropertyChangedCallback(VisibilityProperty, visibilityToken);
-            _rotate.Stop();
-            _settle.Stop();
-            _rest.Stop();
+            PauseFeature();
             _rotate.Tick -= Rotate;
             _rest.Tick -= Rest;
             _settle.Tick -= Settle;
-            _resting = null;
-            _wanted = null;
-            _generation++;
         };
+    }
+
+    private void PauseFeature()
+    {
+        _rotate.Stop();
+        _settle.Stop();
+        _rest.Stop();
+        _resting = null;
+        _wanted = null;
+        _generation++;
+        MediaArt.SetHomeLogo(_logo, ref _logoArt, null);
+    }
+
+    private void VisibilityChanged()
+    {
+        if (!IsLoaded || Visibility != Visibility.Visible) { PauseFeature(); return; }
+        if (_wanted is null && _shown is { } feature)
+        {
+            // A collapsed page released its logo. Show the title while it reloads.
+            Say(feature, null);
+            _ = Present(feature);
+        }
+        Arm();
     }
 
     /// <summary>A soft light behind the page while it has no picture (the stable app's resting background).</summary>
@@ -432,12 +456,20 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _info.Width = Math.Clamp(width - Leading - Right, 0, 900);
         if (compact == _compact) return;
         _compact = compact;
-        if (_shown is { } shown) Say(shown, _info.Children.OfType<Image>().FirstOrDefault()?.Source);
+        if (_shown is { } shown) Say(shown, _logoArt);
     }
 
     // ---- the top ----
 
-    private bool CanRotate => IsLoaded && Visibility == Visibility.Visible && Motion && _features.Count > 1 && !_preview && !_hovered &&
+    // A hidden window and an overlaid player both leave the home page loaded.
+    internal void SetCovered(bool covered)
+    {
+        if (_covered == covered) return;
+        _covered = covered;
+        Arm();
+    }
+
+    private bool CanRotate => !_covered && IsLoaded && Visibility == Visibility.Visible && Motion && _features.Count > 1 && !_preview && !_hovered &&
         HeroTarget.FocusState != FocusState.Keyboard && Scroll.VerticalOffset < _places[Top].Height && !_settle.IsRunning;
 
     private void Arm()
@@ -481,13 +513,23 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private async Task Present(HomeFeature feature)
     {
         _settle.Stop();
+        if (!IsLoaded || Visibility != Visibility.Visible)
+        {
+            PauseFeature();
+            Say(feature, null);
+            return;
+        }
         _wanted = feature;
         var generation = ++_generation;
         if (_shown is null) Say(feature, null);
         var picture = Try(feature.Backdrop);
         var title = Try(feature.Logo);
         if (!picture.IsCompleted) await Task.WhenAny(picture, Task.Delay(_settle.Interval));
-        if (generation != _generation) return;
+        if (generation != _generation)
+        {
+            (await title)?.Dispose();
+            return;
+        }
         var art = picture.IsCompletedSuccessfully ? picture.Result : null;
         var logo = title.IsCompletedSuccessfully ? title.Result : null;
         if (!ReferenceEquals(feature, _shown) || logo is not null) Say(feature, logo);
@@ -497,7 +539,9 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
         async Task Fill<T>(Task<T?> pending, T? shown, Action<T> apply) where T : class
         {
-            if (shown is null && await pending is { } late && generation == _generation) apply(late);
+            if (shown is not null || await pending is not { } late) return;
+            if (generation == _generation) apply(late);
+            else if (late is DecodedArt image) image.Dispose();
         }
 
         static async Task<T?> Try<T>(Func<Task<T?>>? read) where T : class
@@ -508,12 +552,13 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         }
     }
 
-    private void Say(HomeFeature f, ImageSource? logo)
+    private void Say(HomeFeature f, DecodedArt? logo)
     {
         _shown = f;
         AutomationProperties.SetName(_heroHit, f.Title);
         _heroHit.IsTabStop = f.Play is null; // the keys go to 播放 when there is one
         var gap = _compact ? 16.0 : 22.0;
+        MediaArt.SetHomeLogo(_logo, ref _logoArt, logo);
         _info.Children.Clear();
         _play.Visibility = f.Play is null ? Visibility.Collapsed : Visibility.Visible;
         _info.Margin = new Thickness(Leading, 0, 0, f.Play is null ? ButtonsBottom + 20 : ButtonsBottom + 76 + 24);
@@ -535,11 +580,11 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         });
 
         if (logo is not null)
-            _info.Children.Add(new Image
-            {
-                Source = logo, Stretch = Stretch.Uniform, MaxWidth = 620, MaxHeight = _compact ? 112 : 150, HorizontalAlignment = HorizontalAlignment.Left,
-                VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, gap, 0, 0),
-            });
+        {
+            _logo.MaxHeight = _compact ? 112 : 150;
+            _logo.Margin = new Thickness(0, gap, 0, 0);
+            _info.Children.Add(_logo);
+        }
         else
         {
             double size = _compact ? f.Title.Length > 8 ? 56 : 76 : f.Title.Length > 8 ? 72 : 100;
@@ -610,18 +655,27 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private void ShowDots()
     {
         _dots.Visibility = _preview || _features.Count < 2 ? Visibility.Collapsed : Visibility.Visible;
-        _dots.Children.Clear();
-        for (var i = 0; i < _features.Count; i++)
+        if (_dots.Visibility == Visibility.Collapsed) return;
+        while (_dots.Children.Count > _features.Count) _dots.Children.RemoveAt(_dots.Children.Count - 1);
+        // The click target stays the same as the carousel advances.
+        while (_dots.Children.Count < _features.Count)
         {
-            var index = i;
-            var on = i == _index;
-            var dot = Bare($"第 {i + 1} 部推荐");
+            var index = _dots.Children.Count;
+            var dot = Bare($"第 {index + 1} 部推荐");
             dot.IsTabStop = false;
             dot.AllowFocusOnInteraction = false;
             dot.Padding = new Thickness(5, 10, 5, 10);
-            dot.Content = new Border { Width = on ? 36 : 8, Height = 8, CornerRadius = new CornerRadius(4), Background = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x59FFFFFFu) };
+            dot.Content = new Border { Height = 8, CornerRadius = new CornerRadius(4) };
             dot.Click += (_, _) => SwitchTo(index);
             _dots.Children.Add(dot);
+        }
+        for (var i = 0; i < _dots.Children.Count; i++)
+        {
+            var pill = (Border)((Button)_dots.Children[i]).Content;
+            var width = i == _index ? 36 : 8;
+            if (pill.Width == width) continue;
+            pill.Width = width;
+            pill.Background = PlayerUi.Brush(i == _index ? 0xFFFFFFFFu : 0x59FFFFFFu);
         }
     }
 }

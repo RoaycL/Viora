@@ -241,3 +241,24 @@ async fn hls_playlists_and_segments_go_through_the_relay() {
     assert_eq!(log.lock().unwrap().len(), before);
     stream.stop();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn truncated_playlist_is_a_gateway_error_not_an_empty_success() {
+    let (base, _) = common::serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n#EXTM3U\n".to_vec()
+    }));
+    let stream = local_stream(
+        PlaybackRequest {
+            url: format!("{base}/index.m3u8"),
+            headers: vec![Header {
+                name: "X-Client".into(),
+                value: "test".into(),
+            }],
+        },
+        common::identity(),
+    )
+    .await
+    .unwrap();
+    let response = reqwest::get(stream.url()).await.unwrap();
+    assert_eq!(response.status(), 502);
+}

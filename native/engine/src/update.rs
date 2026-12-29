@@ -229,10 +229,9 @@ pub fn best_github_release(
         {
             continue;
         }
-        let assets: Vec<&Value> = r["assets"]
-            .as_array()
-            .map(|a| a.iter().collect())
-            .unwrap_or_default();
+        let Some(assets) = r["assets"].as_array() else {
+            continue;
+        };
         let names: Vec<String> = assets
             .iter()
             .map(|a| a["name"].as_str().unwrap_or_default().to_owned())
@@ -240,7 +239,7 @@ pub fn best_github_release(
         let Some(i) = pick_asset(&names, platform, abi) else {
             continue;
         };
-        let asset = assets[i];
+        let asset = &assets[i];
         let Some(url) = asset["browser_download_url"].as_str() else {
             continue;
         };
@@ -274,22 +273,48 @@ pub fn manifest_release(
     abi: Option<&str>,
     include_prerelease: bool,
 ) -> Option<UpdateInfo> {
+    checked_manifest(manifest, base, platform, abi, include_prerelease)
+        .ok()
+        .flatten()
+}
+
+// A valid feed may target a different OS or release channel.
+fn checked_manifest(
+    manifest: &Value,
+    base: &Url,
+    platform: UpdatePlatform,
+    abi: Option<&str>,
+    include_prerelease: bool,
+) -> Result<Option<UpdateInfo>, Error> {
     let raw = manifest["version"].as_str().unwrap_or_default();
-    let version = AppVersion::parse(raw)?;
-    let assets = &manifest["assets"];
+    let version = AppVersion::parse(raw)
+        .ok_or_else(|| Error::InvalidResponse("latest.json 版本号无效".into()))?;
+    let assets = manifest["assets"]
+        .as_object()
+        .ok_or_else(|| Error::InvalidResponse("latest.json 缺少 assets 对象".into()))?;
+    let beta = version.beta.is_some() || manifest["prerelease"].as_bool() == Some(true);
+    if beta && !include_prerelease {
+        return Ok(None);
+    }
     let split = abi
         .filter(|_| platform == UpdatePlatform::Android)
         .map(|a| format!("android-{a}"));
-    let asset = split
-        .and_then(|k| assets.get(k))
-        .or_else(|| assets.get(platform.key()))?;
-    let beta = manifest["prerelease"].as_bool() == Some(true);
-    if beta && !include_prerelease {
-        return None;
-    }
-    // Relative package addresses are allowed.
-    let url = base.join(asset["url"].as_str()?).ok()?;
-    Some(UpdateInfo {
+    let Some(asset) = split
+        .and_then(|k| assets.get(&k))
+        .or_else(|| assets.get(platform.key()))
+    else {
+        return Ok(None);
+    };
+    let url = asset["url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| base.join(s).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .ok_or_else(|| {
+            Error::InvalidResponse(format!("latest.json 的 {} 安装包地址无效", platform.key()))
+        })?;
+    Ok(Some(UpdateInfo {
         version,
         label: format!("v{raw}{}", if beta { "（测试版）" } else { "" }),
         prerelease: beta,
@@ -303,7 +328,7 @@ pub fn manifest_release(
         sha256: asset["sha256"].as_str().map(str::to_lowercase),
         published_ms: date_ms(&manifest["published_at"]),
         via_proxy: false,
-    })
+    }))
 }
 
 fn client(identity: &ClientIdentity, timeout: Duration) -> Result<reqwest::Client, Error> {
@@ -325,7 +350,7 @@ async fn get_following(
     accept: Option<&str>,
 ) -> Result<reqwest::Response, Error> {
     let mut next = Url::parse(url).map_err(|e| Error::InvalidAddress(format!("{e}")))?;
-    for _ in 0..6 {
+    for hop in 0..6 {
         let target = match proxy {
             Some(p) => proxify(&next, p),
             None => next.to_string(),
@@ -334,13 +359,17 @@ async fn get_following(
         if let Some(a) = accept {
             req = req.header("Accept", a);
         }
-        let response = req.send().await.map_err(|e| {
-            Error::from(e.without_url()).context(&format!("update GET {}", next.path()))
-        })?;
+        let response = req
+            .send()
+            .await
+            .map_err(|e| Error::from(e.without_url()).context(&format!("update GET hop={hop}")))?;
         let status = response.status();
         log::emit(
             Level::Debug,
-            &format!("update GET {} -> {}", next.path(), status.as_u16()),
+            &format!(
+                "operation=update stage=http hop={hop} status={}",
+                status.as_u16()
+            ),
         );
         if status.is_redirection() {
             let location = response
@@ -391,10 +420,15 @@ async fn fetch_latest(
         .await
         .map_err(|_| Error::InvalidResponse("更新信息格式不对".into()))?;
     Ok(if manifest.is_empty() {
+        if !body.is_array() {
+            return Err(Error::InvalidResponse(
+                "update: expected a GitHub releases array".into(),
+            ));
+        }
         best_github_release(&body, platform, abi, config.include_prerelease)
     } else {
         let base = Url::parse(manifest).map_err(|e| Error::InvalidAddress(e.to_string()))?;
-        manifest_release(&body, &base, platform, abi, config.include_prerelease)
+        checked_manifest(&body, &base, platform, abi, config.include_prerelease)?
     })
 }
 
@@ -425,7 +459,10 @@ pub async fn update_check(
         Err(e) if !via_proxy && proxy.is_some() => {
             log::emit(
                 Level::Info,
-                &format!("update check direct failed, retry via proxy: {e}"),
+                &format!(
+                    "operation=update stage=check errorCode={} retry=proxy",
+                    e.code()
+                ),
             );
             via_proxy = true;
             fetch_latest(&http, &config, platform, abi.as_deref(), proxy).await?
@@ -437,8 +474,27 @@ pub async fn update_check(
         .map(|f| UpdateInfo { via_proxy, ..f }))
 }
 
-/// Downloads the package into `dir` (emptied first) under a fixed name and
-/// checks its SHA-256. Refuses a package without a checksum.
+/// Own only our unfinished file. A cancelled future must leave the previous
+/// verified installer and unrelated files in the caller's directory intact.
+struct PartialPackage(std::path::PathBuf);
+
+impl Drop for PartialPackage {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::emit(
+                    Level::Warn,
+                    &format!(
+                        "operation=update stage=cleanup outcome=failed errorCode={:?}",
+                        e.kind()
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Publish the fixed platform filename only after verifying the complete file.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn update_download(
     identity: ClientIdentity,
@@ -457,14 +513,27 @@ pub async fn update_download(
                     .into(),
             )
         })?;
+    if dir.trim().is_empty() || info.size.is_some_and(|n| n <= 0) {
+        return Err(Error::InvalidArgument(
+            "update_download: specify a directory and a positive size or None".into(),
+        ));
+    }
+    let url = Url::parse(&info.download_url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .ok_or_else(|| {
+            Error::InvalidAddress("update_download: expected an HTTP(S) package URL".into())
+        })?;
     let dir = std::path::PathBuf::from(dir);
-    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| Error::Storage(format!("update dir: {e}")))?;
-    // Fixed name: the URL's last segment could hold ..\ after decoding.
-    let file = dir.join(match info.download_url.to_lowercase().ends_with(".apk") {
-        true => "viora-update.apk",
-        false => "viora-update-setup.exe",
-    });
+    // UpdateFileProvider requires this exact name even for an opaque CDN URL.
+    let file = dir.join(
+        if cfg!(target_os = "android") || url.path().to_ascii_lowercase().ends_with(".apk") {
+            "viora-update.apk"
+        } else {
+            "viora-update-setup.exe"
+        },
+    );
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
@@ -478,10 +547,22 @@ pub async fn update_download(
     if status != 200 {
         return Err(Error::ServerError(format!("下载失败：HTTP {status}")));
     }
-    let total = response.content_length().map(|l| l as i64).or(info.size);
-    let mut out =
-        std::fs::File::create(&file).map_err(|e| Error::Storage(format!("update file: {e}")))?;
+    let total = info
+        .size
+        .or_else(|| response.content_length().and_then(|n| n.try_into().ok()));
+    let staging = dir.join(format!(".viora-{}.part", crate::net::random_hex(2)));
+    let handle = std::fs::File::create_new(&staging)
+        .map_err(|e| Error::Storage(format!("update staging: {e}")))?;
+    // Declaration order closes the handle before cleanup on Windows.
+    let partial = PartialPackage(staging);
+    let mut out = handle;
     let mut hash = Sha256::new();
+    let invalid = |reason: &str, received: i64, message: &str| {
+        log::emit(Level::Warn, &format!(
+            "operation=update stage=verify outcome=failed reason={reason} received={received} expected={total:?}"
+        ));
+        Error::InvalidResponse(message.into())
+    };
     let mut received = 0i64;
     let mut last = Instant::now();
     while let Some(chunk) = response
@@ -489,6 +570,9 @@ pub async fn update_download(
         .await
         .map_err(|e| Error::from(e.without_url()).context("update download"))?
     {
+        if total.is_some_and(|n| chunk.len() as i64 > n - received) {
+            return Err(invalid("oversize", received, "更新包超出声明大小"));
+        }
         out.write_all(&chunk)
             .map_err(|e| Error::Storage(format!("update file: {e}")))?;
         hash.update(&chunk);
@@ -502,15 +586,21 @@ pub async fn update_download(
     }
     out.flush()
         .map_err(|e| Error::Storage(format!("update file: {e}")))?;
+    drop(out);
+    if received == 0 || total.is_some_and(|n| n != received) {
+        return Err(invalid("size", received, "更新包大小不符，请重试"));
+    }
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err(invalid(
+            "digest",
+            received,
+            "安装包校验失败（SHA-256 不一致），请重试",
+        ));
+    }
+    std::fs::rename(&partial.0, &file)
+        .map_err(|e| Error::Storage(format!("update publish: {e}")))?;
     if let Some(p) = &progress {
         p.progress(received, total);
-    }
-    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if actual != expected {
-        let _ = std::fs::remove_file(&file);
-        return Err(Error::InvalidResponse(
-            "安装包校验失败（SHA-256 不一致），请重试".into(),
-        ));
     }
     Ok(file.to_string_lossy().into_owned())
 }

@@ -45,6 +45,7 @@ internal abstract class PlayerPanel : Grid
         _scroll = Horizontal(_cards);
         _scroll.Height = cardsHeight;
         _scroll.VerticalAlignment = VerticalAlignment.Bottom;
+        _scroll.Loaded += (_, _) => CenterSelection();
         Children.Add(_scroll);
         // The page's click-to-pause must not see clicks between the cards.
         Tapped += (_, e) => e.Handled = true;
@@ -59,7 +60,8 @@ internal abstract class PlayerPanel : Grid
         foreach (var (label, selected, pick) in groups)
         {
             var button = PlayerUi.TextButton(PlayerUi.ButtonLabel(label), pick, selected);
-            if (selected) button.Loaded += (_, _) => button.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+            if (selected) button.Loaded += static (sender, _) =>
+                ((Button)sender).StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
             _head.Children.Add(button);
         }
         if (note is null) return;
@@ -101,16 +103,18 @@ internal abstract class PlayerPanel : Grid
             view.Tapped += (_, e) => { e.Handled = true; pick(); };
             _cards.Children.Add(view);
         }
-        if (keep || _selected < 0) return;
-        // Opens at the current one, in the middle.
-        void Center()
-        {
-            var width = cards[entry].View.Width + 20;
-            _scroll.UpdateLayout();
-            _scroll.ChangeView(Math.Max(0, entry * width - (_scroll.ViewportWidth - cards[entry].View.Width) / 2), null, null, true);
-        }
-        if (_scroll.IsLoaded) Center();
-        else _scroll.Loaded += (_, _) => Center();
+        if (!keep && _scroll.IsLoaded) CenterSelection();
+    }
+
+    // The initial season may already have been replaced by the time Loaded runs.
+    // Don't keep a reference to the first set of cards or its episode artwork.
+    private void CenterSelection()
+    {
+        _scroll.UpdateLayout();
+        if (_selected < 0 || _selected >= _items.Count) return;
+        var width = _items[_selected].View.Width;
+        var offset = _selected * (width + _cards.Spacing) - (_scroll.ViewportWidth - width) / 2;
+        _scroll.ChangeView(Math.Max(0, offset), null, null, true);
     }
 
     private void Select(int index, bool hover = false)

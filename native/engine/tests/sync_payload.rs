@@ -120,3 +120,65 @@ fn replacing_merge_removes_servers_the_cloud_no_longer_has() {
     assert_eq!((left.len(), left[0].kind), (1, ServerKind::Plex));
     assert!(sync_merge_servers(store, "{}".into(), HashMap::new(), false).is_err());
 }
+
+#[test]
+fn replacement_rejects_partially_unreadable_lists_before_deleting_servers() {
+    let store = Store::in_memory().unwrap();
+    let old = json!({"type":"emby","lines":[{"url":"home"}]});
+    sync_merge_servers(
+        store.clone(),
+        json!([old]).to_string(),
+        HashMap::new(),
+        false,
+    )
+    .unwrap();
+    let before = store.servers().unwrap();
+    for bad in [
+        Value::Null,
+        json!({"lines":[]}),
+        json!({"lines":[{"url":" "}]}),
+        json!({"lines":[{"url":"https://"}]}),
+        json!({"type":"unknown","lines":[{"url":"home"}]}),
+        json!({"type":42,"lines":[{"url":"home"}]}),
+        json!({"username":[],"lines":[{"url":"home"}]}),
+    ] {
+        let list = json!([{"type":"plex","lines":[{"url":"cloud"}]},bad]);
+        let err =
+            sync_merge_servers(store.clone(), list.to_string(), HashMap::new(), true).unwrap_err();
+        assert!(err.to_string().contains("servers[1]"), "{err}");
+        assert_eq!(store.servers().unwrap(), before);
+    }
+    let cleared = sync_merge_servers(store.clone(), "[]".into(), HashMap::new(), true).unwrap();
+    assert_eq!(cleared.removed, 1);
+    assert!(store.servers().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_last_section_rolls_back_server_deletion_pending_stops_and_settings() {
+    use viora_engine::settings_sync::sync_apply_payload;
+    use viora_engine::store::PendingReport;
+    let store = Store::in_memory().unwrap();
+    sync_merge_servers(
+        store.clone(),
+        json!([{"lines":[{"url":"home"}]}]).to_string(),
+        HashMap::new(),
+        false,
+    )
+    .unwrap();
+    let before = store.servers().unwrap();
+    let stop = PendingReport {
+        server_id: before[0].id.clone(),
+        account: "owner".into(),
+        item_id: "i".into(),
+        source_id: "s".into(),
+        position_ms: 42_000,
+        at_ms: 2,
+        play_session_id: None,
+    };
+    store.save_pending_report(stop.clone()).unwrap();
+    let payload = json!({"viora":1,"servers":[],"proxy":{"baseUrl":"https://p"},"ratings":{"settings":"broken"}});
+    assert!(sync_apply_payload(store.clone(), payload.to_string(), HashMap::new(), true).is_err());
+    assert_eq!(store.servers().unwrap(), before);
+    assert_eq!(store.pending_reports().unwrap(), [stop]);
+    assert_eq!(store.setting("config.proxy".into()).unwrap(), None);
+}

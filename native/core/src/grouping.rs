@@ -102,28 +102,40 @@ fn group(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
 fn group_by_alias(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut index: HashMap<_, Vec<usize>> = HashMap::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(rows.len());
+    // A TMDB miss can only match a copy without TMDB, via a shared weaker
+    // key. Avoid walking every same-name remake when none has such a copy.
+    let mut weak = HashSet::new();
     for (i, row) in rows.iter().enumerate() {
-        let group = row
-            .keys()
-            .find_map(|key| {
-                index
-                    .get(&key)?
-                    .iter()
-                    .copied()
-                    .find(|&g| groups[g].iter().any(|&j| row.matches(&rows[j])))
+        let direct = row.ids[0].and_then(|id| index.get(&(row.kind, 0, id))?.first().copied());
+        let group = direct
+            .or_else(|| {
+                if row.ids[0].is_some() && !row.keys().skip(1).any(|k| weak.contains(&k)) {
+                    return None;
+                }
+                row.keys().find_map(|key| {
+                    index
+                        .get(&key)?
+                        .iter()
+                        .copied()
+                        .find(|&g| groups[g].iter().any(|&j| row.matches(&rows[j])))
+                })
             })
             .unwrap_or(groups.len());
         if !seen.insert((per_group.then_some(group), row.scope, row.item)) {
             continue;
         }
-        if group == groups.len() {
+        let new_group = group == groups.len();
+        if new_group {
             groups.push(Vec::new());
         }
         groups[group].push(i);
         for key in row.keys() {
+            if row.ids[0].is_none() {
+                weak.insert(key);
+            }
             let hits = index.entry(key).or_default();
-            if !hits.contains(&group) {
+            if new_group || !hits.contains(&group) {
                 hits.push(group);
             }
         }

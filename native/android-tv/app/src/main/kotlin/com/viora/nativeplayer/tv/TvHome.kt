@@ -101,17 +101,17 @@ private class HeroView(private val app: EngineTvActivity, private val turned: ()
     fun waiting() = instead {
         fun block(w: Int, h: Int, below: Int, radius: Float = 10f) = addView(View(context).apply { background = Tv.round(0x1FFFFFFF, radius) }, linear(w, h, bottom = below))
         block(160, 32, 24); block(560, 84, 24); block(360, 26, 20); block(780, 24, 14); block(620, 24, 32)
-        addView(PillButton(context, "正在加载推荐").apply { isEnabled = false })
+        addView(PillButton(context, "正在加载推荐"), linear())
     }
 
     fun note(title: String, words: String, action: String, run: () -> Unit) = instead {
         addView(context.text(72, face = Tv.BLACK, value = title))
         addView(context.text(24, Tv.TEXT2, value = words), linear(top = 20, bottom = 36))
-        addView(PillButton(context, action, Icon.REFRESH, onPress = run))
+        addView(PillButton(context, action, Icon.REFRESH, onPress = run), linear())
     }
 
     fun welcome(addServer: (() -> Unit)?, setTmdb: (() -> Unit)?) = instead {
-        addView(context.tag("开始使用", size = 20, padH = 12, padV = 4))
+        addView(context.tag("开始使用", size = 20, padH = 12, padV = 4), linear())
         addView(context.text(112, face = Tv.BLACK, value = "欢迎使用 Viora").apply { letterSpacing = 6f / 112 }, linear(top = 22, bottom = 22))
         addView(context.text(24, Tv.TEXT2, lines = 3, height = 1.7f, value = listOfNotNull(
             "添加 Emby、Jellyfin、Plex 或飞牛影视服务器后，这里会显示继续观看和最近入库。".takeIf { addServer != null },

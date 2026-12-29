@@ -82,9 +82,25 @@ internal sealed partial class ShellWindow
         int railIndex = _root.Children.IndexOf(_railShade);
         _root.Children.Insert(Math.Max(0, railIndex), page);
         _enginePage = page;
+        if (page is EngineListPage list)
+        {
+            list.DialogChanged = UpdateDialogChrome;
+            UpdateDialogChrome();
+        }
         UpdateCaption();
         PaintPins();
         return page;
+    }
+
+    // Main pages are below the global rail and clock. Modal dialogs fill that
+    // same page, so neither overlay may paint or take input above a dialog.
+    private void UpdateDialogChrome()
+    {
+        var modal = _enginePage is EngineListPage { HasDialog: true };
+        _rail.Visibility = _top.Visibility = modal ? Visibility.Collapsed : Visibility.Visible;
+        if (!modal) return;
+        _hover = false;
+        _railShade.Visibility = Visibility.Collapsed;
     }
 
     private Grid EnginePage(FrameworkElement content, bool scrolls = true)
@@ -122,10 +138,12 @@ internal sealed partial class ShellWindow
         _homeWarm?.Cancel();
         if (!keepBack) { _engineBack.Clear(); _enginePageGeneration++; ClearLayers(); }
         if (_enginePage is null) return;
+        if (_enginePage is EngineListPage list) list.DialogChanged = null;
         if (_enginePage is SettingsPage settings) settings.Leave();
         if (!keepBack && _enginePage is SearchPage) Engine.ResetSearch();
         _root.Children.Remove(_enginePage);
         _enginePage = null;
+        UpdateDialogChrome();
         if (_engineHome is { } home)
         {
             // A person's work or a network's shows lay over 首页: back on the card they came from.

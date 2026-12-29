@@ -213,9 +213,10 @@ internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
             if (at in 0 until ids.lastIndex) MenuItem("向后移动", Icon.ARROW_FORWARD) { browser.move(id, 1); draw() } else null,
             MenuItem("删除", Icon.DELETE_OUTLINE, danger = true) {
                 stage.confirm("删除「$name」？", "会删除这台服务器的登录信息和聚合索引，服务器上的内容和观看记录不受影响。", "删除", Icon.DELETE_FOREVER, danger = true) {
-                    browser.removeServer(id)
-                    draw()
-                    stage.toast("已删除「$name」")
+                    work("删除失败：") {
+                        browser.removeServer(id)
+                        stage.toast("已删除「$name」")
+                    }
                 }
             },
         ))
@@ -630,6 +631,7 @@ internal class ServerFormPage(app: EngineTvActivity, private val id: String?) : 
         save.label = "正在连接…"
         scope.launch {
             try {
+                if (id != null && browser.draft(id) != draft) throw FormException("服务器配置已变更，请返回后重新编辑")
                 val saved = browser.saveServer(ServerDraft(id, kind, name.value, rows.map { it.name.value to it.url.value }, https, user.value, password.value, agent.value, proxied, adult))
                 stage.toast("已保存「${nameOf(saved)}」")
                 app.reindex(saved.id)

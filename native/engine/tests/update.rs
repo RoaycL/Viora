@@ -120,3 +120,105 @@ async fn direct_failure_falls_back_to_the_proxy_and_the_package_is_verified() {
     .is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn malformed_feed_is_not_up_to_date_and_missing_flags_never_promote_a_beta() {
+    use serde_json::json;
+    for (body, malformed) in [
+        (json!({"error":"temporary failure"}), true),
+        (json!({"version":"1.0.0","assets":{"windows":{}}}), true),
+        (
+            json!({"version":"1.0.0","assets":{"android":{"url":"a.apk"}}}),
+            false,
+        ),
+        (
+            json!({"version":"1.0.0","assets":{"windows":{"url":"file:///setup.exe"}}}),
+            true,
+        ),
+        (
+            json!({"version":"1.0.0-beta2","assets":{"windows":{"url":"setup.exe"}}}),
+            false,
+        ),
+    ] {
+        let (base, _) = serve_raw(Box::new(move |_| {
+            reply("200 OK", "", body.to_string().as_bytes())
+        }));
+        let config = UpdateConfig {
+            github_owner: String::new(),
+            github_repo: String::new(),
+            manifest_url: format!("{base}/latest.json"),
+            include_prerelease: false,
+            proxy_base: String::new(),
+            use_proxy: false,
+        };
+        let result = update_check(
+            identity(),
+            config,
+            UpdatePlatform::Windows,
+            None,
+            app_version_parse("0.18.0".into()).unwrap(),
+        )
+        .await;
+        if malformed {
+            assert!(
+                matches!(result, Err(viora_engine::Error::InvalidResponse(_))),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_update_preserves_the_last_good_file_and_unrelated_files() {
+    let (base, _) = serve_raw(Box::new(|r| {
+        if r.target.starts_with("/cut") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort".to_vec()
+        } else {
+            reply("200 OK", "", PACKAGE)
+        }
+    }));
+    let dir = std::env::temp_dir().join(viora_engine::net::random_hex(2));
+    std::fs::create_dir(&dir).unwrap();
+    let dest = dir.join("viora-update.apk");
+    let other = dir.join("keep");
+    std::fs::write(&dest, "old").unwrap();
+    std::fs::write(&other, "keep").unwrap();
+    let sha = format!("{:x}", Sha256::digest(PACKAGE));
+    for request in ["cut.apk", "wrong.apk", "new.apk?download=1"] {
+        let info = viora_engine::update::UpdateInfo {
+            version: app_version_parse("1.0.0".into()).unwrap(),
+            prerelease: false,
+            label: String::new(),
+            notes: String::new(),
+            published_ms: None,
+            via_proxy: false,
+            download_url: format!("{base}/{request}"),
+            size: None,
+            sha256: Some(if request == "wrong.apk" {
+                "0".repeat(64)
+            } else {
+                sha.clone()
+            }),
+        };
+        let result = update_download(
+            identity(),
+            info,
+            String::new(),
+            dir.to_string_lossy().into_owned(),
+            None,
+        )
+        .await;
+        if request.starts_with("new") {
+            assert_eq!(std::path::PathBuf::from(result.unwrap()), dest);
+            assert_eq!(std::fs::read(&dest).unwrap(), PACKAGE);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        }
+        assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

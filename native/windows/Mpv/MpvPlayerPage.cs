@@ -85,6 +85,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly Grid _skipHost = new() { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
     private readonly Border _info;
     private readonly StackPanel _infoRows = new() { Spacing = 8, Margin = new Thickness(0, 16, 0, 0) };
+    private readonly List<(TextBlock Key, TextBlock Value)> _infoFields = [];
     private readonly Border _error;
     private readonly TextBlock _errorText = PlayerUi.Text(22, color: 0xFFFF6B6B);
     private readonly Border _toast;
@@ -154,6 +155,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } });
         _seekText.HorizontalAlignment = HorizontalAlignment.Center;
         _info = BuildInfo();
+        _seekBar.InfoPanel = _info;
         _error = BuildError();
         _toast = PlayerUi.Glass(30, new Thickness(32, 16, 32, 16), _toastText);
 
@@ -207,7 +209,6 @@ internal sealed partial class MpvPlayerPage : Grid
         _design.Children.Add(_skipHost);
         _info.HorizontalAlignment = HorizontalAlignment.Right;
         _info.VerticalAlignment = VerticalAlignment.Top;
-        _info.Margin = new Thickness(0, 150, PlayerUi.SafeH, 0);
         _info.Visibility = Visibility.Collapsed;
         _design.Children.Add(_info);
         Middle(_error);
@@ -278,7 +279,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _bar = new Border { Padding = new Thickness(28, 18, 28, 12), Child = column, Background = PlayerUi.Brush(0) };
         _bar.VerticalAlignment = VerticalAlignment.Bottom;
         _bar.Margin = new Thickness(PlayerUi.SafeH - 28, 0, PlayerUi.SafeH - 28, PlayerUi.SafeV - 12 - 12);
-        _bar.SizeChanged += (_, _) => PlaceSubtitles();
+        _bar.SizeChanged += (_, _) => { PlaceSubtitles(); PlaceRightOverlays(); };
         HoverKeepsOsd(_bar);
         _osd.Children.Add(_bar);
 
@@ -311,9 +312,20 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         var title = PlayerUi.Text(28, bold: true);
         title.Text = "媒体信息";
-        var glass = PlayerUi.Glass(24, new Thickness(28), new StackPanel { Children = { title, _infoRows } });
+        var body = new StackPanel { Children = { title, _infoRows } };
+        var scroll = new ScrollViewer
+        {
+            Content = body, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        };
+        var glass = PlayerUi.Glass(24, new Thickness(28), scroll);
         glass.Width = 620;
+        // Let clicks reach the video unless a short window really needs scrolling.
         glass.IsHitTestVisible = false;
+        void CheckOverflow(object sender, SizeChangedEventArgs e) =>
+            glass.IsHitTestVisible = body.ActualHeight > scroll.ActualHeight + 1;
+        body.SizeChanged += CheckOverflow;
+        scroll.SizeChanged += CheckOverflow;
         return glass;
     }
 
@@ -338,7 +350,7 @@ internal sealed partial class MpvPlayerPage : Grid
                 },
             },
         });
-        glass.Width = 900;
+        glass.MaxWidth = 900;
         return glass;
     }
 
@@ -350,6 +362,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _scale.ScaleX = _scale.ScaleY = k;
         _design.Width = ActualWidth / k;
         _design.Height = ActualHeight / k;
+        _info.MaxWidth = Math.Max(0, _design.Width - 2 * PlayerUi.SafeH);
         _toast.Margin = new Thickness(0, 0, 0, Math.Max(0, (_design.Height - 58) * 0.07));
         _menu.CloseAll();
         PlaceSubtitles();
@@ -389,7 +402,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _defaultSubtitle = null;
         _pendingSeek = null;
         _error.Visibility = Visibility.Collapsed;
-        _title.Text = stream.Title;
+        _title.Text = _miniTitle.Text = stream.Title;
         if (newViewing) Reset(stream);
         ShowOsd();
         _tick.Start();
@@ -703,6 +716,8 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Fail(string message)
     {
+        // The mini overlay owns the whole hit area, including the retry and back buttons.
+        LeaveMini();
         _errorText.Text = message;
         _error.Visibility = Visibility.Visible;
         ShowOsd();
@@ -1032,7 +1047,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         _host.Frame(_osdShown || _mini, _mini);
         PlaceSubtitles();
-        PlaceSkip();
+        PlaceRightOverlays();
     }
 
     // ---- 片头 / 片尾 ----
@@ -1106,17 +1121,21 @@ internal sealed partial class MpvPlayerPage : Grid
                 _skipHost.Children.Add(SkipPill(action.NextEpisode ? "下一集" : "跳过" + PlayerRules.SegmentName(action.Segment.Kind),
                     action.NextEpisode ? PlayerIcons.SkipNext : PlayerIcons.FastForward, null, () => DoSkip(action)));
         }
-        PlaceSkip();
+        PlaceRightOverlays();
     }
 
     /// <summary>The 「跳过」 pill leaves the picture after three seconds and comes back with the controls.</summary>
     private bool SkipShown => _countdown is not null || _skip is not null && (_osdShown || (DateTime.UtcNow - _skipSince).TotalSeconds < SkipButtonSeconds);
 
-    private void PlaceSkip()
+    private void PlaceRightOverlays()
     {
-        _skipHost.Visibility = SkipShown && !_mini && _adjuster is null ? Visibility.Visible : Visibility.Collapsed;
-        var bottom = !_osdShown ? 110 : _panel is null ? 250 : 420;
+        var show = SkipShown && !_mini && _adjuster is null;
+        _skipHost.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        var bar = _osdShown ? _bar.ActualHeight + _bar.Margin.Bottom + 16 : 0;
+        var bottom = !_osdShown ? 110 : Math.Max(bar, _panel is null ? 250 : 420);
         if (_skipHost.Margin.Bottom != bottom) _skipHost.Margin = new Thickness(0, 0, PlayerUi.SafeH, bottom);
+        var inset = show ? bottom + _skipHost.ActualHeight + 16 : Math.Max(PlayerUi.SafeV, bar);
+        if (_info.Margin.Bottom != inset) _info.Margin = new Thickness(0, 150, PlayerUi.SafeH, inset);
     }
 
     private static Button SkipPill(string text, string icon, FrameworkElement? before, Action click)
@@ -1187,7 +1206,7 @@ internal sealed partial class MpvPlayerPage : Grid
         ring.Children.Add(number);
         _skipHost.Children.Clear();
         _skipHost.Children.Add(SkipPill("下一集", PlayerIcons.SkipNext, ring, () => { StopCountdown(); PlayNeighbour(1); }));
-        PlaceSkip();
+        PlaceRightOverlays();
     }
 
     private void StopCountdown()
@@ -1196,7 +1215,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_countdown is null) return;
         _countdown = null;
         _skipHost.Children.Clear();
-        PlaceSkip();
+        PlaceRightOverlays();
     }
 
     // ---- 弹幕 ----
@@ -1450,27 +1469,39 @@ internal sealed partial class MpvPlayerPage : Grid
         };
         rows.AddRange(_segments.Select(s => (PlayerRules.SegmentName(s.Kind),
             (string?)$"{PlayerRules.Clock(s.StartMs / 1000.0)} – {PlayerRules.Clock(s.EndMs / 1000.0)} · {PlayerRules.ProviderName(s.Provider)}")));
-        _infoRows.Children.Clear();
+        // The panel refreshes every second. Keep its scroll extent and reuse its text runs.
+        var index = 0;
         foreach (var (name, value) in rows)
         {
             if (string.IsNullOrEmpty(value)) continue;
-            var key = PlayerUi.Text(18, color: PlayerUi.TextTertiary);
-            key.Text = name;
-            key.Width = 130;
-            key.VerticalAlignment = VerticalAlignment.Top;
-            var text = PlayerUi.Text(18);
-            text.Text = value;
-            text.TextWrapping = TextWrapping.Wrap;
-            var line = new Grid();
-            Line(line, 1, key, text);
-            _infoRows.Children.Add(line);
+            if (index == _infoFields.Count)
+            {
+                var key = PlayerUi.Text(18, color: PlayerUi.TextTertiary);
+                key.Width = 130;
+                key.VerticalAlignment = VerticalAlignment.Top;
+                var text = PlayerUi.Text(18);
+                text.TextWrapping = TextWrapping.Wrap;
+                var line = new Grid { ColumnSpacing = 10 };
+                Line(line, 1, key, text);
+                _infoRows.Children.Add(line);
+                _infoFields.Add((key, text));
+            }
+            var field = _infoFields[index++];
+            if (field.Key.Text != name) field.Key.Text = name;
+            if (field.Value.Text != value) field.Value.Text = value;
+        }
+        while (_infoFields.Count > index)
+        {
+            _infoRows.Children.RemoveAt(index);
+            _infoFields.RemoveAt(index);
         }
     }
 
     private void ToggleInfo()
     {
+        if (_mini) return;
         var show = _info.Visibility != Visibility.Visible;
-        if (show) ShowInfo();
+        if (show) { PlaceRightOverlays(); ShowInfo(); }
         _info.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -1551,7 +1582,7 @@ internal sealed partial class MpvPlayerPage : Grid
         ClosePanel();
         _seekBar.ShotHover(null);
         _seekGlass.Visibility = Visibility.Collapsed;
-        if (_info.Visibility == Visibility.Visible) ToggleInfo();
+        if (what != "small" && _info.Visibility == Visibility.Visible) ToggleInfo();
         ShowOsd();
         switch (what)
         {

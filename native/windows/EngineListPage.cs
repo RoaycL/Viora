@@ -22,7 +22,7 @@ internal abstract class EngineListPage : EngineRowsPage
     protected const uint Accent = 0xFFA9B6FF, Muted = 0x66FFFFFF, Good = 0xFF5BE38A, Warn = 0xFFFFC56B, Bad = 0xFFFF6B6B;
 
     private readonly List<string> _order = [];
-    private double _width, _height;
+    private double _width;
 
     protected EngineListPage(UIElement? glow = null, double bottom = 200) : base(ShellLayout.ContentLeft, 0, plain: true, glow: glow) =>
         Column.Padding = new Thickness(0, ShellLayout.PageTop, 0, bottom);
@@ -40,8 +40,7 @@ internal abstract class EngineListPage : EngineRowsPage
 
     protected override void Fit(double width, double height)
     {
-        (_width, _height) = (width, height);
-        if (_form is { } form) form.Panel.MaxHeight = Math.Max(300, height - 120);
+        _width = width;
         foreach (var wall in Walls) wall.Fit(width);
     }
 
@@ -95,13 +94,30 @@ internal abstract class EngineListPage : EngineRowsPage
         words.Margin = new Thickness(gap, 12, 0, 0);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right };
         foreach (var b in right) buttons.Children.Add(b);
-        var view = new Grid { MinHeight = 68, ColumnSpacing = 24 };
+        var view = new Grid { MinHeight = 68, RowSpacing = 0 };
+        view.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        view.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         view.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         view.ColumnDefinitions.Add(new ColumnDefinition());
         view.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var heading = Title(title);
         heading.MaxWidth = 1000;
-        view.ColumnSpacing = 0;
+        // Auto columns otherwise measure a long library name and all the sort
+        // buttons at full width, pushing the last buttons beyond the viewport.
+        void FitHeading()
+        {
+            var room = view.ActualWidth;
+            if (room <= 0) return;
+            var below = buttons.ActualWidth + 300 > room;
+            SetRow(buttons, below ? 1 : 0);
+            SetColumn(buttons, below ? 0 : 2);
+            SetColumnSpan(buttons, below ? 3 : 1);
+            buttons.Margin = new Thickness(0, below ? 12 : 0, 0, 0);
+            var available = room - (below ? 0 : buttons.ActualWidth);
+            heading.MaxWidth = Math.Clamp(available - Math.Min(200, available / 3), 0, 1000);
+        }
+        view.SizeChanged += (_, _) => FitHeading();
+        buttons.SizeChanged += (_, _) => FitHeading();
         SetColumn(words, 1);
         SetColumn(buttons, 2);
         view.Children.Add(heading);
@@ -200,16 +216,23 @@ internal abstract class EngineListPage : EngineRowsPage
         var text = Words(message, 20, PlayerUi.TextSecondary, wrap: true);
         text.LineHeight = 30;
         text.Margin = new Thickness(0, 12, 0, 32);
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right, Children = { no, yes } };
+        SetRow(actions, 1);
         var panel = new Border
         {
-            Width = 640, CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920), BorderBrush = PlayerUi.Brush(0x14FFFFFF), BorderThickness = new Thickness(1),
-            Padding = new Thickness(40, 36, 40, 32), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-            Child = new StackPanel
+            MaxWidth = 640, Margin = new Thickness(24), CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920), BorderBrush = PlayerUi.Brush(0x14FFFFFF), BorderThickness = new Thickness(1),
+            Padding = new Thickness(40, 36, 40, 32), VerticalAlignment = VerticalAlignment.Center,
+            Child = new Grid
             {
+                RowDefinitions = { new RowDefinition(), new RowDefinition { Height = GridLength.Auto } },
                 Children =
                 {
-                    Words(title, 32, bold: true, wrap: true), text,
-                    new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right, Children = { no, yes } },
+                    new ScrollViewer
+                    {
+                        Content = new StackPanel { Children = { Words(title, 32, bold: true, wrap: true), text } },
+                        IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Disabled,
+                    },
+                    actions,
                 },
             },
         };
@@ -218,6 +241,7 @@ internal abstract class EngineListPage : EngineRowsPage
         cover.RightTapped += (_, e) => e.Handled = true;
         _asked = (cover, no, yes, answer, back);
         Cover(cover);
+        DialogChanged?.Invoke();
         no.Loaded += (_, _) => no.Focus(back?.FocusState == FocusState.Keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         return answer.Task;
     }
@@ -246,13 +270,14 @@ internal abstract class EngineListPage : EngineRowsPage
         if (_asked is not { } asked) return;
         _asked = null;
         Uncover(asked.View);
+        DialogChanged?.Invoke();
         if (asked.Back is not { XamlRoot: not null } back || !back.Focus(FocusState.Programmatic)) FocusFirst(FocusState.Programmatic);
         asked.Answer.TrySetResult(yes);
     }
 
     // ---- a form over the page ----
 
-    private sealed record OpenForm(FrameworkElement View, Border Panel, StackPanel Rows, ScrollViewer Scroll, List<IReadOnlyList<Control>> Stops, Control? Back, Action? Closed);
+    private sealed record OpenForm(FrameworkElement View, StackPanel Rows, ScrollViewer Scroll, List<IReadOnlyList<Control>> Stops, Control? Back, Action? Closed);
     private OpenForm? _form;
     private bool _saving;
 
@@ -340,15 +365,16 @@ internal abstract class EngineListPage : EngineRowsPage
         }
         var panel = new Border
         {
-            Width = width, MaxHeight = Math.Max(300, _height - 120), CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920),
+            MaxWidth = width, Margin = new Thickness(24, 60, 24, 60), CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920),
             BorderBrush = PlayerUi.Brush(0x14FFFFFF), BorderThickness = new Thickness(1), Padding = padding,
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Child = inside,
+            VerticalAlignment = VerticalAlignment.Center, Child = inside,
         };
         var cover = new Grid { Background = PlayerUi.Brush(0x8C07080B), Children = { panel }, TabFocusNavigation = KeyboardNavigationMode.Cycle };
         cover.Tapped += (_, e) => { if (ReferenceEquals(e.OriginalSource, cover)) CloseForm(); };
         cover.RightTapped += (_, e) => e.Handled = true;
-        _form = new OpenForm(cover, panel, body, scroll, stops, back, closed);
+        _form = new OpenForm(cover, body, scroll, stops, back, closed);
         Cover(cover);
+        DialogChanged?.Invoke();
         var first = stops.SelectMany(s => s).FirstOrDefault();
         if (first is not null) first.Loaded += Once;
         void Once(object sender, RoutedEventArgs e)
@@ -386,6 +412,8 @@ internal abstract class EngineListPage : EngineRowsPage
     }
 
     public override bool HasOverlay => FormOpen || Busy;
+    internal bool HasDialog => FormOpen || _asked is not null;
+    internal Action? DialogChanged { get; set; }
     protected bool FormOpen => _form is not null;
     /// <summary>A menu or a question is open and takes the keys.</summary>
     protected bool Busy => _asked is not null || MenuOpen;
@@ -395,6 +423,7 @@ internal abstract class EngineListPage : EngineRowsPage
         if (_form is not { } form) return;
         _form = null;
         Uncover(form.View);
+        DialogChanged?.Invoke();
         form.Closed?.Invoke();
         if (form.Back is not { XamlRoot: not null } back || !back.Focus(FocusState.Programmatic)) FocusLast(FocusState.Programmatic);
     }

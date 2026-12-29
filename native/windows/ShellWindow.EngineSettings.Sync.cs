@@ -34,13 +34,12 @@ internal sealed partial class ShellWindow
 
         private void BuildSync()
         {
-            Intro("把这台电脑上的服务器、反向代理、TMDB、弹幕、片头片尾设置一键发送到电视；也可以接收手机或其他电脑发来的配置。");
+            Intro("把这台电脑上的服务器、反向代理、TMDB、弹幕、片头片尾设置一键发送到电视；也可以接收手机或其他电脑发来的配置。发送与接收只在局域网内直接传输，需要输入接收端的四位配对码。关闭页面或无操作五分钟后停止接收。传输未加密，请勿在公共 Wi-Fi 下使用。");
             Entry("发送到电视", "电视上先打开「设置 → 同步与备份 → 接收配置」", null, Send, 24);
             Entry("接收配置", "从手机或其他电脑导入（Windows 可能会询问防火墙权限）", null, Receive);
             Entry("配置备份", "导出全部配置到文件（含密码和 Key，请妥善保存）；导入时与现有配置合并", null, () => Do(Export), action: "导出", icon: PlayerIcons.FileDownloadOutlined,
                 more: EngineForm.Small(PlayerIcons.FileUploadOutlined, "导入", "导入配置备份", () => Do(Import)));
             BuildWebDav();
-            Text("small", "「发送 / 接收」只在局域网内直接传输，不经过任何外部服务器；接收页面关闭或 5 分钟没有操作后自动停止，需要输入电视上的 4 位配对码。传输没有加密，请不要在公共 Wi-Fi 下使用。", 20);
         }
 
 #if DEBUG
@@ -131,7 +130,7 @@ internal sealed partial class ShellWindow
             }
 
             looking = true;
-            OpenFormDialog("发送到电视", "电视上先打开「设置 → 同步与备份 → 接收配置」，再在这里选择电视、输入电视上显示的 4 位配对码。", Rows(), async () =>
+            OpenFormDialog("发送到电视", "电视上先打开「设置 → 同步与备份 → 接收配置」，选择电视并输入配对码。传输未加密，请使用可信局域网。", Rows(), async () =>
             {
                 if (looking) { Say("正在查找电视，请稍后再发送"); return false; }
                 // Never send to a stale device or a manual address hidden by the new scan.
@@ -166,10 +165,22 @@ internal sealed partial class ShellWindow
             var done = Pill("完成", PlayerIcons.Check, CloseForm);
             Button again = null!;
             again = Pill("重新开始接收", PlayerIcons.Refresh, () => _ = Open());
-            var words = new StackPanel { Children = { Words("接收配置", 36, bold: true), Step("1", "手机和这台电脑连同一个 Wi-Fi，用手机相机扫左边的二维码", 20),
+            var words = new StackPanel { Children = { Words("接收配置", 36, bold: true), Step("1", "手机和这台电脑连同一个 Wi-Fi，用手机相机扫描二维码", 20),
                 Step("2", "在打开的网页里填写服务器、代理、Key，点「发送到电视」"), Step("3", "或者在其他电脑的 Viora 里：设置 → 同步与备份 → 发送到电视"), state, lines,
                 new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Margin = new Thickness(0, 24, 0, 0), Children = { done, again } } } };
             var row = new Grid { ColumnSpacing = 48 };
+            row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            row.SizeChanged += (_, e) =>
+            {
+                // The two action buttons need their own row beside a 400 unit QR.
+                var narrow = e.NewSize.Width < 900;
+                SetColumnSpan(code, narrow ? 2 : 1);
+                SetRow(words, narrow ? 1 : 0);
+                SetColumn(words, narrow ? 0 : 1);
+                SetColumnSpan(words, narrow ? 2 : 1);
+                words.Margin = new Thickness(0, narrow ? 24 : 0, 0, 0);
+            };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition());
             SetColumn(words, 1);
@@ -376,12 +387,13 @@ internal sealed partial class ShellWindow
         {
             var c = Engine.WebDav();
             var auto = Engine.WebDavAuto;
-            var url = new EngineForm.Field("WebDAV 地址", c.Url, "https://dav.jianguoyun.com/dav/");
+            var url = new EngineForm.Field("WebDAV 地址", c.Url, "https://dav.jianguoyun.com/dav/",
+                help: "所有设备填写同一地址即可同步服务器、反向代理、播放 UA、TMDB、弹幕和片头片尾设置。缓冲等设备相关设置不会同步。");
             var user = new EngineForm.Field("用户名", c.Username);
             var password = new EngineForm.Field("密码（坚果云填应用密码）", c.Password, secret: true);
             var path = new EngineForm.Field("文件路径", c.Path, "Viora/viora-config.json");
             var phrase = new EngineForm.Field("加密口令（可选，所有设备一致）", c.Passphrase, secret: true);
-            Form("WebDAV 同步", "服务器、反向代理、播放 UA、TMDB、弹幕、片头片尾设置会存成 WebDAV 上的一个文件，每台设备填同样的地址即可保持一致。缓冲等跟设备有关的设置不同步。文件里有服务器密码，建议设置加密口令（所有设备填同一个）。",
+            Form("WebDAV 同步", "同步文件含有服务器密码，建议在所有设备上设置相同的加密口令。",
                 "保存并同步", async () =>
             {
                 var next = new WebDavConfig(url.Text, path.Text, user.Text, password.Text, phrase.Text);

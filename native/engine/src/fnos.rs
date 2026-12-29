@@ -70,7 +70,7 @@ pub struct FnosClient {
     identity: ClientIdentity,
     username: String,
     /// Kept in memory only, to sign in again once when the token expires.
-    password: Mutex<Option<String>>,
+    password: Option<String>,
     session: Mutex<Option<Session>>,
     http: reqwest::Client,
     /// Season guid → series guid (an episode only names its season).
@@ -95,7 +95,7 @@ impl FnosClient {
             base,
             identity,
             username: username.trim().to_owned(),
-            password: Mutex::new(None),
+            password: None,
             session: Mutex::new(None),
             http,
             season_series: Mutex::new(HashMap::new()),
@@ -112,7 +112,11 @@ impl FnosClient {
     }
 
     pub fn set_session(&mut self, user_id: &str, token: &str) {
-        *self.session.get_mut().expect("lock") = Some(Session {
+        let session = self.session.get_mut().expect("lock");
+        if session.as_ref().is_some_and(|s| s.user_id != user_id) {
+            self.password = None;
+        }
+        *session = Some(Session {
             user_id: user_id.to_owned(),
             token: token.to_owned(),
             device_id: self.identity.install_id.clone(),
@@ -155,7 +159,7 @@ impl FnosClient {
         path: &str,
         query: &[(&str, String)],
         data: Option<&Value>,
-        auth: bool,
+        token: Option<&str>,
     ) -> Result<(i64, Value), Error> {
         let full = format!("{API}{path}");
         // POST/PUT/DELETE bodies get a random nonce field, like the web client.
@@ -171,10 +175,7 @@ impl FnosClient {
             .header("Accept", "application/json")
             .header("Cookie", "mode=relay")
             .header("Authx", header);
-        if auth {
-            let token = self
-                .token()
-                .ok_or_else(|| Error::NotSignedIn(format!("fnos {method} {path}")))?;
+        if let Some(token) = token {
             req = req.header("Authorization", token);
         }
         if let Some(b) = body {
@@ -207,9 +208,11 @@ impl FnosClient {
         let mut relogged = false;
         let mut sign_retries = 2;
         loop {
-            let token = self.token();
+            let token = self
+                .token()
+                .ok_or_else(|| Error::NotSignedIn(format!("fnos {method} {path}")))?;
             let (code, value) = self
-                .call_once(&method, path, query, data.as_ref(), true)
+                .call_once(&method, path, query, data.as_ref(), Some(&token))
                 .await?;
             let what = || format!("fnos {method} {path}: code {code}");
             match code {
@@ -219,16 +222,22 @@ impl FnosClient {
                     relogged = true;
                     let _one_at_a_time = self.relogin.lock().await;
                     // Someone else already signed in again: just retry.
-                    if self.token() == token {
-                        let password =
-                            self.password.lock().expect("lock").clone().ok_or_else(|| {
-                                Error::AuthRejected(format!(
-                                    "{}: token expired and no password to sign in again",
-                                    what()
-                                ))
-                            })?;
-                        self.sign_in(&password).await?;
+                    let Some(previous) = self.session().filter(|s| s.token == token) else {
+                        continue;
+                    };
+                    let password = self.password.as_deref().ok_or_else(|| {
+                        Error::AuthRejected(format!(
+                            "{}: token expired and no password to sign in again",
+                            what()
+                        ))
+                    })?;
+                    let refreshed = self.sign_in(password).await?;
+                    // Other calls (including indexing) still hold the old account.
+                    // Only an explicit login may change its owner.
+                    if refreshed.user_id != previous.user_id {
+                        return Err(Error::AuthRejected("fnos relogin: account changed".into()));
                     }
+                    *self.session.lock().expect("lock") = Some(refreshed);
                 }
                 CODE_AUTH_FAILED | CODE_PASSWORD_INCORRECT => {
                     return Err(Error::AuthRejected(what()))
@@ -262,7 +271,7 @@ impl FnosClient {
         let data =
             json!({"app_name": "trimemedia-web", "username": self.username, "password": password});
         let (code, value) = self
-            .call_once(&reqwest::Method::POST, "/login", &[], Some(&data), false)
+            .call_once(&reqwest::Method::POST, "/login", &[], Some(&data), None)
             .await?;
         match code {
             0 => {}
@@ -272,49 +281,36 @@ impl FnosClient {
             _ => return Err(Error::ServerError(String::new())),
         }
         let token = json_str(&value["token"]).ok_or(Error::InvalidResponse(String::new()))?;
-        let previous = self.session.lock().expect("lock").clone();
-        // The account id is the fnOS user guid; a re-sign-in keeps it.
-        let pending = Session {
-            user_id: previous
-                .as_ref()
-                .map(|s| s.user_id.clone())
-                .unwrap_or_default(),
+        // Keep the candidate private, even if verification fails or is cancelled.
+        let (code, info) = self
+            .call_once(&reqwest::Method::GET, "/user/info", &[], None, Some(&token))
+            .await?;
+        match code {
+            0 => {}
+            CODE_AUTH_FAILED | CODE_PASSWORD_INCORRECT => {
+                return Err(Error::AuthRejected("fnos user/info: rejected".into()))
+            }
+            _ => return Err(Error::ServerError(format!("fnos user/info: code {code}"))),
+        }
+        Ok(Session {
+            user_id: json_str(&info["guid"])
+                .ok_or_else(|| Error::InvalidResponse("fnos user/info: missing guid".into()))?,
             token,
             device_id: self.identity.install_id.clone(),
-        };
-        *self.session.lock().expect("lock") = Some(pending.clone());
-        let (code, info) = self
-            .call_once(&reqwest::Method::GET, "/user/info", &[], None, true)
-            .await?;
-        let guid = (code == 0).then(|| json_str(&info["guid"])).flatten();
-        let session = match (guid, previous) {
-            (Some(guid), _) => Session {
-                user_id: guid,
-                ..pending
-            },
-            (None, Some(p)) if code != CODE_AUTH_FAILED && !p.user_id.is_empty() => pending,
-            _ => {
-                *self.session.lock().expect("lock") = None;
-                return Err(if code == CODE_AUTH_FAILED {
-                    Error::AuthRejected(String::new())
-                } else {
-                    Error::InvalidResponse(String::new())
-                });
-            }
-        };
-        *self.session.lock().expect("lock") = Some(session.clone());
-        *self.password.lock().expect("lock") = Some(password.to_owned());
-        Ok(session)
+        })
     }
 
     /// TV keyboards may add spaces: a rejected password retries trimmed.
     pub async fn login(&mut self, password: &str) -> Result<Session, Error> {
-        match self.sign_in(password).await {
+        let (session, password) = match self.sign_in(password).await {
             Err(Error::AuthRejected(_)) if password.trim() != password => {
-                self.sign_in(password.trim()).await
+                (self.sign_in(password.trim()).await?, password.trim())
             }
-            other => other,
-        }
+            other => (other?, password),
+        };
+        self.password = Some(password.to_owned());
+        *self.session.get_mut().expect("lock") = Some(session.clone());
+        Ok(session)
     }
 
     async fn genre_names(&self) -> HashMap<i64, String> {
@@ -368,8 +364,18 @@ impl FnosClient {
 
     pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
         let list = self.get("/mediadb/list", &[]).await?;
-        list.as_array()
-            .ok_or_else(|| Error::InvalidResponse("fnos mediadb/list: expected list".into()))?
+        let entries = list
+            .as_array()
+            .ok_or_else(|| Error::InvalidResponse("fnos mediadb/list: expected list".into()))?;
+        if entries
+            .iter()
+            .any(|d| d["category"].as_str().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(Error::InvalidResponse(
+                "fnos mediadb/list: missing category".into(),
+            ));
+        }
+        entries
             .iter()
             .filter(|d| matches!(d["category"].as_str(), Some("Movie" | "TV")))
             .map(|d| {
@@ -498,35 +504,47 @@ impl FnosClient {
         library_id: Option<&str>,
     ) -> Result<Vec<MediaItem>, Error> {
         let mut rows = Vec::new();
+        let mut bytes = 0;
+        let mut genres = None;
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total, mut page) = (0, -1, 1);
         loop {
             let mut d = self
                 .post(path, Self::list_query(library_id, page, PAGE_SIZE))
                 .await?;
-            let total = d["total"]
-                .as_i64()
-                .and_then(|t| i32::try_from(t).ok())
-                .ok_or(Error::InvalidResponse(String::new()))?;
-            let Some(Value::Array(list)) = d.get_mut("list").map(Value::take) else {
-                return Err(Error::InvalidResponse(format!(
-                    "fnos {path}: expected list"
-                )));
+            let invalid = |reason| {
+                let message = format!("provider=fnos operation={path} page={page} offset={offset} expected={expected_total} reason={reason}");
+                crate::log::emit(crate::log::Level::Warn, &message);
+                Error::InvalidResponse(message)
             };
-            let count =
-                i32::try_from(list.len()).map_err(|_| Error::InvalidResponse(String::new()))?;
-            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)?;
+            let total = json_i32(&d["total"]).ok_or_else(|| invalid("invalid_total"))?;
+            let Some(Value::Array(list)) = d.get_mut("list").map(Value::take) else {
+                return Err(invalid("missing_list"));
+            };
+            let count = i32::try_from(list.len()).map_err(|_| invalid("page_too_large"))?;
+            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)
+                .map_err(|_| invalid("inconsistent_page"))?;
             // Page numbers only line up when every page but the last is full.
             if next.is_some() && count != PAGE_SIZE {
-                return Err(Error::InvalidResponse(String::new()));
+                return Err(invalid("short_page"));
             }
+            // Movie/TV pages contain no episodes. Parse each page and drop
+            // unneeded JSON fields before asking the server for another.
+            if genres.is_none() && !list.is_empty() {
+                genres = Some(self.genre_names().await);
+            }
+            let seasons = HashMap::new();
             for row in list {
-                if !seen
-                    .insert(json_str(&row["guid"]).ok_or(Error::InvalidResponse(String::new()))?)
-                {
-                    return Err(Error::InvalidResponse(String::new()));
+                if !matches!(row["type"].as_str(), Some("Movie" | "TV")) {
+                    return Err(invalid("unexpected_media_type"));
                 }
-                rows.push(row);
+                if !seen.insert(json_str(&row["guid"]).ok_or_else(|| invalid("missing_guid"))?) {
+                    return Err(invalid("duplicate_guid"));
+                }
+                let item = parse_item(&row, genres.as_ref().expect("nonempty page"), &seasons)
+                    .ok_or_else(|| invalid("invalid_item"))?;
+                item.charge_catalog(&mut bytes)?;
+                rows.push(item);
             }
             expected_total = total;
             match next {
@@ -534,7 +552,7 @@ impl FnosClient {
                     offset = n;
                     page += 1;
                 }
-                None => return self.parse_all(&rows).await,
+                None => return Ok(rows),
             }
         }
     }
@@ -651,26 +669,9 @@ impl FnosClient {
     }
 
     pub async fn next_up(&self, series_id: &str) -> Result<Option<MediaItem>, Error> {
-        let regular: Vec<MediaItem> = self
-            .episodes(series_id, None)
-            .await?
-            .into_iter()
-            .filter(|e| e.season_number.unwrap_or(1) > 0)
-            .collect();
-        let user = |e: &MediaItem| e.user_data.clone().unwrap_or_default();
-        if let Some(p) = regular
-            .iter()
-            .find(|e| user(e).position_ms > 0 && !user(e).played)
-        {
-            return Ok(Some(p.clone()));
-        }
-        Ok(match regular.iter().rposition(|e| user(e).played) {
-            None => regular.first().cloned(),
-            Some(last) => regular[last + 1..]
-                .iter()
-                .find(|e| !user(e).played)
-                .cloned(),
-        })
+        Ok(crate::models::next_regular(
+            self.episodes(series_id, None).await?,
+        ))
     }
 
     /// Versions from stream/list; the last played version comes first.
@@ -687,17 +688,22 @@ impl FnosClient {
             .await
             .ok()
             .and_then(|v| json_str(&v["media_guid"]));
-        let of = |key: &str, media: &str| -> Vec<Value> {
-            d[key]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter(|s| s["media_guid"] == media)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        // Group borrowed tracks once. Re-scanning and cloning all JSON arrays
+        // for every file was quadratic on multi-version titles.
+        let mut tracks = HashMap::<&str, [Vec<&Value>; 3]>::new();
+        for (kind, field) in ["video_streams", "audio_streams", "subtitle_streams"]
+            .iter()
+            .enumerate()
+        {
+            if let Some(streams) = d[*field].as_array() {
+                for stream in streams {
+                    if let Some(guid) = stream["media_guid"].as_str() {
+                        tracks.entry(guid).or_default()[kind].push(stream);
+                    }
+                }
+            }
+        }
+        let empty = Default::default();
         let mut sources = Vec::new();
         for f in d["files"]
             .as_array()
@@ -709,14 +715,8 @@ impl FnosClient {
             if f["can_play"].is_number() && json_i64(&f["can_play"]) == Some(0) {
                 continue;
             }
-            sources.push(source(
-                item_id,
-                f,
-                &media,
-                &of("video_streams", &media),
-                &of("audio_streams", &media),
-                &of("subtitle_streams", &media),
-            ));
+            let [video, audio, subtitles] = tracks.get(media.as_str()).unwrap_or(&empty);
+            sources.push(source(item_id, f, &media, video, audio, subtitles));
         }
         if let Some(i) = last.and_then(|m| sources.iter().position(|s| s.id == m)) {
             let s = sources.remove(i);
@@ -1059,9 +1059,9 @@ fn source(
     item_id: &str,
     f: &Value,
     media: &str,
-    video: &[Value],
-    audio: &[Value],
-    subs: &[Value],
+    video: &[&Value],
+    audio: &[&Value],
+    subs: &[&Value],
 ) -> MediaSource {
     let file = json_str(&f["file_name"]).unwrap_or_default();
     let container = file
@@ -1078,12 +1078,14 @@ fn source(
         .first()
         .or(audio.first())
         .and_then(|s| s["duration"].as_f64())
-        .filter(|d| *d > 0.0);
-    let bitrate: i64 = video
+        .map(|d| (d * 1000.0).round())
+        .filter(|d| *d > 0.0 && *d < i64::MAX as f64);
+    let bitrate = video
         .iter()
         .chain(audio)
         .filter_map(|s| json_i64(&s["bps"]))
-        .sum();
+        .filter(|bps| *bps > 0)
+        .try_fold(0_i64, i64::checked_add);
     let base = |s: &Value, kind| MediaStream {
         guid: json_str(&s["guid"]),
         index: json_i32(&s["index"]).unwrap_or(0),
@@ -1141,8 +1143,8 @@ fn source(
         container,
         name: (!file.is_empty()).then_some(file),
         size: json_i64(&f["size"]),
-        bitrate: (bitrate > 0).then_some(bitrate),
-        runtime_ms: duration.map(|d| (d as i64) * 1000),
+        bitrate: bitrate.filter(|b| *b > 0),
+        runtime_ms: duration.map(|d| d as i64),
         is_remote: false,
         stream_key: None,
         streams,
@@ -1217,9 +1219,13 @@ fn parse_item(
         imdb_id: json_str(&j["imdb_id"]),
         tvdb_id: None,
         added_ms: match &j["create_time"] {
-            Value::Number(n) => n
-                .as_i64()
-                .map(|t| if t > 100_000_000_000 { t } else { t * 1000 }),
+            Value::Number(n) => n.as_i64().and_then(|t| {
+                if t > 100_000_000_000 {
+                    Some(t)
+                } else {
+                    t.checked_mul(1000)
+                }
+            }),
             Value::String(s) => crate::time::parse_iso_ms(s),
             _ => None,
         },

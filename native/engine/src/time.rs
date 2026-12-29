@@ -68,7 +68,11 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
                 (a.is_ascii_digit() && b.is_ascii_digit())
                     .then(|| i64::from(a - b'0') * 10 + i64::from(b - b'0'))
             };
-            let v = two(*h1, *h2)? * 60 + two(*m1, *m2)?;
+            let (hours, minutes) = (two(*h1, *h2)?, two(*m1, *m2)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let v = hours * 60 + minutes;
             if *sign == b'-' {
                 -v
             } else {
@@ -148,6 +152,8 @@ mod tests {
             "2026-11-25T25:00:00Z",
             "2026-11-25T10:00:00.Z",
             "2026-11-25T10:00:00+0800",
+            "2026-11-25T10:00:00+08:60",
+            "2026-11-25T10:00:00-24:00",
             "+2026-11-25T10:00:00Z",
             "garbage",
         ] {

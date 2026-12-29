@@ -30,6 +30,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.viora_engine.DanmakuTrack
 import uniffi.viora_engine.DownloadEntry
@@ -107,7 +108,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private var reportedPaused = false
     private var startAt = 0L
     private var broken = false
-    private val tried = HashSet<Triple<String, String, String>>()
+    private val tried = HashSet<PlayerSource.Version>()
     var rate = 1f
         private set
     var fit = 0
@@ -149,6 +150,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private var osdUntil = 0L
     private val preview by lazy { TvSeekPreview(options.seekSeconds * 1_000L) }
     private var commit: Job? = null
+    private val downloadOwner = Any()
     private var backgrounded = false
     private lateinit var reportId: String
     private var reportedAt = 0L
@@ -244,9 +246,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun begin() {
         val from = if (intent.hasExtra(START)) intent.getLongExtra(START, 0L) else null
         intent.getStringExtra(DOWNLOAD)?.let { id ->
-            val one = browser.downloadsShown(TvEngine.downloadDir(this)).firstOrNull { it.id == id } ?: return finish()
-            entry = one
-            startOffline(one)
+            val dir = TvEngine.downloadDir(this)
+            opening = scope.launch {
+                try {
+                    val one = withContext(Dispatchers.IO) { browser.playableDownload(id, dir) }
+                    entry = one
+                    startOffline(one)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    fail(EngineBrowser.describe(failure))
+                }
+            }
             return
         }
         val server = intent.getStringExtra(SERVER) ?: return finish()
@@ -368,7 +379,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         // A slow server may finish opening after Home was pressed.
         one.open(what, what.startMs, paused = backgrounded)
         if (danmakuTrack == null && !danmakuLoading) loadDanmaku(announce = false) { browser.danmaku(what) }
-        if (browser.pauseWhilePlaying && !what.offline) holdDownloads(true)
+        holdDownloads(!what.offline)
     }
 
     /** Ends what plays; the server hears where. */
@@ -428,8 +439,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     private fun holdDownloads(on: Boolean) {
-        val dir = TvEngine.downloadDir(this)
-        browser.work.launch { quietly { browser.downloads(dir).setPlaying(on) } }
+        val app = applicationContext
+        browser.setDownloadPlayer(downloadOwner, on) { TvEngine.downloadDir(app) }
     }
 
     // ---- when a version can't be played ----
@@ -472,20 +483,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     /** The best version not tried yet, on whichever server. */
     private fun another(o: PlayerSource, at: Long, message: String) {
-        tried += key(o)
+        tried += o.version
         stage.toast("当前版本无法播放，正在尝试其他版本…")
         opening = scope.launch {
-            val all = withTimeoutOrNull(OTHERS_MS) { quietly { browser.sourcesEverywhere(ServerItem(o.serverId, o.item)) } }.orEmpty()
+            val all = quietly { browser.sourcesEverywhere(ServerItem(o.serverId, o.item), OTHERS_MS) }.orEmpty()
             val other = browser.ranked(all, o.serverId).firstOrNull {
-                key(it) !in tried && compatibleResume(at, o.resumeRuntimeMs, it.resumeRuntimeMs)
+                it.version !in tried && compatibleResume(at, o.resumeRuntimeMs, it.resumeRuntimeMs)
             }
             if (other == null) return@launch fail(message)
             stage.toast("已切换到 ${PlayerRules.resolution(other.source)} · ${other.serverName}")
             open(other, at, same = true)
         }
     }
-
-    private fun key(o: PlayerSource) = Triple(o.accountScope, o.item.id, o.source.id)
 
     private fun fail(message: String) {
         val at = positionMs
@@ -502,11 +511,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val again = PillButton(this, "重试", Icon.REFRESH) {
             stage.close(sheet)
             tried.clear()
-            entry?.let { startOffline(it) } ?: source?.let { open(it, at, same = true) } ?: begin()
+            source?.let { open(it, at, same = true) } ?: begin()
         }
         sheet.addView(text(36, face = Tv.BOLD, value = "无法播放"))
         sheet.addView(text(22, Tv.TEXT2, lines = 5, value = message, height = 1.5f), linear(FILL, top = 16))
-        sheet.addView(text(20, Tv.TEXT3, lines = 3, value = if (entry == null) "可以重试，或回到详情页换一个版本或服务器。" else "文件可能已经损坏，可以删除后重新下载。", height = 1.5f), linear(FILL, top = 10))
+        sheet.addView(text(20, Tv.TEXT3, lines = 3, value = if (!intent.hasExtra(DOWNLOAD)) "可以重试，或回到详情页换一个版本或服务器。" else "可以重试，或返回下载页检查文件状态。", height = 1.5f), linear(FILL, top = 10))
         sheet.addView(row {
             addView(again)
             addView(PillButton(context, "返回") { finish() }, linear(start = 16))

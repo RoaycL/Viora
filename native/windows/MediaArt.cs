@@ -1,5 +1,7 @@
 #if VIORA_ENGINE
 using System;
+using System.IO;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -7,10 +9,19 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Viora.WinUI.EngineTrial;
 using Windows.Graphics.Imaging;
-using Windows.Storage;
 using Windows.Storage.Streams;
 
 namespace Viora.WinUI;
+
+/// <summary>Each decode belongs to one slot. Detach it before releasing the native surface.</summary>
+internal sealed class DecodedArt(SoftwareBitmapSource source, int width, int height) : IDisposable
+{
+    public SoftwareBitmapSource Source => source;
+    public int PixelWidth => width;
+    public int PixelHeight => height;
+    public long Bytes => 4L * width * height;
+    public void Dispose() => source.Dispose();
+}
 
 /// <summary>Pages can retain the file on Back without keeping its decoded surface.</summary>
 internal sealed record MediaArt(string Path, int Width)
@@ -18,44 +29,105 @@ internal sealed record MediaArt(string Path, int Width)
     // Disk hits bypass the HTTP queue. Limit concurrent WIC decodes even on a warm wall.
     private static readonly SemaphoreSlim Decoders = new(2, 2);
 
-    // A snapshot of live card slots, not a registry of controls or XAML surfaces.
+    private static long _backdrops, _homeLogos, _decodedTotal;
+    public static long BackdropBytes => Interlocked.Read(ref _backdrops);
+    public static long DecodedBytesTotal => Interlocked.Read(ref _decodedTotal);
+    public static long HomeLogoBytes => Interlocked.Read(ref _homeLogos);
+
+    public static void SetBackdrop(Image image, ref DecodedArt? current, DecodedArt? next) =>
+        Replace(image, ref current, next, ref _backdrops);
+    public static void SetHomeLogo(Image image, ref DecodedArt? current, DecodedArt? next) =>
+        Replace(image, ref current, next, ref _homeLogos);
+
+    private static void Replace(Image image, ref DecodedArt? current, DecodedArt? next, ref long bytes)
+    {
+        var old = current;
+        if (ReferenceEquals(old, next)) return;
+        image.Source = next?.Source;
+        current = next;
+        Interlocked.Add(ref bytes, (next?.Bytes ?? 0) - (old?.Bytes ?? 0));
+        old?.Dispose();
+    }
+
+    // These are RGBA estimates at the XAML slots, not physical GPU allocation.
+    // decodedBytesTotal counts throughput and can grow while all slots are empty.
     public static object Statistics => new
     {
         activeCards = Volatile.Read(ref CardPicture.Active),
         decodedCards = Volatile.Read(ref CardPicture.Decoded),
         cardBytes = Interlocked.Read(ref CardPicture.Bytes),
+        backdropBytes = BackdropBytes,
+        homeLogoBytes = HomeLogoBytes,
+        decodedBytesTotal = DecodedBytesTotal,
         decoding = 2 - Decoders.CurrentCount,
     };
 
-    public async Task<BitmapImage?> Decode(CancellationToken cancel = default)
+    public async Task<DecodedArt?> Decode(CancellationToken cancel = default)
     {
         await Decoders.WaitAsync(cancel);
+        SoftwareBitmap? pixels = null;
+        SoftwareBitmapSource? source = null;
         try
         {
+            pixels = await ReadPixels(cancel);
+            if (pixels is null) return null;
             cancel.ThrowIfCancellationRequested();
-            using var file = await FileRandomAccessStream.OpenAsync(Path, FileAccessMode.Read);
-            if (file.Size is 0 or > PosterCache.MaxBytes) return null;
+            source = new SoftwareBitmapSource();
+            var art = new DecodedArt(source, pixels.PixelWidth, pixels.PixelHeight);
+            // WinUI can read these pixels again after reattachment or device loss.
+            // SetBitmapAsync transfers them to the source, which closes them on Dispose.
+            var upload = source.SetBitmapAsync(pixels);
+            pixels = null;
+            await upload;
             cancel.ThrowIfCancellationRequested();
-            var decoder = await BitmapDecoder.CreateAsync(file);
-            if (PosterCache.DecodeSize(decoder.OrientedPixelWidth, decoder.OrientedPixelHeight, Width) is not { } size)
-                return null;
-            var image = new BitmapImage
-            {
-                AutoPlay = false,
-                DecodePixelWidth = size.Width,
-                DecodePixelHeight = size.Height,
-            };
-            cancel.ThrowIfCancellationRequested();
-            file.Seek(0);
-            await image.SetSourceAsync(file);
-            return image;
+            Interlocked.Add(ref _decodedTotal, art.Bytes);
+            source = null;
+            return art;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
         {
             System.Diagnostics.Debug.WriteLine($"artwork decode: {e.GetType().Name} 0x{e.HResult:X8}");
             return null;
         }
-        finally { Decoders.Release(); }
+        finally
+        {
+            Decoders.Release();
+            source?.Dispose();
+            pixels?.Dispose();
+        }
+    }
+
+    // FileRandomAccessStream + WIC keeps file-backed clones alive until GC. Give WIC
+    // a bounded memory stream instead, close the file before decoding, and use this
+    // decoder for the pixels too (BitmapImage.SetSourceAsync retained a second copy).
+    private async Task<SoftwareBitmap?> ReadPixels(CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        using var input = new InMemoryRandomAccessStream();
+        using (var file = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                   bufferSize: 1, useAsync: true))
+        {
+            var length = file.Length;
+            if (length is 0 or > PosterCache.MaxBytes) return null;
+            var data = GC.AllocateUninitializedArray<byte>((int)length);
+            await file.ReadExactlyAsync(data, cancel).ConfigureAwait(false);
+            if (await input.WriteAsync(data.AsBuffer()) != length) throw new EndOfStreamException();
+        }
+        cancel.ThrowIfCancellationRequested();
+        input.Seek(0);
+        var decoder = await BitmapDecoder.CreateAsync(input);
+        if (PosterCache.DecodeSize(decoder.OrientedPixelWidth, decoder.OrientedPixelHeight, Width) is not { } size)
+            return null;
+        // WIC scales in source coordinates, before applying EXIF orientation.
+        var swapped = decoder.PixelWidth != decoder.OrientedPixelWidth;
+        var transform = new BitmapTransform
+        {
+            ScaledWidth = (uint)(swapped ? size.Height : size.Width),
+            ScaledHeight = (uint)(swapped ? size.Width : size.Height),
+        };
+        cancel.ThrowIfCancellationRequested();
+        return await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied,
+            transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb);
     }
 }
 
@@ -67,7 +139,7 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
     internal static int Active, Decoded;
     internal static long Bytes;
     private CancellationTokenSource? _active;
-    private long _bytes;
+    private DecodedArt? _art;
 
     public void Show(bool visible)
     {
@@ -78,13 +150,14 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
             _active.Dispose();
             _active = null;
             Interlocked.Decrement(ref Active);
-            if (_bytes > 0)
+            if (_art is { } old)
             {
+                _art = null;
+                image.Source = null;
                 Interlocked.Decrement(ref Decoded);
-                Interlocked.Add(ref Bytes, -_bytes);
-                _bytes = 0;
+                Interlocked.Add(ref Bytes, -old.Bytes);
+                old.Dispose();
             }
-            image.Source = null;
             return;
         }
         _active = new();
@@ -105,15 +178,15 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
             }
             finally { Readers.Release(); }
             var source = art is null ? null : await art.Decode(cancel);
-            if (cancel.IsCancellationRequested) return;
-            image.Source = source;
-            if (cancel.IsCancellationRequested) return;
-            if (source is { PixelWidth: > 0, PixelHeight: > 0 })
+            if (cancel.IsCancellationRequested) { source?.Dispose(); return; }
+            if (source is not null)
             {
-                _bytes = 4L * source.PixelWidth * source.PixelHeight;
+                _art = source;
                 Interlocked.Increment(ref Decoded);
-                Interlocked.Add(ref Bytes, _bytes);
+                Interlocked.Add(ref Bytes, source.Bytes);
+                image.Source = source.Source;
             }
+            if (cancel.IsCancellationRequested) return;
             if (fallback is not null) fallback.Visibility = source is null ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }

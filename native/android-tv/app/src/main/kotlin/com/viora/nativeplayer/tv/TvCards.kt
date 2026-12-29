@@ -21,6 +21,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.OneShotPreDrawListener
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -369,28 +370,39 @@ internal class RowView(context: Context, title: String, private val shape: Shape
         })
     }
 
-    private fun showInstead(view: View?) {
-        val focused = placeholders?.hasFocus() == true
-        placeholders?.let(body::removeView)
+    private fun showInstead(view: View) {
+        val old = placeholders
+        body.addView(view, frame(FILL, WRAP, top = Tv.BLEED))
         placeholders = view
-        list?.visibility = if (view == null) View.VISIBLE else View.GONE
-        if (view != null) body.addView(view, frame(FILL, WRAP, top = Tv.BLEED))
-        if (focused) post { focusTarget()?.requestFocus() }
+        if (hasFocus()) firstFocusable(view)?.requestFocus()
+        old?.let(body::removeView)
+        list?.visibility = View.GONE
     }
 
     /** [from] is the card to start at (the episode to go on with). */
     fun cards(cards: List<Card>, from: Int = 0) {
-        val took = placeholders?.hasFocus() == true
+        val focused = placeholders?.takeIf { it.hasFocus() && cards.isNotEmpty() }
         waiting = cards
         aside.text = ""
         start = from.coerceIn(0, (cards.size - 1).coerceAtLeast(0))
         if (remembered == null) remembered = cards.getOrNull(start)?.key
-        placeholders?.let(body::removeView)
-        placeholders = null
-        if (list == null && !took) return requestLayout()
+        if (focused == null) {
+            placeholders?.let(body::removeView)
+            placeholders = null
+            if (list == null) return requestLayout()
+        }
         near()
         list?.visibility = View.VISIBLE
-        adapter.submitList(cards) { if (took) focusTarget()?.requestFocus() }
+        adapter.submitList(cards) {
+            // Removing a focused placeholder before the first card is laid out
+            // lets Android focus Home and navigate away from the server page.
+            if (focused != null) OneShotPreDrawListener.add(this) {
+                if (placeholders !== focused || waiting !== cards) return@add
+                placeholders = null
+                if (focused.hasFocus()) focusTarget()?.requestFocus()
+                body.removeView(focused)
+            }
+        }
     }
 
     override fun near() {

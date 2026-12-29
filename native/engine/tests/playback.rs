@@ -519,3 +519,37 @@ async fn migration_keeps_v8_pending_stops_and_never_sends_another_accounts_rows(
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn cancelling_a_stop_in_flight_does_not_make_the_next_flush_report_false_success() {
+    let (arrived, mut waiting) = tokio::sync::mpsc::channel(1);
+    let (resume, blocked) = std::sync::mpsc::channel();
+    let blocked = Mutex::new(Some(blocked));
+    let (base, seen) = serve(Box::new(move |_| {
+        if let Some(first) = blocked.lock().unwrap().take() {
+            arrived.blocking_send(()).unwrap();
+            first.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        (204, String::new())
+    }));
+    let store = Store::in_memory().unwrap();
+    let run = open(&store, &account(base).await);
+    run.record(Stopped, 9_000, false, false).unwrap();
+    let task = tokio::spawn({
+        let run = run.clone();
+        async move { run.flush().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), waiting.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 9_000);
+    resume.send(()).unwrap();
+    run.flush().await.unwrap();
+    assert!(store.pending_reports().unwrap().is_empty());
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+}

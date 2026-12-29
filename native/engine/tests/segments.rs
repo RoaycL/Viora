@@ -98,7 +98,12 @@ fn jellyfin_and_databases(seen: &Seen) -> (u16, String) {
             {"Type": "Commercial", "StartTicks": 0, "EndTicks": 10},
         ]}),
         "/tdb/v4/media" => json!({"tmdb_id": 100, "type": "tv", "season": 2, "episode": 5,
-            "intro": [{"start_ms": 20_000, "end_ms": 80_000, "confidence": 0.9}],
+            // Same window, different measurements. Only the last row is usable.
+            "intro": [
+                {"start_ms": 20_000, "end_ms": 80_000, "confidence": 0.1},
+                {"start_ms": 20_000, "end_ms": 80_000, "confidence": 0.7, "video_duration_ms": 35 * MIN},
+                {"start_ms": 20_000, "end_ms": 80_000, "confidence": 0.9}
+            ],
             "credits": [{"start_ms": 37 * MIN, "end_ms": null}]}),
         "/idb/segments" => json!({"imdb_id": "tt100", "season": 2, "episode": 5,
             "recap": {"start_sec": "0:00", "end_sec": 15}}),
@@ -142,6 +147,7 @@ async fn episode_uses_server_first_then_databases_then_caches() {
         ]
     );
 
+    assert_eq!(r.segments[1].confidence, 0.9);
     let seen = log.lock().unwrap().clone();
     let at = |p: &str| {
         seen.iter()
@@ -181,6 +187,7 @@ async fn episode_uses_server_first_then_databases_then_caches() {
         .unwrap();
     assert!(again.from_cache);
     assert_eq!(again.segments.len(), 3);
+    assert_eq!(again.segments[1], r.segments[1]);
     // Only the series lookup runs again (it names the cache entry).
     assert_eq!(log.lock().unwrap().len(), count + 1);
 

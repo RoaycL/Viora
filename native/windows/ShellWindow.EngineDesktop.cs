@@ -21,7 +21,7 @@ internal sealed partial class ShellWindow
     /// <summary>Screenshot runs close the window themselves and leave no icon behind.</summary>
     private static readonly bool Watched = Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is { Length: > 0 };
 
-    private TrayIcon? _tray;
+    private DesktopMessages? _desktop;
     private bool _quitting;
     private readonly UISettings _system = new();
 
@@ -36,12 +36,22 @@ internal sealed partial class ShellWindow
         }
     }
 
+    private void UpdateHomeRotation()
+    {
+        if (_exiting || _engineHome is not { } home) return;
+        home.SetCovered(_mpvPage is not null || !AppWindow.IsVisible ||
+            AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized });
+    }
+
     /// <summary>Once, when the window is first shown.</summary>
     internal void StartDesktop()
     {
+        // Restart Manager also needs an answer when the tray preference is off.
+        if (!Watched) _desktop = new DesktopMessages(WinRT.Interop.WindowNative.GetWindowHandle(this), Restore, Quit);
         SystemProxy.Apply(Engine.Local(SystemProxy.Key));
         ApplyIcon();
         var queue = DispatcherQueue;
+        UpdateHomeRotation();
         void ColorsChanged(UISettings sender, object args) => queue.TryEnqueue(() => { if (!_exiting) ApplyIcon(); });
         _system.ColorValuesChanged += ColorsChanged;
         Activated += (_, e) =>
@@ -51,7 +61,7 @@ internal sealed partial class ShellWindow
         AppWindow.Closing += (_, e) =>
         {
             // Without its icon a hidden window could not be found again.
-            if (_quitting || _exiting || _tray is not { Shown: true }) return;
+            if (_quitting || _exiting || _desktop is not { Shown: true }) return;
             e.Cancel = true;
             _mpvPage?.PauseHidden();
             AppWindow.Hide();
@@ -59,11 +69,10 @@ internal sealed partial class ShellWindow
         Closed += (_, _) =>
         {
             _system.ColorValuesChanged -= ColorsChanged;
-            _tray?.Dispose();
-            _tray = null;
+            _desktop?.Dispose();
+            _desktop = null;
         };
         if (Watched) return;
-        ShowTray();
         if (Engine.Local(FullscreenOnLaunch)) AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         Engine.StartAutoSync();
         if (Engine.Local(AutoUpdate, true) && Engine.HasUpdateSource) _ = LookForUpdate();
@@ -71,24 +80,28 @@ internal sealed partial class ShellWindow
 
     private void ShowTray()
     {
-        if (Watched || !ToTray) { _tray?.Dispose(); _tray = null; return; }
-        _tray ??= new TrayIcon(WinRT.Interop.WindowNative.GetWindowHandle(this), Restore, Quit);
-        _tray.Show(IconFile(tray: true));
+        if (_desktop is null) return;
+        if (ToTray) _desktop.Show(IconFile(tray: true));
+        else _desktop.Hide();
     }
 
     /// <summary>Back from the notification area, or to the front when the app is started again.</summary>
     internal void Restore()
     {
-        if (_exiting) return;
+        if (_quitting || _exiting) return;
         AppWindow.Show();
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } p) p.Restore();
         Activate();
         SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
     }
 
-    internal void Quit()
+    internal void Quit(string source = "updater")
     {
+        if (_quitting || _exiting) return;
         _quitting = true;
+        AppLog.Write($"operation=window stage=shutdown source={source}");
+        // Closed stops the recorder and commits the last position locally before
+        // disposing the engine. Never block shutdown waiting for a network flush.
         Close();
     }
 
@@ -109,7 +122,7 @@ internal sealed partial class ShellWindow
         var icon = IconFile(tray: false);
         var available = File.Exists(icon);
         if (available) AppWindow.SetIcon(icon);
-        if (_tray is not null) ShowTray();
+        ShowTray();
         ShowLogo(LightIcon);
         if (Watched || Environment.ProcessPath is not { } exe) return;
         // A same-version reinstall can recreate shortcuts without changing the EXE timestamp.
@@ -128,29 +141,35 @@ internal sealed partial class ShellWindow
     }
 }
 
-/// <summary>Viora's icon in the notification area: a click brings the window back, a right click has 显示 / 退出.</summary>
-internal sealed class TrayIcon : IDisposable
+/// <summary>Window-lifetime session messages and the optional notification area icon.</summary>
+internal sealed class DesktopMessages : IDisposable
 {
+    private const uint QueryEndSession = 0x0011, EndSession = 0x0016;
+    private const long EndSessionCloseApp = 0x00000001;
     private const uint Callback = 0x8000 + 41, Id = 1;
     private const int LeftUp = 0x0202, RightUp = 0x0205;
 
     private readonly IntPtr _window;
-    private readonly Action _restore, _quit;
+    private readonly Action _restore;
+    private readonly Action<string> _quit;
     private readonly SubclassProc _proc; // Windows keeps only the pointer.
+    private readonly bool _attached;
     private readonly uint _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
     private IntPtr _icon;
 
     public bool Shown { get; private set; }
 
-    public TrayIcon(IntPtr window, Action restore, Action quit)
+    public DesktopMessages(IntPtr window, Action restore, Action<string> quit)
     {
         (_window, _restore, _quit) = (window, restore, quit);
         _proc = OnMessage;
-        SetWindowSubclass(window, _proc, Id, 0);
+        _attached = SetWindowSubclass(window, _proc, Id, 0);
+        if (!_attached) AppLog.Write("operation=window stage=subclass outcome=failed");
     }
 
     public void Show(string file)
     {
+        if (!_attached) return;
         var icon = LoadImage(IntPtr.Zero, file, 1, GetSystemMetrics(49), GetSystemMetrics(50), 0x10);
         if (icon == IntPtr.Zero) return;
         var old = _icon;
@@ -171,6 +190,18 @@ internal sealed class TrayIcon : IDisposable
 
     private IntPtr OnMessage(IntPtr window, uint message, IntPtr w, IntPtr l, nuint id, nuint data)
     {
+        // Only the second message commits shutdown. A cancelled query must leave
+        // the player, window and normal close-to-tray behaviour untouched.
+        if (message == QueryEndSession) return new IntPtr(1);
+        if (message == EndSession)
+        {
+            if (w != IntPtr.Zero)
+            {
+                try { _quit((l.ToInt64() & EndSessionCloseApp) != 0 ? "restart_manager" : "system"); }
+                catch (Exception e) { AppLog.Fault("EndSession", e); }
+            }
+            return IntPtr.Zero;
+        }
         if (message == Callback)
         {
             var what = (int)(l.ToInt64() & 0xFFFF);
@@ -195,16 +226,21 @@ internal sealed class TrayIcon : IDisposable
         var chosen = TrackPopupMenu(menu, 0x100 | 0x2, at.X, at.Y, 0, _window, IntPtr.Zero);
         DestroyMenu(menu);
         if (chosen == 1) _restore();
-        else if (chosen == 2) _quit();
+        else if (chosen == 2) _quit("tray");
+    }
+
+    public void Hide()
+    {
+        if (Shown) Notify(2);
+        Shown = false;
+        if (_icon != IntPtr.Zero) DestroyIcon(_icon);
+        _icon = IntPtr.Zero;
     }
 
     public void Dispose()
     {
-        if (Shown) Notify(2);
-        Shown = false;
-        RemoveWindowSubclass(_window, _proc, Id);
-        if (_icon != IntPtr.Zero) DestroyIcon(_icon);
-        _icon = IntPtr.Zero;
+        Hide();
+        if (_attached) RemoveWindowSubclass(_window, _proc, Id);
     }
 
     private delegate IntPtr SubclassProc(IntPtr window, uint message, IntPtr w, IntPtr l, nuint id, nuint data);

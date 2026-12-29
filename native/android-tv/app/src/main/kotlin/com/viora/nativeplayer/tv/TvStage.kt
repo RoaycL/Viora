@@ -264,22 +264,38 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
     }
 
     fun confirm(title: String, message: String? = null, yes: String = "确认", icon: Icon = Icon.CHECK, danger: Boolean = false, no: String = "取消", run: () -> Unit) =
-        dialog(title, message, 640) { close ->
+        dialog(title, width = 640) { close ->
             val cancel = PillButton(context, no, onPress = close)
-            addView(buttons(cancel, if (danger) DangerButton(context, yes, icon) { close(); run() } else PillButton(context, yes, icon) { close(); run() }))
+            val accept = if (danger) DangerButton(context, yes, icon) { close(); run() } else PillButton(context, yes, icon) { close(); run() }
+            // Release notes and server-provided titles may span many lines. Keep
+            // the actions visible and let either button scroll the text with ↑↓.
+            if (message != null) {
+                val body = LimitedScroll(context, 640).apply {
+                    setPadding(0, 0, 0, 0)
+                    addView(context.text(20, Tv.TEXT2, lines = 0, value = message, height = 1.5f), frame(FILL))
+                }
+                addView(body, linear(FILL, top = 12))
+                cancel.scrollWithKeys(body)
+                accept.scrollWithKeys(body)
+            }
+            addView(buttons(cancel, accept))
             cancel
         }
+
+    private fun View.scrollWithKeys(scroll: LimitedScroll) {
+        setOnKeyListener { _, code, event ->
+            val by = when (code) { KeyEvent.KEYCODE_DPAD_UP -> -400; KeyEvent.KEYCODE_DPAD_DOWN -> 400; else -> return@setOnKeyListener false }
+            if (event.action == KeyEvent.ACTION_DOWN) scroll.smoothScrollBy(0, by)
+            true
+        }
+    }
 
     /** Something to read. */
     fun read(title: String, words: String) = dialog(title, width = 1000) { close ->
         val scroll = LimitedScroll(context, 640).apply { addView(context.text(24, lines = 0, value = words, height = 1.65f)) }
         addView(scroll, linear(FILL, top = 24))
         val ok = PillButton(context, "关闭", onPress = close)
-        ok.setOnKeyListener { _, code, event ->
-            val by = when (code) { KeyEvent.KEYCODE_DPAD_UP -> -400; KeyEvent.KEYCODE_DPAD_DOWN -> 400; else -> return@setOnKeyListener false }
-            if (event.action == KeyEvent.ACTION_DOWN) scroll.smoothScrollBy(0, by)
-            true
-        }
+        ok.scrollWithKeys(scroll)
         addView(buttons(ok))
         ok
     }

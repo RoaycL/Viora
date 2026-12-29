@@ -254,6 +254,79 @@ fn imports_windows_prefs_once() {
 }
 
 #[test]
+fn unfinished_migration_retries_only_its_own_unchanged_servers_after_restart() {
+    for (key, value, done) in [
+        ("stable.migration.pending", "settings", "stable.imported"),
+        ("local.stable_import_pending", "1", "tv.stable_imported"),
+    ] {
+        let path = temp_db(done);
+        let rows = ["mine","existing","changed","moved","removed","reused"].map(|id| json!({
+            "id":id, "type":"emby", "username":"me", "userId":"u", "password":"old-only", "token":"old-session",
+            "lines":[{"id":"line","url":"https://one.example"}]
+        }));
+        let prefs = json!({
+            "flutter.viora.config.v1": json!({"servers": rows}).to_string(),
+            "flutter.viora.pendingPlayReports.v1": json!([{
+                "serverId":"removed", "account":"a", "itemId":"i", "positionMs":500, "at":"2025-01-01T00:00:00Z"
+            }]).to_string()
+        }).to_string();
+        let import = |db: &Store| {
+            db.import_flutter_prefs(prefs.clone(), HashMap::new())
+                .unwrap()
+        };
+        {
+            let db = Store::open(path.clone()).unwrap();
+            let mut existing = server("existing");
+            existing.kind = ServerKind::Emby;
+            existing.lines[0].id = "line".into();
+            existing.lines[0].url = "https://one.example".into();
+            db.save_server(existing).unwrap();
+            db.set_setting(key.into(), Some(value.into())).unwrap();
+            assert_eq!(import(&db).servers_added, 5);
+            assert_eq!(db.pending_reports().unwrap().len(), 1);
+        }
+        // The process exited after SQLite committed but before the host could save credentials.
+        {
+            let db = Store::open(path.clone()).unwrap();
+            let mut changed = db.server("changed".into()).unwrap().unwrap();
+            changed.user_id = Some("someone-else".into());
+            db.save_server(changed).unwrap();
+            let mut moved = db.server("moved".into()).unwrap().unwrap();
+            moved.lines[0].url = "https://other.example".into();
+            db.save_server(moved).unwrap();
+            db.remove_server("removed".into()).unwrap();
+            let reused = db.server("reused".into()).unwrap().unwrap();
+            db.remove_server(reused.id.clone()).unwrap();
+            db.save_server(reused).unwrap();
+        }
+        for _ in 0..2 {
+            let db = Store::open(path.clone()).unwrap();
+            let replay = import(&db);
+            assert_eq!(replay.servers_added, 0);
+            assert!(db.pending_reports().unwrap().is_empty());
+            assert!(db.server("removed".into()).unwrap().is_none());
+            assert_eq!(
+                replay
+                    .secrets
+                    .iter()
+                    .map(|s| (s.server_id.as_deref(), s.value.as_deref()))
+                    .collect::<Vec<_>>(),
+                [
+                    (Some("mine"), Some("old-only")),
+                    (Some("mine"), Some("old-session"))
+                ]
+            );
+        }
+        let db = Store::open(path).unwrap();
+        db.set_setting(done.into(), Some("1".into())).unwrap();
+        assert_eq!(
+            db.setting("local.stable_import_owners".into()).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
 fn imports_update_source_and_opt_out_without_overwriting_native_choices() {
     let android = r#"<map>
       <boolean name="flutter.update.autoCheck" value="false" />

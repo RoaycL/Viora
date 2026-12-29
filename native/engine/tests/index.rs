@@ -55,11 +55,20 @@ fn ids(titles: &[viora_engine::index::AggregatedTitle]) -> Vec<Vec<String>> {
         .collect()
 }
 
+fn emby_scope(server: &str) -> String {
+    viora_engine::store::account_scope(
+        server.into(),
+        ServerKind::Emby,
+        "me".into(),
+        Some("u".into()),
+    )
+}
+
 fn seeded() -> std::sync::Arc<Store> {
     let store = Store::in_memory().unwrap();
     store
         .bind_index_accounts(HashMap::from([
-            ("a".into(), "acc-a".into()),
+            ("a".into(), emby_scope("a")),
             ("b".into(), "acc-b".into()),
         ]))
         .unwrap();
@@ -81,7 +90,7 @@ fn seeded() -> std::sync::Arc<Store> {
         ),
         item("z", "Iron Man", ItemKind::Movie, 1990, None, 30),
     ];
-    assert!(replace_for_test(&store, "a", "acc-a", &a));
+    assert!(replace_for_test(&store, "a", &emby_scope("a"), &a));
     assert!(replace_for_test(&store, "b", "acc-b", &b));
     store
 }
@@ -300,7 +309,7 @@ fn rebinding_another_account_drops_its_index() {
     let store = seeded();
     store
         .bind_index_accounts(HashMap::from([
-            ("a".into(), "acc-a".into()),
+            ("a".into(), emby_scope("a")),
             ("b".into(), "other".into()),
         ]))
         .unwrap();
@@ -531,7 +540,7 @@ async fn sync_is_full_first_then_incremental() {
         store.clone(),
         account.clone(),
         "srv".into(),
-        "acc".into(),
+        emby_scope("srv"),
         false,
     )
     .await
@@ -541,14 +550,14 @@ async fn sync_is_full_first_then_incremental() {
         "{unbound}"
     );
     store
-        .bind_index_accounts(HashMap::from([("srv".into(), "acc".into())]))
+        .bind_index_accounts(HashMap::from([("srv".into(), emby_scope("srv"))]))
         .unwrap();
 
     let first = sync_index(
         store.clone(),
         account.clone(),
         "srv".into(),
-        "acc".into(),
+        emby_scope("srv"),
         false,
     )
     .await
@@ -559,7 +568,7 @@ async fn sync_is_full_first_then_incremental() {
         store.clone(),
         account.clone(),
         "srv".into(),
-        "acc".into(),
+        emby_scope("srv"),
         false,
     )
     .await
@@ -572,9 +581,15 @@ async fn sync_is_full_first_then_incremental() {
     );
     assert_eq!(store.index_count("srv".into()).unwrap(), 4);
     // A forced rebuild drops what the server no longer lists.
-    let third = sync_index(store.clone(), account, "srv".into(), "acc".into(), true)
-        .await
-        .unwrap();
+    let third = sync_index(
+        store.clone(),
+        account,
+        "srv".into(),
+        emby_scope("srv"),
+        true,
+    )
+    .await
+    .unwrap();
     assert!(third.full);
     assert_eq!(store.index_count("srv".into()).unwrap(), 3);
 
@@ -606,7 +621,7 @@ fn tmdb_lookup_only_falls_back_to_imdb_when_either_tmdb_is_absent() {
         row.imdb_id = Some("tt1".into());
         row
     });
-    assert!(replace_for_test(&store, "a", "acc-a", &titles));
+    assert!(replace_for_test(&store, "a", &emby_scope("a"), &titles));
     let find = |id: &str| {
         let mut ids: Vec<_> = store
             .index_by_tmdb(ItemKind::Movie, id.into(), Some("tt1".into()))
@@ -647,7 +662,7 @@ async fn bad_library_listing_must_not_clear_the_last_good_snapshot() {
         let (base, _) = serve(Box::new(move |_| (200, views.to_string())));
         let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
         account.restore("u".into(), "tok".into()).await.unwrap();
-        let result = sync_index(store.clone(), account, "a".into(), "acc-a".into(), true).await;
+        let result = sync_index(store.clone(), account, "a".into(), emby_scope("a"), true).await;
         assert_eq!(store.index_count("a".into()).unwrap(), 3);
         assert!(matches!(
             result,
@@ -689,7 +704,7 @@ async fn slower_full_sync_cannot_replace_a_newer_snapshot() {
             let account =
                 ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
             account.restore("u".into(), "tok".into()).await.unwrap();
-            sync_index(store, account, "a".into(), "acc-a".into(), true)
+            sync_index(store, account, "a".into(), emby_scope("a"), true)
                 .await
                 .unwrap()
                 .written
@@ -859,4 +874,140 @@ fn broad_search_orders_exact_names_then_initials_then_substrings_before_limiting
         assert_eq!(find(q, 20), [["s/other"]], "a later reading also matches");
     }
     assert!(find(&"x".repeat(50_001), 20).is_empty());
+}
+
+#[tokio::test]
+async fn a_different_login_must_not_fetch_or_replace_the_bound_index() {
+    let store = seeded();
+    let (base, log) = serve(Box::new(|_| (200, json!({"Items":[]}).to_string())));
+    let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+    account
+        .restore("other-user".into(), "tok".into())
+        .await
+        .unwrap();
+    let result = sync_index(store.clone(), account, "a".into(), emby_scope("a"), true).await;
+    assert!(
+        matches!(result, Err(viora_engine::Error::InvalidArgument(ref e)) if e.contains("account_scope")),
+        "{result:?}"
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert_eq!(store.index_count("a".into()).unwrap(), 3);
+}
+
+#[tokio::test]
+async fn a_shifted_or_untyped_page_cannot_delete_existing_titles() {
+    for (reason, page) in [
+        (
+            "wrong_offset",
+            json!({"Items":[{"Id":"2","Type":"Movie"}],"TotalRecordCount":2,"StartIndex":0}),
+        ),
+        (
+            "missing_type",
+            json!({"Items":[{"Id":"2"}],"TotalRecordCount":2,"StartIndex":1}),
+        ),
+        (
+            "unexpected_media_type",
+            json!({"Items":[{"Id":"2","Type":"MusicArtist"}],"TotalRecordCount":2,"StartIndex":1}),
+        ),
+    ] {
+        let store = seeded();
+        let before = store.index_synced_at("a".into()).unwrap();
+        let (base, _) = serve(Box::new(move |request| {
+            let reply = if request.target.ends_with("/Views") {
+                json!({"Items":[{"Id":"lib","CollectionType":"movies"}]})
+            } else if query(&request.target, "StartIndex").as_deref() == Some("0") {
+                json!({"Items":[{"Id":"1","Type":"Movie"}],"TotalRecordCount":2,"StartIndex":0})
+            } else {
+                page.clone()
+            };
+            (200, reply.to_string())
+        }));
+        let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+        account.restore("u".into(), "tok".into()).await.unwrap();
+        let result = sync_index(store.clone(), account, "a".into(), emby_scope("a"), true).await;
+        assert_eq!(
+            store.index_count("a".into()).unwrap(),
+            3,
+            "{reason}: {result:?}"
+        );
+        assert_eq!(store.index_synced_at("a".into()).unwrap(), before);
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains(reason) && message.contains("offset=1"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn explicit_compaction_preserves_search_and_never_overwrites_a_busy_catalog() {
+    let path = std::env::temp_dir().join(format!(
+        "viora-reclaim-{}.db",
+        viora_engine::net::random_hex(2)
+    ));
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    store
+        .bind_index_accounts([("s".into(), "a".into())].into())
+        .unwrap();
+    store
+        .set_setting("keep".into(), Some("untouched".into()))
+        .unwrap();
+    let mut row = item("kept", "重庆银行", ItemKind::Movie, 2021, Some("42"), 42);
+    row.overview = Some(r#"trailer mentions ":null" with quotes"#.to_owned());
+    row.primary_image_tag = Some("tag".into());
+    row.community_rating = Some(8.1);
+    let rows = [row];
+    assert!(replace_for_test(&store, "s", "a", &rows));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let read = || {
+        db.query_row("SELECT json FROM index_items", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    let compact = read();
+    assert!(!compact.contains("\"original_title\":null"));
+    let legacy = format!(
+        "{},\"original_title\":null,\"child_count\":null,\"imdb_id\":null}}",
+        &compact[..compact.len() - 1]
+    );
+    db.execute("UPDATE index_items SET json=?1", [&legacy])
+        .unwrap();
+    db.execute_batch("CREATE TRIGGER protect BEFORE UPDATE ON index_items BEGIN SELECT RAISE(ABORT,'unexpected rewrite'); END;").unwrap();
+    assert!(
+        replace_for_test(&store, "s", "a", &rows),
+        "an ordinary sync must leave unchanged legacy records alone"
+    );
+    assert_eq!(read(), legacy);
+    assert!(store.compact_index().is_err());
+    assert_eq!(read(), legacy);
+    db.execute_batch(
+        "DROP TRIGGER protect;
+        CREATE TABLE retired(data); INSERT INTO retired VALUES(zeroblob(1048576));
+        DROP TABLE retired; PRAGMA wal_checkpoint(TRUNCATE); BEGIN IMMEDIATE;",
+    )
+    .unwrap();
+    assert!(
+        store.compact_index().is_err(),
+        "must defer to a foreground writer"
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    let before = std::fs::metadata(&path).unwrap().len();
+    let search = |q: &str| store.search_index(q.into(), 10).unwrap();
+    let titles = search("cq");
+    assert_eq!(ids(&titles), [["s/kept"]]);
+    assert_eq!(store.compact_index().unwrap(), 1);
+    assert!(std::fs::metadata(&path).unwrap().len() < before);
+    assert_eq!(read(), compact);
+    for q in ["cq", "zq", "重庆", "hongqing"] {
+        assert_eq!(search(q), titles);
+    }
+    assert_eq!(
+        store.setting("keep".into()).unwrap().as_deref(),
+        Some("untouched")
+    );
+    assert_eq!(store.compact_index().unwrap(), 0);
+    drop(db);
+    drop(store);
+    std::fs::remove_file(path).unwrap();
 }

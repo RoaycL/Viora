@@ -63,21 +63,20 @@ internal class WebDavRunner(private val browser: EngineBrowser) {
     suspend fun save(typed: WebDavConfig, auto: Boolean) {
         val next = typed.copy(url = typed.url.trim(), username = typed.username.trim(), path = typed.path.trim().ifEmpty { "Viora/viora-config.json" })
         if (next.url.isNotEmpty()) webdavTest(next)
-        val before = browser.webDav()
+        val before = browser.webDav(strict = true)
         if (before.url != next.url || before.username != next.username || before.path != next.path || before.passphrase != next.passphrase) {
             webdavReset(browser.store, next)
         }
+        browser.secrets.putAll(mapOf(EngineBrowser.WEBDAV_PASSWORD to next.password, EngineBrowser.WEBDAV_PASSPHRASE to next.passphrase))
         browser.settings.edit(SettingsSection.WEBDAV) {
             put("url", next.url).put("path", next.path).put("username", next.username).put("autoSync", auto)
             if (!has("enabled")) put("enabled", true)
         }
-        browser.secrets.put(EngineBrowser.WEBDAV_PASSWORD, next.password)
-        browser.secrets.put(EngineBrowser.WEBDAV_PASSPHRASE, next.passphrase)
     }
 
     /** One sync; what it did, in words. Only one runs at a time. */
     suspend fun sync(mode: SyncMode = SyncMode.AUTO): String {
-        val config = browser.webDav()
+        val config = browser.webDav(strict = true)
         if (config.url.isEmpty()) throw FormException("还没有填写 WebDAV 地址")
         if (!enabled) throw FormException("WebDAV 同步已关闭")
         if (!busy.compareAndSet(false, true)) return "正在同步…"
@@ -172,7 +171,8 @@ internal suspend fun EngineBrowser.testOpenSubtitles() = subtitleSearch().use { 
 internal object AppLog {
     private const val KEPT = 3_000
     private val lines = ArrayDeque<String>()
-    private val stamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT)
+    private fun logClock() = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT)
+    private val stamp = logClock()
     private val rules = listOf(
         Regex("([?&](?:api_?key|access_token|token|x-plex-token|x-emby-token|password|pw)=)[^&#\\s\"']+", RegexOption.IGNORE_CASE) to "$1***",
         Regex("((?:X-Emby-Token|X-Plex-Token|Authorization|X-Emby-Authorization|Authx)\\s*[:=]\\s*)[^\\s,;}]+", RegexOption.IGNORE_CASE) to "$1***",
@@ -202,7 +202,8 @@ internal object AppLog {
         crash = runCatching { file.readText() }.getOrDefault("")
         val before = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, failure ->
-            runCatching { file.writeText(redact("${stamp.format(Date())} ${thread.name}\n${android.util.Log.getStackTraceString(failure)}")) }
+            // A crash must not race the formatter or wait for the log writer's lock.
+            runCatching { file.writeText(redact("${logClock().format(Date())} ${thread.name}\n${android.util.Log.getStackTraceString(failure)}")) }
             before?.uncaughtException(thread, failure)
         }
     }

@@ -2,6 +2,9 @@
 //! play times and unsent stop reports. Passwords and tokens never land here;
 //! they stay in the platform credential store (Windows Credential Manager,
 //! Android Keystore) and are handed to `ServerAccount::restore`.
+mod memory;
+pub use memory::SqliteMemory;
+
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -15,6 +18,10 @@ use crate::Error;
 
 /// Local play times kept per install, like the stable app.
 const HISTORY_LIMIT: i64 = 500;
+
+// First-run migration spans SQLite and the platform vault. Keep only the IDs
+// inserted by this attempt, never the passwords, tokens or vault contents.
+const IMPORT_OWNERS: &str = "local.stable_import_owners";
 
 const SCHEMA: &[&str] = &[
     // 1
@@ -120,6 +127,21 @@ pub struct ServerRecord {
     pub last_access_ms: Option<i64>,
     pub movie_count: Option<i32>,
     pub series_count: Option<i32>,
+}
+
+impl ServerRecord {
+    fn same_login(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.username == other.username
+            && self.user_id == other.user_id
+            && self.active_line_id == other.active_line_id
+            && self.lines.len() == other.lines.len()
+            && self
+                .lines
+                .iter()
+                .zip(&other.lines)
+                .all(|(a, b)| a.id == b.id && a.url == b.url && a.proxied == b.proxied)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -229,7 +251,10 @@ impl Store {
     /// index refresh can leave hundreds of MiB allocated to a mostly idle file.
     /// Never wait on another reader, or turn a committed sync into an error.
     pub(crate) fn trim_index_wal(&self, sync_id: Option<i64>) {
-        let db = self.conn();
+        Self::trim_wal(&self.conn(), sync_id);
+    }
+
+    pub(crate) fn trim_wal(db: &Connection, sync_id: Option<i64>) {
         let Some(path) = db.path().filter(|p| !p.is_empty()) else {
             return;
         };
@@ -253,7 +278,6 @@ impl Store {
             Ok((_, frames, copied)) => ("busy", frames, copied),
             Err(_) => ("failed", -1, -1),
         };
-        drop(db);
         let after = std::fs::metadata(wal).map_or(0, |m| m.len());
         let operation = match sync_id {
             Some(id) => format!("sync_index syncId={id:x}"),
@@ -334,7 +358,68 @@ impl Store {
         })
     }
 
-    fn insert_server(db: &Connection, s: &ServerRecord, replace: bool) -> rusqlite::Result<usize> {
+    pub(crate) fn read_setting(db: &Connection, key: String) -> Result<Option<String>, Error> {
+        db.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(storage)
+    }
+
+    pub(crate) fn write_setting(
+        db: &Connection,
+        key: String,
+        value: Option<String>,
+    ) -> Result<(), Error> {
+        match value {
+            Some(v) => db.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            ),
+            None => db.execute("DELETE FROM settings WHERE key = ?1", [key]),
+        }
+        .map(drop)
+        .map_err(storage)
+    }
+
+    pub(crate) fn read_servers(db: &Connection) -> Result<Vec<ServerRecord>, Error> {
+        let mut stmt = db
+            .prepare("SELECT * FROM servers ORDER BY position, id")
+            .map_err(storage)?;
+        let rows = stmt.query_map([], Self::row_server).map_err(storage)?;
+        rows.collect::<Result<_, _>>().map_err(storage)
+    }
+
+    fn read_server(db: &Connection, id: &str) -> Result<Option<ServerRecord>, Error> {
+        db.query_row(
+            "SELECT * FROM servers WHERE id = ?1",
+            [id],
+            Self::row_server,
+        )
+        .optional()
+        .map_err(storage)
+    }
+
+    pub(crate) fn delete_server(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<(), Error> {
+        tx.execute("DELETE FROM servers WHERE id = ?1", [id])
+            .map_err(storage)?;
+        tx.execute("DELETE FROM pending_reports WHERE server_id = ?1", [id])
+            .map_err(storage)?;
+        // A later re-add of this ID must not inherit the interrupted import.
+        tx.execute(
+            "UPDATE settings SET value = (SELECT json_group_array(value)
+               FROM json_each(settings.value) WHERE value <> ?1) WHERE key = ?2",
+            params![id, IMPORT_OWNERS],
+        )
+        .map_err(storage)?;
+        Self::remove_index(tx, id).map_err(storage)
+    }
+
+    pub(crate) fn insert_server(
+        db: &Connection,
+        s: &ServerRecord,
+        replace: bool,
+    ) -> rusqlite::Result<usize> {
         let verb = if replace {
             "INSERT INTO"
         } else {
@@ -435,23 +520,11 @@ impl Store {
     }
 
     pub fn servers(&self) -> Result<Vec<ServerRecord>, Error> {
-        let db = self.conn();
-        let mut stmt = db
-            .prepare("SELECT * FROM servers ORDER BY position, id")
-            .map_err(storage)?;
-        let rows = stmt.query_map([], Self::row_server).map_err(storage)?;
-        rows.collect::<Result<_, _>>().map_err(storage)
+        Self::read_servers(&self.conn())
     }
 
     pub fn server(&self, id: String) -> Result<Option<ServerRecord>, Error> {
-        self.conn()
-            .query_row(
-                "SELECT * FROM servers WHERE id = ?1",
-                [id],
-                Self::row_server,
-            )
-            .optional()
-            .map_err(storage)
+        Self::read_server(&self.conn(), &id)
     }
 
     /// Adds a server at the end of the list, or updates it in place.
@@ -465,11 +538,7 @@ impl Store {
     pub fn remove_server(&self, id: String) -> Result<(), Error> {
         let mut db = self.conn();
         let tx = db.transaction().map_err(storage)?;
-        tx.execute("DELETE FROM servers WHERE id = ?1", [&id])
-            .map_err(storage)?;
-        tx.execute("DELETE FROM pending_reports WHERE server_id = ?1", [&id])
-            .map_err(storage)?;
-        Self::remove_index(&tx, &id).map_err(storage)?;
+        Self::delete_server(&tx, &id)?;
         tx.commit().map_err(storage)?;
         drop(db);
         self.trim_index_wal(None);
@@ -504,26 +573,19 @@ impl Store {
 
     /// Setting values are JSON text; the host owns their shape.
     pub fn setting(&self, key: String) -> Result<Option<String>, Error> {
-        self.conn()
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(storage)
+        Self::read_setting(&self.conn(), key)
     }
 
     /// `None` deletes the setting.
     pub fn set_setting(&self, key: String, value: Option<String>) -> Result<(), Error> {
-        let db = self.conn();
-        match value {
-            Some(v) => db.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, v],
-            ),
-            None => db.execute("DELETE FROM settings WHERE key = ?1", [key]),
+        if value.is_some() && matches!(key.as_str(), "stable.imported" | "tv.stable_imported") {
+            let mut db = self.conn();
+            let tx = db.transaction().map_err(storage)?;
+            Self::write_setting(&tx, key, value)?;
+            Self::write_setting(&tx, IMPORT_OWNERS.into(), None)?;
+            return tx.commit().map_err(storage);
         }
-        .map(drop)
-        .map_err(storage)
+        Self::write_setting(&self.conn(), key, value)
     }
 
     /// Fixed per install, so servers don't count Viora as a new device each time.
@@ -655,14 +717,48 @@ impl Store {
             secrets: Vec::new(),
         };
         let mut db = self.conn();
-        let tx = db.transaction().map_err(storage)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let migrating = (Self::read_setting(&tx, "stable.migration.pending".into())?.as_deref()
+            == Some("settings")
+            && Self::read_setting(&tx, "stable.imported".into())?.is_none())
+            || (Self::read_setting(&tx, "local.stable_import_pending".into())?.as_deref()
+                == Some("1")
+                && Self::read_setting(&tx, "tv.stable_imported".into())?.is_none());
+        let mut retry: Option<HashSet<String>> = Self::read_setting(&tx, IMPORT_OWNERS.into())?
+            .map(|text| {
+                serde_json::from_str(&text).map_err(|_| {
+                    Error::Storage("import_flutter_prefs: invalid migration state".into())
+                })
+            })
+            .transpose()?;
+        let mut added = Vec::new();
         for (s, secrets) in crate::legacy::servers(&config) {
-            if Self::insert_server(&tx, &s, false).map_err(storage)? == 1 {
+            if let Some(owners) = &mut retry {
+                // A previous transaction already populated the servers. Never
+                // reinsert one which has since been deleted or changed.
+                summary.servers_skipped += 1;
+                if migrating
+                    && owners.remove(&s.id)
+                    && Self::read_server(&tx, &s.id)?.is_some_and(|saved| saved.same_login(&s))
+                {
+                    summary.secrets.extend(secrets);
+                }
+            } else if Self::insert_server(&tx, &s, false).map_err(storage)? == 1 {
+                added.push(s.id);
                 summary.servers_added += 1;
                 summary.secrets.extend(secrets);
             } else {
                 summary.servers_skipped += 1;
             }
+        }
+        if migrating && retry.is_none() {
+            Self::write_setting(
+                &tx,
+                IMPORT_OWNERS.into(),
+                Some(serde_json::json!(added).to_string()),
+            )?;
         }
         let mut sections = crate::legacy::settings(&config, &mut summary.secrets);
         sections.extend(crate::legacy::update_settings(&prefs));
@@ -672,31 +768,35 @@ impl Store {
             &mut summary.secrets,
         ));
         sections.extend(crate::legacy::ratings(&vault, &mut summary.secrets));
-        for (key, value) in sections {
-            summary.settings += tx
-                .execute(
-                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
-                    params![key, value],
-                )
-                .map_err(storage)? as u32;
-        }
-        if let Some(Value::Object(times)) = history {
-            for (key, ms) in times {
-                let (Some(rest), Some(ms)) = (key.strip_prefix("v2/"), ms.as_i64()) else {
-                    continue;
-                };
-                let Some((account, item)) = rest.split_once('/') else {
-                    continue;
-                };
-                Self::insert_play_time(&tx, account, item, ms).map_err(storage)?;
-                summary.play_times += 1;
+        // The journal and all of these records commit together. A retry must
+        // not re-add settings, bookmarks or reports removed since that commit.
+        if retry.is_none() {
+            for (key, value) in sections {
+                summary.settings += tx
+                    .execute(
+                        "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+                        params![key, value],
+                    )
+                    .map_err(storage)? as u32;
             }
-            Self::trim_history(&tx).map_err(storage)?;
-        }
-        if let Some(Value::Array(list)) = pending {
-            for r in list.iter().filter_map(crate::legacy::pending_report) {
-                summary.pending_reports +=
-                    Self::insert_report(&tx, &r, false).map_err(storage)? as u32;
+            if let Some(Value::Object(times)) = history {
+                for (key, ms) in times {
+                    let (Some(rest), Some(ms)) = (key.strip_prefix("v2/"), ms.as_i64()) else {
+                        continue;
+                    };
+                    let Some((account, item)) = rest.split_once('/') else {
+                        continue;
+                    };
+                    Self::insert_play_time(&tx, account, item, ms).map_err(storage)?;
+                    summary.play_times += 1;
+                }
+                Self::trim_history(&tx).map_err(storage)?;
+            }
+            if let Some(Value::Array(list)) = pending {
+                for r in list.iter().filter_map(crate::legacy::pending_report) {
+                    summary.pending_reports +=
+                        Self::insert_report(&tx, &r, false).map_err(storage)? as u32;
+                }
             }
         }
         tx.commit().map_err(storage)?;

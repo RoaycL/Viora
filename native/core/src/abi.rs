@@ -1363,7 +1363,7 @@ pub unsafe extern "C" fn viora_favorite_primary_v1(
     }
     let target = unsafe { std::slice::from_raw_parts_mut(primary, written) };
     let count = indices.len() as i32;
-    for (index, dest) in indices.into_iter().zip(target.chunks_exact_mut(2)) {
+    for (index, dest) in indices.into_iter().zip(target.as_chunks_mut::<2>().0) {
         dest.copy_from_slice(&(index as u16).to_le_bytes());
     }
     count

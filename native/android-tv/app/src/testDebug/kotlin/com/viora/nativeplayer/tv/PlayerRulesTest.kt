@@ -3,6 +3,7 @@ package com.viora.nativeplayer.tv
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import uniffi.viora_engine.DownloadState
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaSource
@@ -24,6 +25,20 @@ class PlayerRulesTest {
     private fun version(server: String, width: Int, bitrate: Long = 0, item: MediaItem = item(ItemKind.MOVIE)) =
         PlayerSource(server, server, ServerKind.JELLYFIN, item, MediaSource("$server$width", item.id, "mkv", null, null, bitrate, null, false, null,
             listOf(MediaStream(0, null, StreamKind.VIDEO, "hevc", null, null, true, false, width, width * 9 / 16, null, null, null, VideoRange.SDR, null))), "scope-$server")
+
+    @Test
+    fun queuedActionsSurviveTheStartOfADownloadButCannotDeleteACompletedFile() {
+        with(DownloadState.QUEUED) {
+            assertEquals(true, allowsAction(DownloadState.DOWNLOADING, remove = false))
+            assertEquals(true, allowsAction(DownloadState.DOWNLOADING, remove = true))
+            assertEquals(false, allowsAction(DownloadState.PAUSED, remove = false))
+            assertEquals(true, allowsAction(DownloadState.PAUSED, remove = true))
+            assertEquals(false, allowsAction(DownloadState.DONE, remove = false))
+            assertEquals(false, allowsAction(DownloadState.DONE, remove = true))
+        }
+        assertEquals(true, DownloadState.FAILED.allowsAction(DownloadState.PAUSED, remove = false))
+        assertEquals(false, DownloadState.DONE.allowsAction(DownloadState.QUEUED, remove = true))
+    }
 
     @Test
     fun episodeCallbacksCannotFollowAnItemIdToAnotherServerOrAccount() {
@@ -84,6 +99,56 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun aLongUnseasonedSeriesCannotHideTheNextContinueWatchingTitle() {
+        val episodes = (1..40).map { item(ItemKind.EPISODE, null, it, played = it == 39) }
+        val cards = episodes.map { ServerItem("a", it) }
+        val first = ServerItem("b", item(ItemKind.MOVIE, id = "first").copy(name = ""))
+        val second = ServerItem("b", first.item.copy(id = "second"))
+        assertEquals(listOf(cards.first(), first, second), PlayerRules.oncePerTitle(cards + first + second, 3))
+        assertEquals(40, PlayerRules.startEpisode(episodes)?.episodeNumber)
+        assertEquals(1, PlayerRules.seasonList(emptyList(), episodes).single().first)
+        assertEquals(40, PlayerRules.seasonEpisodes(emptyList(), episodes, 1).size)
+    }
+
+    @Test
+    fun continuingAfterACompletedEpisodeSkipsCopiesAndDoesNotDependOnServerSpecificIds() {
+        val first = item(ItemKind.EPISODE, 1, 1, played = true, id = "shared-id")
+        val same = item(ItemKind.EPISODE, 1, 1, id = "different-id")
+        val next = item(ItemKind.EPISODE, 1, 2, id = "shared-id")
+        val last = item(ItemKind.EPISODE, 1, 3, played = true)
+        assertEquals(next, PlayerRules.startEpisode(listOf(first, same, next)))
+        assertEquals(last, PlayerRules.startEpisode(listOf(next, first, last, same)))
+        assertEquals(first, PlayerRules.startEpisode(listOf(first, same)))
+    }
+
+    @Test
+    fun latencyBandsDoNotDependOnServerCompletionOrder() {
+        // native/fixtures/playback-contract-v1.json: B beats A and C beats B on quality,
+        // yet C is 160 ms behind A. All six delivery orders must select the same source.
+        val versions = listOf(version("A", 1280), version("B", 1920), version("C", 3840))
+        val delays = mapOf("A" to 30, "B" to 110, "C" to 190)
+        for (first in versions) for (second in versions - first) {
+            val input = listOf(first, second) + (versions - first - second)
+            fun rank(order: SourceOrder, pinned: String? = null, remembered: String? = null) =
+                PlayerRules.rank(input, null, order, pinned, remembered, delays::get).joinToString("") { it.serverId }
+            assertEquals("BAC", rank(SourceOrder.SPEED))
+            assertEquals("CBA", rank(SourceOrder.QUALITY))
+            assertEquals("BAC", rank(SourceOrder.SERVER, "A", "B"))
+        }
+    }
+
+    @Test
+    fun missingAndInvalidMeasurementsNeverBeatAKnownDelayOrMergeDifferentAccounts() {
+        val a = version("a", 1280)
+        val b = version("b", 3840)
+        val c = version("c", 3840)
+        val other = a.copy(accountScope = "scope-b")
+        val measured = mapOf("a" to Int.MAX_VALUE, "c" to -1)
+        assertEquals(listOf(a, other, b, c), PlayerRules.rank(
+            listOf(c, other, b, a, a), null, SourceOrder.SPEED, latency = measured::get))
+    }
+
+    @Test
     fun versionsAreRankedAsTheSettingSays() {
         val all = listOf(version("a", 1920, 8_000_000), version("b", 3840, 40_000_000), version("a", 3840, 20_000_000))
         fun ids(order: SourceOrder, home: String? = null, pinned: String? = null, late: Map<String, Int> = emptyMap(), remembered: String? = null) =
@@ -111,6 +176,7 @@ class PlayerRulesTest {
         // A mark by hand replaces what the sources said.
         val merged = ManualMark(introEndMs = 45_000).over(listOf(intro, credits), 1_200_000)
         assertEquals(listOf(0L to 45_000L, 1_000_000L to 1_200_000L), merged.map { it.startMs to it.endMs })
+        assertEquals(0L, ManualMark(Long.MIN_VALUE, 45_000).segments(120_000).single().startMs)
     }
 
     @Test

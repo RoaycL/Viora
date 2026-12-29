@@ -25,6 +25,8 @@ internal static class PlayerRulesTest
         check(PlayerRules.Volume(1, 1.05, held: true) == 1 && PlayerRules.Volume(1.98, 2.5, held: false) == 2, "a held key stays at 100%, the top is 200%");
         check(PlayerRules.StepRate(1, 1) == 1.25 && PlayerRules.StepRate(3, 1) == 3 && PlayerRules.StepRate(0.5, -1) == 0.5, "speed steps stay in range");
         check(PlayerRules.Clock(3723) == "1:02:03" && PlayerRules.Clock(63) == "01:03", "clock");
+        check(PlayerRules.Clock(long.MaxValue / 1000d) == "00:00" && PlayerRules.Clock(double.PositiveInfinity) == "00:00",
+            "malformed remote durations do not overflow the player or the downloads page");
         check(PlayerRules.DownloadStatus(0, 72) == "已缓冲 1 分 12 秒" && PlayerRules.DownloadStatus(0, 1) == "0 KB/s", "a full buffer is not a lost connection");
 
         check(PlayerRules.Duration(65 * 60_000) == "1 小时 05 分" && PlayerRules.Duration(48 * 60_000) == "48 分钟", "duration");
@@ -34,12 +36,32 @@ internal static class PlayerRulesTest
         check(EngineTrialSession.WarmSpots(10 * mb, 1000 * mb, 100_000, 0).SequenceEqual([(0, 8 * mb), (998 * mb, 2 * mb)]), "from the start, the beginning gets both parts");
         check(EngineTrialSession.WarmSpots(10 * mb, null, null, 50_000).SequenceEqual([(0, 8 * mb)]), "an unknown size warms only the beginning");
         check(PlayerRules.OncePerTitle([all[1], all[2], Item("m", ItemKind.Movie, "片")]).Select(i => i.Id).SequenceEqual(["b1", "m"]), "one card a series in 继续观看");
+        var unnamed = all[1] with { SeriesName = "", SeriesId = null };
+        var idOnly = unnamed with { SeriesId = "1" };
+        ServerItem[] rows = [new("a", unnamed), new("a", unnamed with { Id = "b2" }),
+            new("a", idOnly), new("b", idOnly), new("b", idOnly with { Id = "b2" })];
+        check(PlayerRules.OncePerTitle(rows).SequenceEqual(rows.Take(4)),
+            "episodes without a series stay separate and local series IDs only collapse within one server");
 
         MediaItem Seen(MediaItem e, bool played, long at = 0, long? when = null) => e with { UserData = new UserData(at, played, false, when) };
         check(PlayerRules.StartEpisode(all) is null, "an unwatched series has no place to go on");
         check(PlayerRules.StartEpisode([Seen(all[3], true), all[2], all[1]])?.Id == "a2", "a series goes on after the last finished episode");
         check(PlayerRules.StartEpisode([Seen(all[3], true), Seen(all[2], false, 5000), all[1]])?.Id == "a2", "a series goes on in the episode begun");
         check(PlayerRules.StartEpisode([Seen(all[3], false, 5000, when: 900), Seen(all[2], true, when: 100), all[1]])?.Id == "a1", "the episode watched last wins over a later one");
+        var first = Seen(all[3], true);
+        var mirror = first with { Id = "other-copy", UserData = null };
+        check(PlayerRules.StartEpisode([first, mirror, all[2]]) == all[2] &&
+            PlayerRules.StartEpisode([all[2] with { Id = first.Id }, first])?.EpisodeNumber == 2,
+            "a completed episode advances across mirrored copies and colliding local item IDs");
+        var longSeason = Seen(all[2] with { EpisodeNumber = 10_002 }, false, 5000);
+        var laterSeason = Seen(all[1], false, 2000);
+        check(PlayerRules.StartEpisode([longSeason, laterSeason]) == laterSeason,
+            "a long season never outranks a later season with the same timestamp");
+        var noSeason = first with { SeasonNumber = null };
+        check(PlayerRules.StartEpisode([noSeason, all[2]]) == all[2] &&
+            PlayerRules.SeasonEpisodes([], [noSeason], 1) is [{ Number: 1 }] &&
+            PlayerRules.SeasonList([], [noSeason]) is [{ Number: 1 }],
+            "the picker, progress and available versions agree on season one for missing season metadata");
         var now = new DateTimeOffset(2026, 3, 10, 12, 0, 0, TimeSpan.Zero);
         string Ago(TimeSpan before) => PlayerRules.Ago((now - before).ToUnixTimeMilliseconds(), now);
         check(Ago(TimeSpan.FromSeconds(20)) == "刚刚" && Ago(TimeSpan.FromHours(5)) == "5 小时前" && Ago(TimeSpan.FromDays(29)) == "29 天前" &&
@@ -55,6 +77,8 @@ internal static class PlayerRulesTest
         check(merged.Count == 3 && merged.Single(s => s.Kind == SegmentType.Intro) is { Provider: "manual", EndMs: 90_000 }, "a mark replaces the found one of its kind only");
         check(merged.Single(s => s.Kind == SegmentType.Credits) is { StartMs: 940_000, EndMs: 1_000_000 }, "credits are counted from the end");
         check(new ManualMark(null, 90_000, null).For(60_000).Count == 0, "a mark longer than the file is ignored");
+        check(new ManualMark(long.MinValue, 90_000, null).For(120_000).Single().StartMs == 0,
+            "a corrupt manual intro cannot seek before the start of the file");
 
         var modes = new SkipModes(SkipMode.Auto, SkipMode.Button, SkipMode.Auto, true);
         SkipAction? At(long ms, MediaItem item, bool next = true) => PlayerRules.Skip(merged, ms, 1_000_000, item, next, modes, _ => false);

@@ -24,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,6 +32,8 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import uniffi.viora_engine.LanImportHandler
 import uniffi.viora_engine.LanImportReply
@@ -90,7 +93,6 @@ import uniffi.viora_engine.DanmakuConvert
 import uniffi.viora_engine.DanmakuTrack
 import uniffi.viora_engine.danmakuBuiltinAvailable
 import uniffi.viora_engine.danmakuChoice
-import uniffi.viora_engine.danmakuNormalizeServer
 import uniffi.viora_engine.danmakuResolve
 import uniffi.viora_engine.danmakuTarget
 
@@ -180,6 +182,8 @@ internal class EngineBrowser(
     private val opened = ConcurrentHashMap<String, Opened>()
     /** Sign-ins under way: whoever asks for a server meanwhile waits for the same one. */
     private val opening = HashMap<String, Deferred<Opened?>>()
+    /** Serialize short local commits, never a network call. Acquire before opening when both are needed. */
+    internal val serverWrites = Any()
     /** Reconnecting the same user creates a new account even when the scope stays the same. */
     private val indexing = HashMap<Pair<ServerAccount, String>, Deferred<Unit>>()
     /** Sign-ins and index reads go on when the page that asked for them is gone. */
@@ -195,12 +199,7 @@ internal class EngineBrowser(
 
     /** Server id to password, for the sync payload and merge. */
     private fun passwords(): HashMap<String, String> = HashMap<String, String>().apply {
-        for (record in store.servers()) secrets.get(PW + record.id)?.let { put(record.id, it) }
-    }
-
-    private fun forget(id: String) {
-        secrets.put(PW + id, null)
-        secrets.put(SESSION + id, null)
+        for (record in store.servers()) secrets.read(PW + record.id)?.let { put(record.id, it) }
     }
 
     private fun section(section: SettingsSection): JSONObject =
@@ -210,9 +209,9 @@ internal class EngineBrowser(
     private fun syncSecrets(): HashMap<String, String> = HashMap<String, String>().apply {
         for (key in secrets.keys()) {
             when {
-                key.startsWith(PW) -> secrets.get(key)?.let { put("server." + key.removePrefix(PW), it) }
+                key.startsWith(PW) -> secrets.read(key)?.let { put("server." + key.removePrefix(PW), it) }
                 key.startsWith(SESSION) -> Unit
-                else -> secrets.get(key)?.let { put(key, it) }
+                else -> secrets.read(key)?.let { put(key, it) }
             }
         }
     }
@@ -260,12 +259,13 @@ internal class EngineBrowser(
         }))
 
     /** The WebDAV form as last used; the password and passphrase are in the vault. */
-    fun webDav(): WebDavConfig {
+    fun webDav(strict: Boolean = false): WebDavConfig {
+        fun credential(key: String) = (if (strict) secrets.read(key) else secrets.get(key)).orEmpty()
         val saved = section(SettingsSection.WEBDAV)
         fun text(key: String, default: String = "") = saved.optString(key, default).ifEmpty { default }
         return WebDavConfig(
             url = text("url"), path = text("path", "Viora/viora-config.json"), username = text("username"),
-            password = secrets.get(WEBDAV_PASSWORD).orEmpty(), passphrase = secrets.get(WEBDAV_PASSPHRASE).orEmpty(),
+            password = credential(WEBDAV_PASSWORD), passphrase = credential(WEBDAV_PASSPHRASE),
         )
     }
 
@@ -289,9 +289,9 @@ internal class EngineBrowser(
             if (secret.field == "token") {
                 // Still signed in where the stable app was; a refused token falls back to the password.
                 val user = server?.let(store::server)?.userId
-                if (!value.isNullOrEmpty() && !user.isNullOrEmpty() && savedSession(server) == null) {
+                if (!value.isNullOrEmpty() && !user.isNullOrEmpty() && savedSession(server, strict = true) == null) {
                     keepSession(server, user, value)
-                    check(savedSession(server) == (user to value)) { "旧版登录信息保存失败，请重新登录" }
+                    check(savedSession(server, strict = true) == (user to value)) { "旧版登录信息保存失败，请重新登录" }
                     signedIn += server
                 }
                 continue
@@ -307,9 +307,9 @@ internal class EngineBrowser(
                 else -> secret.field.takeIf { it.startsWith("segments.") || it.startsWith("ratings.") }
             } ?: continue
             if (!value.isNullOrEmpty()) {
-                if (secrets.get(key).isNullOrEmpty()) {
+                if (secrets.read(key).isNullOrEmpty()) {
                     secrets.put(key, value)
-                    check(secrets.get(key) == value) { "旧版凭据保存失败，请检查设备密钥库" }
+                    check(secrets.read(key) == value) { "旧版凭据保存失败，请检查设备密钥库" }
                     moved++
                 }
             } else if (secret.field == "password" && server != null) {
@@ -354,23 +354,26 @@ internal class EngineBrowser(
     internal val host = object : SyncHost {
         override fun payload(): String = this@EngineBrowser.payload()
 
-        override fun apply(remote: String, replaceServers: Boolean): String {
+        override fun apply(remote: String, replaceServers: Boolean): String = synchronized(serverWrites) {
             val applied = syncApplyPayload(store, remote, syncSecrets(), replaceServers)
-            applied.servers?.let { merge ->
-                // A new password makes the old session useless: sign in with the new one next time.
-                for (credential in merge.credentials) {
-                    secrets.put(PW + credential.serverId, credential.password)
-                    secrets.put(SESSION + credential.serverId, null)
+            try {
+                val updates = buildMap<String, String?> {
+                    // sync_apply_payload includes both changed and removed server credentials.
+                    for ((key, value) in applied.secrets) {
+                        if (key.startsWith("server.")) {
+                            val id = key.removePrefix("server.")
+                            put(PW + id, value)
+                            put(SESSION + id, null)
+                        } else put(key, value)
+                    }
                 }
-                for (id in merge.removedIds) forget(id)
+                if (updates.isNotEmpty()) secrets.putAll(updates)
+                applied.summary.ifEmpty { "没有变化" }
+            } finally {
+                // The engine may already have committed new server identities.
+                reconnect()
+                settings.applyParental()
             }
-            for ((key, value) in applied.secrets) {
-                if (key.startsWith("server.")) secrets.put(PW + key.removePrefix("server."), value) else secrets.put(key, value)
-            }
-            // New addresses, names and keys count from the next request on.
-            reconnect()
-            settings.applyParental()
-            return applied.summary.ifEmpty { "没有变化" }
         }
     }
 
@@ -417,9 +420,11 @@ internal class EngineBrowser(
         try {
             val session = next.login(password)
             val libraries = next.libraries()
-            val id = checkNotNull(remember(kind, url, user, password)) { "The server was not saved." }
-            keepSession(id, session.userId, session.token)
-            take(id, next, session.userId)
+            synchronized(serverWrites) {
+                val id = checkNotNull(remember(kind, url, user, password)) { "The server was not saved." }
+                keepSession(id, session.userId, session.token)
+                take(id, next, session.userId)
+            }
             return libraries
         } catch (failure: Throwable) {
             next.close()
@@ -430,8 +435,9 @@ internal class EngineBrowser(
     private fun keepSession(id: String, userId: String, token: String) =
         secrets.put(SESSION + id, JSONObject().put("userId", userId).put("token", token).toString())
 
-    internal fun savedSession(id: String): Pair<String, String>? {
-        val session = secrets.get(SESSION + id)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
+    internal fun savedSession(id: String, strict: Boolean = false): Pair<String, String>? {
+        val raw = if (strict) secrets.read(SESSION + id) else secrets.get(SESSION + id)
+        val session = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return null
         val user = session.optString("userId")
         val token = session.optString("token")
         return if (user.isNotEmpty() && token.isNotEmpty()) user to token else null
@@ -480,32 +486,41 @@ internal class EngineBrowser(
     }
 
     /** The names, the UA or the proxy changed: every server is opened anew with them when it is next needed. */
-    internal fun reconnect() { for (id in opened.keys.toList()) drop(id) }
+    internal fun reconnect() = signOut()
 
     /** Forgets the open connection, not the sign-in: the next use opens it again as the server is saved now. */
-    internal fun drop(id: String) {
-        synchronized(opening) { opening.remove(id) }
-        opened.remove(id)?.account?.close()
-        indexed.remove(id)
+    internal fun drop(id: String) = synchronized(serverWrites) {
+        synchronized(opening) {
+            opening.remove(id)
+            indexed.remove(id)
+            opened.remove(id)
+        }?.account?.close()
     }
 
     /** Signs the server in without asking (saved session, else saved password) unless it is; null if neither works. */
     internal suspend fun open(id: String): ServerAccount? {
-        accountOf(id)?.let { return it }
-        val record = store.server(id) ?: return null
         val asked = synchronized(opening) {
             accountOf(id)?.let { return it }
-            opening[id] ?: work.async { openSaved(record) }.also { opening[id] = it }
+            opening[id] ?: run {
+                // The browser owns the request even if its last waiting page goes away.
+                work.async {
+                    val found = openSaved(id) ?: return@async null
+                    synchronized(opening) {
+                        if (opening[id] !== coroutineContext.job) {
+                            found.account.close()
+                            return@async null
+                        }
+                        connected(id, found)
+                    }
+                    found
+                }.also { request ->
+                    opening[id] = request
+                    request.invokeOnCompletion { synchronized(opening) { opening.remove(id, request) } }
+                }
+            }
         }
-        val found = asked.await()
-        synchronized(opening) {
-            val wanted = opening[id] === asked
-            if (wanted) opening.remove(id)
-            // Edited, removed or opened by another way meanwhile: this account is no longer wanted.
-            if (found != null && wanted) connected(id, found)
-            else if (found != null && opened[id] !== found) runCatching { found.account.close() }
-        }
-        return accountOf(id)
+        // Never give a stale waiter a different account that subsequently took this ID.
+        return asked.await()?.account?.takeIf { it === accountOf(id) }
     }
 
     /** The server's account, or an error that says what to do. */
@@ -517,11 +532,17 @@ internal class EngineBrowser(
         },
     )
 
-    private suspend fun openSaved(record: ServerRecord): Opened? {
+    private suspend fun openSaved(id: String): Opened? {
         val attempt = currentCoroutineContext().job
+        fun current() = synchronized(opening) { opening[id] === attempt }
+        val (record, session) = synchronized(serverWrites) {
+            if (!current()) return null
+            val record = store.server(id) ?: return null
+            record to savedSession(id, strict = true)
+        }
         val address = saved(record).address
         if (address.isEmpty()) return null
-        savedSession(record.id)?.let { (user, token) ->
+        session?.let { (user, token) ->
             val next = ServerAccount(record.kind, address, record.username, identityFor(record))
             try {
                 next.restore(user, token)
@@ -529,9 +550,9 @@ internal class EngineBrowser(
                 return Opened(next, user)
             } catch (expired: EngineException.AuthRejected) {
                 next.close()
-                synchronized(opening) {
-                    if (opening[record.id] !== attempt) return null
-                    forgetSession(record.id)
+                synchronized(serverWrites) {
+                    if (!current()) return null
+                    forgetSession(id)
                 }
             } catch (failure: Exception) {
                 next.close()
@@ -539,13 +560,16 @@ internal class EngineBrowser(
                 Log.i("VioraEngine", "restore: ${failure.javaClass.simpleName}")
             }
         }
-        val password = secrets.get(PW + record.id) ?: return null
+        val password = synchronized(serverWrites) {
+            if (!current()) return null
+            secrets.read(PW + id)
+        } ?: return null
         val next = ServerAccount(record.kind, address, record.username, identityFor(record))
         return try {
             val session = next.login(password)
-            synchronized(opening) {
+            synchronized(serverWrites) {
                 // A late automatic login must not overwrite a replacement account.
-                if (opening[record.id] !== attempt) {
+                if (!current()) {
                     next.close()
                     return null
                 }
@@ -554,7 +578,7 @@ internal class EngineBrowser(
             }
         } catch (failure: Exception) {
             next.close()
-            if (failure is CancellationException) throw failure
+            if (failure is CancellationException || failure is FormException) throw failure
             Log.i("VioraEngine", "sign-in: ${failure.javaClass.simpleName}")
             null
         }
@@ -614,10 +638,10 @@ internal class EngineBrowser(
         }
     }
 
-    internal fun scopeOf(id: String): String {
-        val record = store.server(id) ?: return ""
-        return accountScope(id, record.kind, record.username, opened[id]?.userId ?: savedSession(id)?.first ?: record.userId)
-    }
+    internal fun scopeOf(id: String): String = store.server(id)?.let(::scopeOf).orEmpty()
+
+    internal fun scopeOf(record: ServerRecord): String = accountScope(record.id, record.kind, record.username,
+        opened[record.id]?.userId ?: savedSession(record.id)?.first ?: record.userId)
 
     /** A suspended operation must still belong to the account that supplied the item. */
     internal fun requireOwner(id: String, scope: String?, account: ServerAccount? = accountOf(id)) {
@@ -735,7 +759,21 @@ internal class EngineBrowser(
         DOWNLOADERS.getOrPut(storePath) {
             Downloads(store, dir.absolutePath).also { queue ->
                 store.setting(SPEED_LIMIT)?.toUIntOrNull()?.let(queue::setSpeedLimit)
-                if (!pauseWhilePlaying) work.launch { quietly { queue.setPauseWhilePlaying(false) } }
+            }
+        }
+    }
+
+    private val downloadHolds = DownloadHolds(work)
+    private val downloadPolicy = Mutex()
+
+    fun setDownloadPlayer(owner: Any, online: Boolean, dir: () -> File) {
+        downloadHolds.set(owner, online) { playing ->
+            val queue = downloads(dir())
+            downloadPolicy.withLock {
+                // Rust tracks an open player independently of the preference. Initialize
+                // the policy before the first hold, never in a detached startup task.
+                if (playing) queue.setPauseWhilePlaying(pauseWhilePlaying)
+                queue.setPlaying(playing)
             }
         }
     }
@@ -743,9 +781,11 @@ internal class EngineBrowser(
     /** Playing goes first: downloads wait while a film from a server is on. */
     val pauseWhilePlaying get() = store.setting(PAUSE_WHILE_PLAYING) != "0"
 
-    suspend fun setPauseWhilePlaying(on: Boolean, dir: java.io.File) {
-        store.setSetting(PAUSE_WHILE_PLAYING, if (on) "1" else "0")
-        downloads(dir).setPauseWhilePlaying(on)
+    suspend fun setPauseWhilePlaying(on: Boolean, dir: java.io.File) = downloadPolicy.withLock {
+        withContext(Dispatchers.IO) {
+            store.setSetting(PAUSE_WHILE_PLAYING, if (on) "1" else "0")
+            downloads(dir).setPauseWhilePlaying(on)
+        }
     }
 
     /** MB a second; 0 = as fast as it goes. */
@@ -822,12 +862,21 @@ internal class EngineBrowser(
         return result.segments
     }
 
+    /** A server test can finish after a sync replaced or reordered the list. */
+    internal fun editDanmaku(expected: List<String>? = null, change: EngineSettings.Danmaku.() -> EngineSettings.Danmaku) =
+        synchronized(serverWrites) {
+            val current = settings.danmaku
+            if (expected != null && current.servers != expected) throw FormException("弹幕源已变更，请重新打开设置")
+            settings.danmaku = current.change()
+        }
+
     /** The danmaku servers in use, or null when none is set. */
     internal fun danmakuConfig(): DanmakuConfig? {
         val s = settings.danmaku
-        if (s.servers.isEmpty() && !(s.useBuiltin && danmakuBuiltinAvailable())) return null
+        val active = s.activeServers
+        if (active.isEmpty() && !(s.useBuiltin && danmakuBuiltinAvailable())) return null
         val o = options
-        return DanmakuConfig(s.servers, s.useBuiltin, o.convert, o.colors, o.blockWords, o.searchBlockWords, o.danmakuCount)
+        return DanmakuConfig(active, s.useBuiltin, o.convert, o.colors, o.blockWords, o.searchBlockWords, o.danmakuCount)
     }
 
     /** One playing episode's danmaku and the viewer's time shift; null when off or nothing fits. */
@@ -871,10 +920,13 @@ internal class EngineBrowser(
     }
 
     /** Closes every connection; saved sign-ins stay, and the next use opens them with the settings of then. */
-    fun signOut() {
-        synchronized(opening) { opening.clear() }
-        for (id in opened.keys.toList()) opened.remove(id)?.account?.close()
-        indexed.clear()
+    fun signOut() = synchronized(serverWrites) {
+        val previous = synchronized(opening) {
+            opening.clear()
+            indexed.clear()
+            opened.values.toList().also { opened.clear() }
+        }
+        previous.forEach { it.account.close() }
     }
 
     override fun close() {
@@ -912,7 +964,7 @@ internal class EngineBrowser(
         private const val STABLE_IMPORTED = "tv.stable_imported"
         private const val STABLE_PENDING = "local.stable_import_pending"
         private const val STABLE_MEDIA = "stable.localMedia.v1"
-        private const val PW = "pw."
+        internal const val PW = "pw."
         internal const val SESSION = "session."
         private val DOWNLOADERS = HashMap<String, Downloads>()
         private const val SPEED_LIMIT = "downloads.speed_limit"
@@ -996,6 +1048,31 @@ internal class EngineBrowser(
                 ItemKind.SERIES -> append(" · 剧集")
                 ItemKind.MOVIE -> append(" · 电影")
                 else -> Unit
+            }
+        }
+    }
+}
+
+/** An online player holds the shared queue until its last Activity closes. */
+internal class DownloadHolds(private val scope: CoroutineScope) {
+    private val owners = HashSet<Any>()
+    private var pending: Job? = null
+
+    @Synchronized
+    fun set(owner: Any, active: Boolean, apply: suspend (Boolean) -> Unit) {
+        val wasHeld = owners.isNotEmpty()
+        if (active) owners.add(owner) else owners.remove(owner)
+        if (wasHeld == owners.isNotEmpty()) return
+        // Link before dispatch. IO workers can start in any order and setPlaying can suspend.
+        val previous = pending
+        pending = scope.launch {
+            previous?.join()
+            try {
+                apply(active)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                AppLog.write("operation=download stage=playback_hold active=$active outcome=failed errorCode=${failure.javaClass.simpleName}")
             }
         }
     }

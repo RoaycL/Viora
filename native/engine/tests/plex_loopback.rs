@@ -216,11 +216,17 @@ async fn full_sync_lists_sections_once_and_uses_their_types_on_every_page() {
         .restore("u".into(), "srv-token".into())
         .await
         .unwrap();
+    let scope = viora_engine::store::account_scope(
+        "s".into(),
+        ServerKind::Plex,
+        "".into(),
+        Some("u".into()),
+    );
     let store = Store::in_memory().unwrap();
     store
-        .bind_index_accounts([("s".into(), "scope".into())].into())
+        .bind_index_accounts([("s".into(), scope.clone())].into())
         .unwrap();
-    let sync = sync_index(store.clone(), account, "s".into(), "scope".into(), true)
+    let sync = sync_index(store.clone(), account, "s".into(), scope, true)
         .await
         .unwrap();
     assert!(sync.full && sync.written);
@@ -471,4 +477,51 @@ fn poster_goes_through_the_photo_transcoder() {
     assert!(req
         .url
         .contains("url=%2Flibrary%2Fmetadata%2F42%2Fthumb%2F1"));
+}
+
+#[tokio::test]
+async fn partial_plex_feeds_are_errors_not_empty_snapshots() {
+    for bad in [
+        json!({"size":1}),
+        json!({"Metadata":{}}),
+        json!({"Metadata":[movie(1), null]}),
+        json!({"Metadata":[movie(1), {"type":"movie"}]}),
+        json!({"size":2,"Metadata":[movie(1)]}),
+        json!({"size":0,"totalSize":1}),
+    ] {
+        let (base, _) = serve(Box::new(move |_| container(bad.clone())));
+        assert!(matches!(
+            signed_in(&base).resume(1).await,
+            Err(Error::InvalidResponse(_))
+        ));
+    }
+    let (base, _) = serve(Box::new(|_| container(json!({"size":0}))));
+    assert!(signed_in(&base).resume(1).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plex_page_offsets_and_library_kinds_cannot_be_silently_ignored() {
+    for (dirs, page) in [
+        (
+            json!([{"key":"1","type":"movie"},null]),
+            json!({"Metadata":[],"totalSize":0}),
+        ),
+        (
+            json!([{"key":"1","type":"movie"}]),
+            json!({"Metadata":[movie(1)],"totalSize":1,"offset":5}),
+        ),
+        (
+            json!([{"key":"1","type":"movie"}]),
+            json!({"Metadata":[{"ratingKey":"42"}],"totalSize":1}),
+        ),
+    ] {
+        let (base, _) = serve(Box::new(move |s| match path(&s.target) {
+            "/library/sections" => container(json!({"Directory":dirs})),
+            _ => container(page.clone()),
+        }));
+        assert!(matches!(
+            signed_in(&base).library_items("1").await,
+            Err(Error::InvalidResponse(_))
+        ));
+    }
 }

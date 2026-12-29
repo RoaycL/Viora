@@ -25,7 +25,6 @@ import uniffi.viora_engine.DanmakuColorMode
 import uniffi.viora_engine.DanmakuConvert
 import uniffi.viora_engine.UpdateInfo
 import uniffi.viora_engine.danmakuBuiltinAvailable
-import uniffi.viora_engine.danmakuNormalizeServer
 import uniffi.viora_engine.downloadSpeedLimits
 import uniffi.viora_engine.tmdbBuiltinAvailable
 
@@ -123,7 +122,10 @@ internal class MobileForm(val app: MobileActivity, val body: LinearLayout) {
         }
     }
 
-    fun toggle(title: String, on: Boolean, set: (Boolean) -> Unit = {}) = Switch(app).apply {
+    fun toggle(title: String, on: Boolean, set: (Boolean) -> Unit = {}) =
+        switch(title, on, set).also { preference(it) }
+
+    fun switch(title: String, on: Boolean, set: (Boolean) -> Unit) = Switch(app).apply {
         text = title
         textSize = 15f
         minHeight = app.dp(52)
@@ -141,7 +143,6 @@ internal class MobileForm(val app: MobileActivity, val body: LinearLayout) {
                 app.toast(EngineBrowser.describe(error).substringBefore('\n'))
             }
         }
-        preference(this)
     }
 
     fun <T> choice(title: String, choices: List<Pair<T, String>>, value: T, set: (T) -> Unit) {
@@ -224,7 +225,7 @@ internal fun MobileActivity.settingsCategories(
     val kids = browser.settings.parental()
     add("播放", "快进 快退 缓冲 预加载 清除缓存 选源 资源排序 优先服务器 硬件解码 硬解 连续播放 下载限速 暂停下载", Icon.PLAY_CIRCLE_OUTLINED, 0xFF4C8DFF.toInt()) { playback() }
     add("片头片尾", "自动跳过 前情提要 章节名称 媒体服务器标记 片段来源", Icon.FAST_FORWARD_OUTLINED, 0xFFFF9F43.toInt()) { skips() }
-    add("弹幕", "弹弹play 数量 字号 不透明度 显示区域 速度 顶部 底部 繁简转换 颜色 屏蔽词", Icon.CHAT_OUTLINED, 0xFFFF6B9A.toInt()) { comments() }
+    add("弹幕", "弹幕源 弹幕服务器 自定义 弹弹play 数量 字号 不透明度 显示区域 速度 顶部 底部 繁简转换 颜色 屏蔽词", Icon.CHAT_OUTLINED, 0xFFFF6B9A.toInt()) { comments() }
     add("字幕", "默认 语言 字号 字体 大小 样式 颜色 边缘 描边粗细 位置 HDR 亮度", Icon.CLOSED_CAPTION_OUTLINED, 0xFF328CBA.toInt()) { subtitles() }
     if (!kids.enabled) {
         add("媒体服务器", "添加 账号 线路 地址 片库索引 Emby Jellyfin Plex 飞牛", Icon.DNS_OUTLINED, 0xFF34C77B.toInt()) {
@@ -233,7 +234,7 @@ internal fun MobileActivity.settingsCategories(
                 entry(nameOf(server), kindName(server.kind) + " · ${server.lines.size} 条线路", Icon.DNS_OUTLINED) { app.manageServer(server.id) }
             }
         }
-        add("接口与网络", "代理 客户端 设备名称 User-Agent UA 元数据 TMDB 外部评分 在线字幕 OpenSubtitles 射手网 弹幕服务器", Icon.HUB_OUTLINED, 0xFF1EB6C9.toInt()) { network() }
+        add("接口与网络", "代理 客户端 设备名称 User-Agent UA 元数据 TMDB 外部评分 在线字幕 OpenSubtitles 射手网", Icon.HUB_OUTLINED, 0xFF1EB6C9.toInt()) { network() }
         add("同步配置", "WebDAV 连接设置 局域网互传 发送 接收 配对 备份 二维码", Icon.SYNC, 0xFF6C7CFF.toInt()) { mobileSync() }
     }
     if (phoneMode != null) phoneMode() else {
@@ -360,8 +361,40 @@ private fun MobileForm.skips() {
 private fun MobileForm.comments() {
     val p = options
     val d = saved.danmaku
-    toggle("播放时显示弹幕", d.enabled) { saved.danmaku = saved.danmaku.copy(enabled = it) }
-    if (danmakuBuiltinAvailable()) toggle("内置弹弹play", d.useBuiltin) { saved.danmaku = saved.danmaku.copy(useBuiltin = it) }
+    toggle("播放时显示弹幕", d.enabled) { on -> browser.editDanmaku { copy(enabled = on) } }
+    section("弹幕源")
+    if (danmakuBuiltinAvailable()) toggle("内置弹幕源（弹弹play）", d.useBuiltin) { on ->
+        browser.editDanmaku { copy(useBuiltin = on) }
+    } else note("此版本未内置弹弹play。")
+    if (!saved.parental().enabled) {
+        fun edit(i: Int) {
+            val existing = d.servers.getOrNull(i)
+            app.page(if (existing == null) "添加弹幕源" else "编辑弹幕源 ${i + 1}") {
+                with(MobileForm(app, it)) {
+                    val input = field("danmu_api 地址", existing.orEmpty(), "https://example.com/token", secret = true)
+                    if (existing != null) note("清空地址并保存即可删除。")
+                    submit {
+                        if (saved.parental().enabled) throw FormException("儿童模式下不能修改弹幕源")
+                        browser.editDanmaku(d.servers) { replace(i, input.typed) }
+                    }
+                }
+            }
+        }
+        d.servers.forEachIndexed { i, address ->
+            val title = "自定义弹幕源 ${i + 1}"
+            val toggle = switch("$title\n${EngineSettings.Danmaku.host(address)}", i !in d.disabledServers) { on ->
+                browser.editDanmaku(d.servers) { switch(i, on) }
+            }
+            preference(app.row {
+                addView(toggle, linear(0, weight = 1f))
+                addView(app.tool(Icon.EDIT, "编辑$title") { edit(i) })
+            })
+        }
+        if (d.servers.size < EngineSettings.Danmaku.LIMIT)
+            entry("添加弹幕源", "最多 ${EngineSettings.Danmaku.LIMIT} 个自定义源", Icon.ADD, LILAC) { edit(d.servers.size) }
+        else note("自定义弹幕源已达上限（${EngineSettings.Danmaku.LIMIT} 个）。")
+    }
+    section("显示与过滤")
     choice("每集弹幕数量", PlaybackOptions.COUNTS.map { it to if (it == 0) "不限" else "$it 条" }, p.danmakuCount) { p.danmakuCount = it }
     choice("字号", PlaybackOptions.DANMAKU_FONTS, p.danmakuFont) { p.danmakuFont = it }
     choice("不透明度", PlaybackOptions.DANMAKU_OPACITIES, p.danmakuOpacity) { p.danmakuOpacity = it }
@@ -436,17 +469,6 @@ private fun MobileForm.network() {
         val password = field("OpenSubtitles 密码", current.osPassword, secret = true)
         val token = field("射手网 Token", current.assrtToken, secret = true)
         submit { saved.subtitles = EngineSettings.Subtitles(user.typed, password.typed, token.typed) }
-    }
-    open("自定义弹幕源", "最多 3 个 danmu_api 地址", Icon.CHAT_OUTLINED, LILAC) {
-        val sources = saved.danmaku.servers
-        val inputs = (0..2).map { field("弹幕服务器 ${it + 1}", sources.getOrNull(it).orEmpty(), "https://example.com/token", secret = true) }
-        submit {
-            val servers = inputs.map { it.typed.trim() }.filter(String::isNotEmpty).map {
-                if (danmakuNormalizeServer(mobileUrl(it)).isEmpty()) throw FormException("请检查弹幕服务器地址")
-                it
-            }
-            saved.danmaku = saved.danmaku.copy(servers = servers)
-        }
     }
     section("外部评分")
     for (service in saved.ratings()) {

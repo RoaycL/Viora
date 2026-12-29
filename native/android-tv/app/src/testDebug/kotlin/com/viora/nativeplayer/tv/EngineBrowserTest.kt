@@ -259,6 +259,37 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun danmakuSwitchesSurviveRestartAndDoNotMoveToAnotherSource() {
+        val vault = MemoryVault()
+        browser(vault = vault).use { app ->
+            assertTrue(app.settings.danmaku.useBuiltin)
+            assertTrue(app.settings.danmaku.servers.isEmpty())
+            assertEquals("127.0.0.1:${server.address.port}", EngineSettings.Danmaku.host("$address/token/path?code=1"))
+            for (raw in listOf("", "  ", "///", "ftp://bad", "https://bad host/path"))
+                assertTrue(runCatching { app.editDanmaku { replace(0, raw) } }.exceptionOrNull() is FormException)
+            assertNull(vault.get("danmaku.servers"))
+            vault.put("danmaku.servers", "$address/first\n$address/second")
+            assertEquals(listOf("$address/first", "$address/second"), app.settings.danmaku.activeServers)
+            app.editDanmaku { copy(useBuiltin = false).switch(1, false) }
+            val original = app.settings.danmaku.servers
+            app.editDanmaku(original) { replace(0, "") }
+            assertNull(app.danmakuConfig())
+            assertTrue(runCatching { app.editDanmaku(original) { replace(0, "$address/late") } }.exceptionOrNull() is FormException)
+            app.editDanmaku { replace(0, "$address/edited") }
+            app.editDanmaku { replace(1, "$address/new") }
+        }
+        browser(vault = vault).use { app ->
+            assertEquals(listOf("$address/edited", "$address/new"), app.settings.danmaku.servers)
+            assertEquals(setOf(0), app.settings.danmaku.disabledServers)
+            assertEquals(listOf("$address/new"), app.danmakuConfig()!!.servers)
+            app.editDanmaku { switch(0, true).replace(2, "$address/third") }
+            assertTrue(runCatching { app.editDanmaku { replace(2, "$address/new/") } }.exceptionOrNull() is FormException)
+            assertTrue(runCatching { app.editDanmaku { replace(3, "$address/fourth") } }.exceptionOrNull() is FormException)
+            assertEquals(listOf("$address/edited", "$address/new", "$address/third"), app.danmakuConfig()!!.servers)
+        }
+    }
+
+    @Test
     fun danmakuForThePlayingMovieFromTheUsersServer() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
@@ -271,6 +302,14 @@ class EngineBrowserTest {
             // 时间偏移 is remembered for the title.
             browser.setDanmakuShift(danmakuTarget(version.serverId, version.item), 1_500)
             assertEquals(1_500L, browser.danmaku(browser.playback(version))!!.second)
+            val playback = browser.playback(version)
+            browser.editDanmaku { switch(0, false) }
+            seen.clear()
+            assertNull(browser.danmaku(playback))
+            assertTrue(browser.danmakuFind(danmakuTarget(version.serverId, version.item), "movie").isEmpty())
+            assertTrue(seen.isEmpty())
+            browser.editDanmaku { switch(0, true) }
+            assertEquals(1_500L, browser.danmaku(playback)!!.second)
             browser.settings.danmaku = EngineSettings.Danmaku(false, listOf("$address/dtok"), false)
             assertEquals(null, browser.danmaku(browser.playback(version)))
         }
@@ -382,7 +421,19 @@ class EngineBrowserTest {
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
             val version = browser.movie()[0]
             val target = File(dir, "downloads")
+            val old = Any()
+            val next = Any()
+            browser.setDownloadPlayer(old, true) { target }
+            browser.awaitReplay()
             browser.toggleDownload(version, target)
+            assertTrue(browser.downloads(target).waitingForPlayback())
+            browser.setDownloadPlayer(next, true) { target }
+            browser.setDownloadPlayer(old, false) { target }
+            browser.awaitReplay()
+            assertTrue(browser.downloads(target).waitingForPlayback())
+            browser.setDownloadPlayer(next, false) { target }
+            browser.awaitReplay()
+            assertFalse(browser.downloads(target).waitingForPlayback())
             var entry = browser.downloads(target).entries().single()
             val deadline = System.currentTimeMillis() + 10_000
             while (entry.state != uniffi.viora_engine.DownloadState.DONE && System.currentTimeMillis() < deadline) {
@@ -406,6 +457,17 @@ class EngineBrowserTest {
                 assertEquals(0L, finished.positionMs)
             }
             assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
+            assertEquals(entry.id, browser.playableDownload(entry.id, target).id)
+            File(entry.path).writeText("truncated")
+            val truncated = runCatching { browser.playableDownload(entry.id, target) }.exceptionOrNull()
+            assertTrue(truncated is FormException && truncated.message!!.contains("不完整"))
+            browser.drop(entry.serverId)
+            val record = browser.record(entry.serverId)!!
+            browser.store.saveServer(record.copy(username = "new-user"))
+            assertTrue(browser.downloadsShown(target).isEmpty())
+            assertTrue(runCatching { browser.currentDownload(entry.id, target) }.exceptionOrNull() is FormException)
+            browser.store.saveServer(record)
+            assertEquals(entry.id, browser.currentDownload(entry.id, target).id)
             browser.downloads(target).remove(entry.id)
             assertFalse(File(entry.path).exists())
         }
@@ -700,6 +762,227 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun aFailedSessionReadDoesNotPoisonAllFutureOpens() = runBlocking {
+        var reject = false
+        val memory = MemoryVault()
+        val vault = object : SecretVault by memory {
+            override fun read(key: String): String? {
+                if (reject && key.startsWith(EngineBrowser.SESSION)) throw IllegalStateException("vault unavailable")
+                return memory.get(key)
+            }
+        }
+        browser(vault = vault).use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            browser.drop(id)
+            reject = true
+            assertTrue(runCatching { browser.open(id) }.exceptionOrNull() is IllegalStateException)
+            reject = false
+            assertEquals(listOf("lib1"), browser.librariesOf(id).map { it.id })
+        }
+    }
+
+    @Test
+    fun reconnectInvalidatesInFlightLoginsEvenWhenNoServerHasOpenedYet() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            browser.drop(id)
+            val started = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val blocked = server.createContext("/Users/u1/Views") { exchange ->
+                started.complete(Unit)
+                release.await(5, TimeUnit.SECONDS)
+                val bytes = """{"Items":[],"TotalRecordCount":0}""".toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            val waits = List(8) { async(start = CoroutineStart.UNDISPATCHED) { browser.open(id) } }
+            try {
+                withTimeout(3_000) { started.await() }
+                browser.reconnect()
+            } finally {
+                release.countDown()
+            }
+            waits.forEach { assertNull(it.await()) }
+            assertNull(browser.accountOf(id))
+            server.removeContext(blocked)
+            assertEquals(listOf("lib1"), browser.librariesOf(id).map { it.id })
+        }
+    }
+
+    @Test
+    fun delayedEditCannotResurrectARemovedServerOrOverwriteANewerConfiguration() = runBlocking {
+        for (delete in listOf(true, false)) {
+            val vault = MemoryVault()
+            browser("edit-$delete", vault).use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val id = browser.serverId!!
+                val original = browser.savedSession(id)
+                val draft = browser.draft(id).copy(username = "replacement", password = "changed", name = "edited")
+                val login = CompletableDeferred<Unit>()
+                val release = CountDownLatch(1)
+                val delayed = server.createContext("/Users/AuthenticateByName") { exchange ->
+                    login.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                    val bytes = """{"AccessToken":"new-session","User":{"Id":"replacement"}}""".toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                val pending = async { runCatching { browser.saveServer(draft) }.exceptionOrNull() }
+                try {
+                    withTimeout(3_000) { login.await() }
+                    if (delete) browser.removeServer(id) else browser.setAggregate(id, false)
+                } finally {
+                    release.countDown()
+                }
+                val error = pending.await()
+                server.removeContext(delayed)
+                assertTrue("Late save must be rejected, got $error", error is FormException)
+                if (delete) {
+                    assertNull(browser.record(id))
+                    assertNull(browser.accountOf(id))
+                    assertTrue(vault.keys().none { it.endsWith(id) })
+                    assertTrue(runCatching { browser.saveServer(draft) }.exceptionOrNull() is FormException)
+                    assertTrue(browser.visibleServers().isEmpty())
+                } else {
+                    assertFalse(browser.record(id)!!.aggregate)
+                    assertEquals("alice", browser.record(id)!!.username)
+                    assertEquals(original, browser.savedSession(id))
+                    assertEquals("secret-pw", browser.passwordOf(id))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun failedServerCredentialWriteLeavesRecordAndConnectionUntouched() = runBlocking {
+        val memory = MemoryVault()
+        var locked = false
+        val vault = object : SecretVault by memory {
+            override fun putAll(values: Map<String, String?>) {
+                if (locked) throw FormException("locked")
+                memory.putAll(values)
+            }
+            override fun put(key: String, value: String?) = putAll(mapOf(key to value))
+        }
+        browser(vault = vault).use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            val before = browser.record(id)
+            val account = browser.accountOf(id)
+            val credentials = memory.keys().associateWith(memory::read)
+            val draft = browser.draft(id).copy(name = "just edited")
+            locked = true
+            assertTrue(runCatching { browser.saveServer(draft) }.exceptionOrNull() is FormException)
+            assertEquals(before, browser.record(id))
+            assertTrue(browser.accountOf(id) === account)
+            assertTrue(runCatching { browser.removeServer(id) }.exceptionOrNull() is FormException)
+            assertEquals(before, browser.record(id))
+            assertTrue(browser.accountOf(id) === account)
+            assertEquals(credentials, memory.keys().associateWith(memory::read))
+            locked = false
+            assertEquals(draft.name, browser.saveServer(draft).name)
+        }
+    }
+
+    @Test
+    fun cancellingServerNameLookupAfterLoginKeepsTheOldSession() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            val original = browser.savedSession(id)
+            val draft = browser.draft(id).copy(username = "replacement", password = "changed", name = "")
+            val lookup = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val loggedIn = CountDownLatch(1)
+            server.createContext("/Users/AuthenticateByName") { exchange ->
+                loggedIn.countDown()
+                val bytes = """{"AccessToken":"new-session","User":{"Id":"replacement"}}""".toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.createContext("/System/Info/Public") { exchange ->
+                if (loggedIn.count == 0L) {
+                    lookup.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                }
+                val bytes = """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}""".toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            val saving = launch { browser.saveServer(draft) }
+            try {
+                withTimeout(3_000) { lookup.await() }
+                saving.cancel()
+            } finally { release.countDown() }
+            saving.join()
+            assertEquals(original, browser.savedSession(id))
+            assertEquals("alice", browser.record(id)!!.username)
+        }
+    }
+
+    @Test
+    fun failoverKeepsAColdPeersReplyWhileTheMainServersIndexAndPlaybackAreBlocked() = runBlocking {
+        val other = secondServer()
+        val release = CountDownLatch(1)
+        val blocked = CountDownLatch(1)
+        try {
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                val second = browser.serverId!!
+                browser.drop(second)
+                browser.forgetSession(second) // No local owner or index until a password login succeeds.
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val home = ServerItem(browser.serverId!!, browser.items().first { it.id == "m1" })
+                for (path in listOf("/Users/u1/Items", "/Items/m1/PlaybackInfo")) server.createContext(path) { exchange ->
+                    blocked.countDown()
+                    release.await(8, TimeUnit.SECONDS)
+                    exchange.close()
+                }
+                val choices = withTimeout(4_000) { browser.sourcesEverywhere(home, budgetMs = 1_000) }
+                assertEquals(0L, blocked.count)
+                assertEquals(listOf(second to "other"), choices.map { it.serverId to it.source.id })
+            }
+        } finally {
+            release.countDown()
+            other.stop(0)
+        }
+    }
+
+    @Test
+    fun aFailedLocalPlaybackInfoCannotSuppressHealthyAlternatives() = runBlocking {
+        val other = secondServer()
+        try {
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                val second = browser.serverId!!
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val first = browser.serverId!!
+                val home = ServerItem(first, browser.items().first { it.id == "m1" })
+                val playing = browser.sourcesOf(first, home.item).first()
+                val noIds = home.copy(item = home.item.copy(tmdbId = " ", imdbId = ""))
+                assertEquals(listOf("src1", "src2"), browser.sourcesEverywhere(noIds).map { it.source.id })
+                server.createContext("/Items/m1/PlaybackInfo") { exchange ->
+                    exchange.requestBody.readBytes()
+                    exchange.sendResponseHeaders(503, -1)
+                    exchange.close()
+                }
+                val available = browser.sourcesEverywhere(home)
+                assertEquals("other", available.single().source.id)
+                val shown = playing.panelOptions(available + playing.copy(serverName = "refreshed"))
+                assertEquals(listOf(playing, available.single()), shown)
+                assertEquals(listOf(playing, available.single()), playing.panelOptions(available))
+                browser.removeServer(second)
+                val failure = runCatching { browser.sourcesEverywhere(home) }.exceptionOrNull()
+                assertTrue("A complete outage must remain distinguishable from no sources", failure is EngineException)
+            }
+        } finally {
+            other.stop(0)
+        }
+    }
+
+    @Test
     fun searchCoversEverySavedServerAndOpensACopyOnAnother() = runBlocking {
         val other = secondServer()
         try {
@@ -721,6 +1004,7 @@ class EngineBrowserTest {
                 assertEquals(listOf(setOf(first to "m1", second to "b2")), ids(browser.search("流浪地球")))
                 // A signed-in server hidden by kids mode keeps its index, but cannot
                 // supply search hits, versions, or history, or receive any more requests.
+                val hidden = ServerItem(first, browser.items().first { it.id == "m1" })
                 browser.store.saveServer(browser.record(first)!!.copy(adult = true))
                 browser.settings.tmdb = EngineSettings.Tmdb("local", false, otherAddress)
                 browser.settings.enableParental(12, "1234", false)
@@ -728,6 +1012,7 @@ class EngineBrowserTest {
                     seen.clear()
                     assertEquals(listOf(setOf(second to "b2")), ids(browser.search("流浪地球")))
                     assertEquals(listOf(second), browser.copiesOf(null, false, "900001", null).map { it.serverId })
+                    assertTrue(browser.sourcesEverywhere(hidden).isEmpty())
                     assertEquals(listOf(second), browser.continueWatching().map { it.serverId })
                     assertTrue("hidden server received requests: $seen", seen.isEmpty())
                 } finally {
@@ -748,6 +1033,11 @@ class EngineBrowserTest {
                 assertEquals("src2", browser.ranked(everywhere, first).first().source.id)
                 browser.rememberServer(movie, second)
                 assertEquals("other", browser.ranked(everywhere, first).first().source.id)
+                val translated = everywhere.map {
+                    if (it.serverId == first) it.copy(item = movie.copy(name = "Translated title")) else it.copy(item = movie)
+                }
+                assertEquals("other", browser.ranked(translated, first).first().source.id)
+                assertEquals("other", browser.ranked(translated.reversed(), first).first().source.id)
                 // A server that is gone is named, the others still show.
                 other.stop(0)
                 browser.drop(second)
@@ -1077,6 +1367,43 @@ class EngineBrowserTest {
             }
         }
         assertArrayEquals(emptyArray<String>(), seen.toTypedArray())
+    }
+
+    @Test
+    fun enablingPauseDuringAnExistingPlayerStopsTheActiveTransfer() = runBlocking {
+        // Hold headers so the file cannot finish between the setting changes.
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.createContext("/Videos/m1/stream") { exchange ->
+            started.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            exchange.close()
+        }
+        browser().use { app ->
+            app.store.setSetting("downloads.pause_while_playing", "0")
+            app.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val target = File(dir, "downloads")
+            val owner = Any()
+            app.setDownloadPlayer(owner, true) { target }
+            app.awaitReplay()
+            val queue = app.downloads(target)
+            try {
+                app.toggleDownload(app.movie().first(), target)
+                assertTrue("saved disabled policy must allow the first transfer", started.await(5, TimeUnit.SECONDS))
+                assertFalse(queue.waitingForPlayback())
+                app.setPauseWhilePlaying(true, target)
+                assertTrue(queue.waitingForPlayback())
+                app.setPauseWhilePlaying(false, target)
+                assertFalse(queue.waitingForPlayback())
+                app.setPauseWhilePlaying(true, target)
+                assertTrue(queue.waitingForPlayback())
+            } finally {
+                release.countDown()
+                queue.entries().forEach { queue.remove(it.id) }
+                app.setDownloadPlayer(owner, false) { target }
+                app.awaitReplay()
+            }
+        }
     }
 
     private fun ByteArray.containsSlice(needle: ByteArray): Boolean =

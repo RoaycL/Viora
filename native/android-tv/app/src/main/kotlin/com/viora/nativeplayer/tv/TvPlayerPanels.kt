@@ -157,7 +157,7 @@ internal class SourcesPanel(
     context: Context, private val current: PlayerSource, known: List<PlayerSource>, scope: CoroutineScope, all: Deferred<List<PlayerSource>>,
     private val sort: (List<PlayerSource>) -> List<PlayerSource>, private val pick: (PlayerSource) -> Unit,
 ) : PlayPanel(context, 340, 20) {
-    private var options = sort(known.ifEmpty { listOf(current) })
+    private var options = sort(current.panelOptions(known))
     private var loading = true
     private var failed = false
     private var group = PlayerRules.resolutionGroup(current.source)
@@ -167,7 +167,7 @@ internal class SourcesPanel(
         heading.text = "播放资源："
         waiting = scope.launch {
             try {
-                options = sort(all.await().ifEmpty { options })
+                options = sort(current.panelOptions(all.await().ifEmpty { options }))
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

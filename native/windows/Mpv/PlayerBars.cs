@@ -28,6 +28,7 @@ internal sealed class PlayerSeekBar : Grid
     private IReadOnlyList<double> _markSeconds = [];
 
     public event Action<double>? Seek;
+    internal FrameworkElement? InfoPanel { get; set; }
 
     public PlayerSeekBar()
     {
@@ -129,20 +130,34 @@ internal sealed class PlayerSeekBar : Grid
             Canvas.SetTop(_marks[i], (44 - h) / 2);
         }
         _knob.Visibility = _tip.Visibility = thick ? Visibility.Visible : Visibility.Collapsed;
-        _thumb.Visibility = thick && _thumb.Source is not null ? Visibility.Visible : Visibility.Collapsed;
-        if (!thick) { _shown = null; return; }
+        if (!thick) { _thumb.Visibility = Visibility.Collapsed; _shown = null; return; }
         Canvas.SetLeft(_knob, played * width - 11);
         Canvas.SetTop(_knob, 11);
         var over = _drag ?? _hover!.Value;
         _tipText.Text = EngineTrial.PlayerRules.Clock(over * _length);
         _tip.Measure(new Windows.Foundation.Size(120, 100));
-        Canvas.SetLeft(_tip, Math.Clamp(over * width - 60, 0, Math.Max(0, width - 120)));
         var top = 44 - 46 - _tip.DesiredSize.Height;
         Canvas.SetTop(_tip, top);
-        if (_thumb.Source is null) return;
-        var left = Math.Clamp(over * width - _thumb.Width / 2, 0, Math.Max(0, width - _thumb.Width));
+        // Keep the frame and timestamp together to the left of the media panel
+        // only when it reaches down into the preview. Seek still uses the full rail.
+        var space = width;
+        var previewTop = top - 6 - _thumb.Height;
+        if (_thumb.Source is not null && IsLoaded && InfoPanel is { IsLoaded: true, Visibility: Visibility.Visible, ActualWidth: > 0 } panel &&
+            panel.XamlRoot == XamlRoot)
+        {
+            var bottomLeft = panel.TransformToVisual(this).TransformPoint(new Windows.Foundation.Point(0, panel.ActualHeight));
+            if (bottomLeft.Y > previewTop - 12) space = Math.Min(width, bottomLeft.X - 12);
+        }
+        if (_thumb.Source is null || space < _thumb.Width)
+        {
+            _thumb.Visibility = Visibility.Collapsed;
+            Canvas.SetLeft(_tip, Math.Clamp(over * width - 60, 0, Math.Max(0, width - 120)));
+            return;
+        }
+        _thumb.Visibility = Visibility.Visible;
+        var left = Math.Clamp(over * width - _thumb.Width / 2, 0, space - _thumb.Width);
         Canvas.SetLeft(_thumb, left);
-        Canvas.SetTop(_thumb, top - 6 - _thumb.Height);
+        Canvas.SetTop(_thumb, previewTop);
         Canvas.SetLeft(_tip, left + (_thumb.Width - 120) / 2);
         // The bar is drawn anew four times a second while it plays: only a new place asks for a picture.
         if (_shown == over) return;
@@ -273,7 +288,6 @@ internal sealed class PlayerAdjuster : Grid
                 BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(14),
             };
             Children.Add(_subtitlePreview);
-            SizeChanged += (_, _) => PlaceSubtitlePreview();
         }
         double F(double v) => (v - spec.Min) / (spec.Max - spec.Min);
         _slider = new PlayerSlider(520, 44, 6, 22, spec.Min < 0 ? F(0) : 0);
@@ -281,7 +295,15 @@ internal sealed class PlayerAdjuster : Grid
         _slider.Wheel += way => Set(_value + way * spec.Fine);
         var title = PlayerUi.Text(22, color: PlayerUi.TextSecondary);
         title.Text = spec.Title;
-        _text.MinWidth = 170;
+        // Keep the gap on the slider's centre line even as the numeric value changes.
+        var heading = new Grid { ColumnSpacing = 16 };
+        heading.ColumnDefinitions.Add(new ColumnDefinition());
+        heading.ColumnDefinitions.Add(new ColumnDefinition());
+        title.HorizontalAlignment = HorizontalAlignment.Right;
+        _text.HorizontalAlignment = HorizontalAlignment.Left;
+        SetColumn(_text, 1);
+        heading.Children.Add(title);
+        heading.Children.Add(_text);
         var hint = PlayerUi.Text(16, color: PlayerUi.TextTertiary);
         hint.Text = spec.Hint;
         hint.TextWrapping = TextWrapping.Wrap;
@@ -290,7 +312,7 @@ internal sealed class PlayerAdjuster : Grid
         {
             Children =
             {
-                Centered(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, Children = { title, _text } }, 0),
+                heading,
                 Centered(_slider, 14),
                 Centered(hint, 8),
                 Centered(new StackPanel
@@ -319,19 +341,27 @@ internal sealed class PlayerAdjuster : Grid
         return view;
     }
 
-    private void Place() => _glass.Margin = new Thickness(0, Math.Max(0, (ActualHeight - _glass.ActualHeight) * 0.19), 0, 0);
-
-    // Keep two lines visible even between cues or when no subtitle track is selected.
-    private void PlaceSubtitlePreview()
+    private void Place()
     {
-        if (_subtitlePreview?.Child is not TextBlock sample || ActualWidth <= 0 || ActualHeight <= 0) return;
-        var scale = Math.Sqrt(Math.Min(1, ActualWidth * ActualHeight / (1920 * 1080)));
-        var font = 32 * scale * _subtitleScale;
-        var height = Math.Min(ActualHeight, font * 3.2);
-        var bottom = Math.Clamp(24 * scale + ActualHeight * _value / 100 - font * 0.3, 0, ActualHeight - height);
-        sample.FontSize = font;
-        _subtitlePreview.Height = height;
-        _subtitlePreview.Margin = new Thickness(ActualWidth * 0.12, 0, ActualWidth * 0.12, bottom);
+        var height = _glass.ActualHeight;
+        var top = Math.Max(0, (ActualHeight - height) * 0.19);
+        if (_subtitlePreview?.Child is TextBlock sample && ActualWidth > 0 && ActualHeight > 0)
+        {
+            // Keep two lines visible even between cues or when no subtitle track is selected.
+            var scale = Math.Sqrt(Math.Min(1, ActualWidth * ActualHeight / (1920 * 1080)));
+            var font = 32 * scale * _subtitleScale;
+            var band = Math.Min(ActualHeight, font * 3.2);
+            var bottom = Math.Clamp(24 * scale + ActualHeight * _value / 100 - font * 0.3, 0, ActualHeight - band);
+            sample.FontSize = font;
+            _subtitlePreview.Height = band;
+            _subtitlePreview.Margin = new Thickness(ActualWidth * 0.12, 0, ActualWidth * 0.12, bottom);
+
+            // A high subtitle position or large type can lift the sample behind the controls.
+            var roomAbove = ActualHeight - bottom - band - height - 12;
+            top = roomAbove >= 0 ? Math.Min(top, roomAbove)
+                : bottom >= height + 12 ? ActualHeight - bottom + 12 : 0;
+        }
+        _glass.Margin = new Thickness(0, top, 0, 0);
     }
 
     private void Set(double v)
@@ -347,7 +377,7 @@ internal sealed class PlayerAdjuster : Grid
     {
         _text.Text = _spec.Format(_value);
         _slider.Show((_value - _spec.Min) / (_spec.Max - _spec.Min), 0xFF5B8CFF, 0xFFFFFFFF);
-        PlaceSubtitlePreview();
+        Place();
     }
 
     public void Finish() => _done(_value);

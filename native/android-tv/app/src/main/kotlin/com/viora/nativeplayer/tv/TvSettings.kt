@@ -22,7 +22,6 @@ import uniffi.viora_engine.SyncMode
 import uniffi.viora_engine.UpdateInfo
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.danmakuBuiltinAvailable
-import uniffi.viora_engine.danmakuNormalizeServer
 import uniffi.viora_engine.danmakuTest
 import uniffi.viora_engine.isLanHost
 import uniffi.viora_engine.qrMatrix
@@ -121,7 +120,10 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
         super.close()
     }
 
-    fun open(next: Section) = show(next)
+    fun open(next: Section) {
+        show(next)
+        if (app.top === this && !stage.covered) focusFirst()
+    }
 
     private fun show(next: Section) {
         if (next == section && panel.column.childCount > 0) return
@@ -183,10 +185,22 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     private fun put(key: String, top: Int, view: View, fill: Boolean = true) =
         panel.add(LineBox(app) { addView(view, linear(if (fill) FILL else WRAP)); tag = key }, top = top)
 
+    // Inline switches and arrows don't go through the asynchronous form handler.
+    private fun editSetting(change: () -> Unit) {
+        try {
+            change()
+        } catch (failure: FormException) {
+            stage.toast(failure.message.orEmpty())
+            draw()
+        }
+    }
+
     private fun toggle(title: String, on: Boolean, note: String? = null, top: Int = 20, key: String = title, redraw: Boolean = false, set: (Boolean) -> Unit) =
-        put(key, top, SwitchLine(app, title, on, note) {
-            set(it)
-            if (redraw) draw()
+        put(key, top, SwitchLine(app, title, on, note) { value ->
+            editSetting {
+                set(value)
+                if (redraw) draw()
+            }
         })
 
     private fun <T> pick(label: String, choices: List<Pair<T, String>>, now: T, top: Int = 20, redraw: Boolean = false, set: (T) -> Unit) =
@@ -219,7 +233,7 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     }, top = top)
 
     private fun arrow(up: Boolean, name: String, on: Boolean, run: () -> Unit) =
-        SmallIcon(app, if (up) Icon.ARROW_UPWARD else Icon.ARROW_DOWNWARD, if (up) "上移 $name" else "下移 $name") { if (on) run() }.apply { alpha = if (on) 1f else 0.55f }
+        SmallIcon(app, if (up) Icon.ARROW_UPWARD else Icon.ARROW_DOWNWARD, if (up) "上移 $name" else "下移 $name") { if (on) editSetting(run) }.apply { alpha = if (on) 1f else 0.55f }
 
     private fun <T> List<T>.moved(at: Int, by: Int) = toMutableList().apply { add(at + by, removeAt(at)) }
 
@@ -373,11 +387,10 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     private fun danmaku() {
         val now = saved.danmaku
         val o = options
-        val configured = now.servers.size + if (now.useBuiltin && danmakuBuiltinAvailable()) 1 else 0
-        text("播放时按「剧名 + 季 + 集」自动匹配；匹配不对时在播放菜单 → 弹幕里手动选择，同一季后面的集会记住。" +
-            if (configured > 0) "已启用 $configured 个弹幕源（在「设置 → 接口与网络」里管理）。" else "", 20)
-        if (configured == 0) text("还没有配置弹幕服务器：在「设置 → 接口与网络」里添加，或打开内置的弹弹play。", 6, color = Tv.WARN)
-        toggle("播放时显示弹幕", now.enabled, "关闭后仍可在播放菜单里临时打开") { saved.danmaku = saved.danmaku.copy(enabled = it) }
+        text("播放时按「剧名 + 季 + 集」自动匹配。手动匹配后，同一季后面的集会记住。", 20)
+        toggle("播放时显示弹幕", now.enabled, "关闭后仍可在播放菜单里临时打开") { on -> browser.editDanmaku { copy(enabled = on) } }
+        danmakuServers(now)
+        heading("显示与过滤")
         pick("每集弹幕数量上限（超出时按全片等比例随机剔除）", PlaybackOptions.COUNTS.map { it to if (it == 0) "不限" else "$it" }, o.danmakuCount) { o.danmakuCount = it }
         pick("字号", PlaybackOptions.DANMAKU_FONTS, o.danmakuFont) { o.danmakuFont = it }
         pick("不透明度", PlaybackOptions.DANMAKU_OPACITIES, o.danmakuOpacity) { o.danmakuOpacity = it }
@@ -395,6 +408,53 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
                 true
             }
         }
+    }
+
+    private fun danmakuServers(now: EngineSettings.Danmaku) {
+        heading("弹幕源")
+        val builtin = danmakuBuiltinAvailable()
+        if (builtin) toggle("内置弹幕源（弹弹play）", now.useBuiltin, "启用自定义源后优先使用，匹配不到时再用内置源", top = 14, redraw = true) { on ->
+            browser.editDanmaku { copy(useBuiltin = on) }
+        } else small("此版本未内置弹弹play，可添加自定义弹幕源。", 12)
+        if (now.activeServers.isEmpty() && !(builtin && now.useBuiltin))
+            text("当前没有启用的弹幕源。", 12, color = Tv.WARN)
+        fun edit(i: Int) {
+            val address = now.servers.getOrNull(i)
+            val field = Field(app, "服务器地址", address.orEmpty(), "https://example.com/token", secret = true)
+            val title = if (address == null) "添加弹幕源" else "编辑弹幕源 ${i + 1}"
+            val test = i !in now.disabledServers
+            form(title, "填写自部署的 danmu_api 地址，例如 https://域名/token。" +
+                if (address != null) "清空地址并保存即可删除。" else "", if (test) "保存并测试" else "保存", field) {
+                val raw = field.value.trim()
+                if (test && raw.isNotEmpty()) {
+                    val url = now.replace(i, raw).servers[i]
+                    try {
+                        danmakuTest(url)
+                    } catch (failure: uniffi.viora_engine.EngineException) {
+                        stage.toast("连接失败：" + describe(failure))
+                        return@form false
+                    }
+                    if (!field.isAttachedToWindow) return@form false
+                    if (field.value.trim() != raw) throw FormException("地址已变更，请重新测试")
+                }
+                browser.editDanmaku(now.servers) { replace(i, raw) }
+                stage.toast(if (raw.isEmpty()) "已删除弹幕源" else "已保存弹幕源")
+                true
+            }
+        }
+        now.servers.forEachIndexed { i, address ->
+            val label = "自定义弹幕源 ${i + 1}"
+            val toggle = SmallSwitch(app, label, i !in now.disabledServers) { on ->
+                editSetting {
+                    browser.editDanmaku(now.servers) { switch(i, on) }
+                    draw()
+                }
+            }
+            entry(label, EngineSettings.Danmaku.host(address), key = "danmaku:$i", action = "编辑", icon = Icon.EDIT, more = listOf(toggle)) { edit(i) }
+        }
+        if (now.servers.size < EngineSettings.Danmaku.LIMIT)
+            entry("添加弹幕源", "最多 ${EngineSettings.Danmaku.LIMIT} 个自定义源", key = "danmaku:add", action = "添加", icon = Icon.ADD) { edit(now.servers.size) }
+        else small("自定义弹幕源已达上限（${EngineSettings.Danmaku.LIMIT} 个）。", 12)
     }
 
     // ---- 媒体服务器 ----
@@ -446,13 +506,12 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
     private class Database(val name: String, val about: String, val address: String)
 
     private fun network() {
-        small("所有第三方服务的 API Key、地址集中在这里。哪些服务走反向代理，统一在下面的「反向代理」里设置。", 20)
+        small("在这里管理元数据、字幕等服务的 API Key 和地址。哪些服务走反向代理，统一在下面的「反向代理」里设置。", 20)
         proxy()
         tmdb()
         ratings()
         subtitles()
         databases()
-        danmakuServers()
         heading("应用更新")
         put("manifest", 14, typed("manifest", "自定义更新地址（latest.json）", browser.updateManifest, "https://example.com/viora/latest.json", browser.updateManifestHint) { browser.updateManifest = it })
     }
@@ -521,8 +580,10 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
             entry(title, p.baseUrl.ifEmpty { address }, if (p.configured) "已配置" else "未配置", if (i == 0) 20 else 12, "rating:${p.id}", more = listOf(
                 arrow(true, name, i > 0) { move(-1) }, arrow(false, name, i < all.lastIndex) { move(1) },
                 SmallSwitch(app, "$name 评分", p.enabled && p.configured) { on ->
-                    if (on && !p.configured) stage.toast("请先填写凭据") else saved.saveRatings(all.map { if (it.id == p.id) it.copy(enabled = on) else it })
-                    draw()
+                    editSetting {
+                        if (on && !p.configured) stage.toast("请先填写凭据") else saved.saveRatings(all.map { if (it.id == p.id) it.copy(enabled = on) else it })
+                        draw()
+                    }
                 },
             )) { editRating(p, name, address) }
         }
@@ -599,8 +660,10 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
             entry("${"①②③④⑤⑥"[i]} ${base.name}", base.about, if (p.apiKey.isNotEmpty()) "已填写 Key" else if (must) "未填写 Key" else null, if (i == 0) 20 else 12, "database:${p.id}", more = listOf(
                 arrow(true, base.name, i > 0) { move(-1) }, arrow(false, base.name, i < now.sources.lastIndex) { move(1) },
                 SmallSwitch(app, base.name, p.enabled) { on ->
-                    if (on && must && p.apiKey.isEmpty()) stage.toast("PublicMetaDB 需要先点「设置」填写 API Key") else replace(p.copy(enabled = on))
-                    draw()
+                    editSetting {
+                        if (on && must && p.apiKey.isEmpty()) stage.toast("PublicMetaDB 需要先点「设置」填写 API Key") else replace(p.copy(enabled = on))
+                        draw()
+                    }
                 },
             )) {
                 val key = Field(app, if (must) "API Key（必填）" else "API Key（可选）", p.apiKey, secret = true)
@@ -616,37 +679,6 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
             }
         }
         small("API Key 加密保存在这台设备上，不写入普通配置文件。", 12)
-    }
-
-    private fun danmakuServers() {
-        heading("弹幕服务器")
-        text("自部署的 danmu_api（弹弹play 兼容接口，聚合腾讯、爱奇艺、优酷、B 站等）。多个时并发搜索，结果合并。", 14)
-        val now = saved.danmaku
-        for (i in 0..2) {
-            val address = now.servers.getOrNull(i).orEmpty()
-            entry("服务器 ${i + 1}${if (i == 0) "" else "（可选）"}", if (address.isNotEmpty()) masked(address) else "未配置", if (address.isNotEmpty()) "已配置" else null, if (i == 0) 16 else 12, "danmaku:$i") {
-                val field = Field(app, "服务器地址", address, "https://danmu.example.com/87654321", plain = true)
-                form("弹幕服务器 ${i + 1}", "填写自部署的 danmu_api 地址（github.com/huangxd-/danmu_api），格式：https://域名/token，局域网如 http://192.168.1.10:9321/87654321。留空保存即删除。", "保存并测试", field) {
-                    val url = danmakuNormalizeServer(field.value)
-                    if (url.isNotEmpty()) try {
-                        danmakuTest(url)
-                    } catch (failure: uniffi.viora_engine.EngineException) {
-                        stage.toast("连接失败：" + describe(failure))
-                        return@form false
-                    }
-                    val list = saved.danmaku.servers.toMutableList()
-                    if (i < list.size) list[i] = url else list += url
-                    saved.danmaku = saved.danmaku.copy(servers = list.filter { it.isNotEmpty() })
-                    stage.toast(if (url.isEmpty()) "已删除弹幕服务器 ${i + 1}" else "弹幕服务器连接成功")
-                    true
-                }
-            }
-        }
-        val builtin = danmakuBuiltinAvailable()
-        toggle("内置弹幕源（弹弹play）", now.useBuiltin && builtin, if (builtin) "不用自己部署也能看弹幕；配置了上面的服务器时，自动匹配优先用自己的服务器，匹配不上再用弹弹play"
-            else "这个版本没有内置弹弹play 的 AppId，暂时不能使用（正式发布的版本内置）", redraw = !builtin) {
-            if (builtin) saved.danmaku = saved.danmaku.copy(useBuiltin = it) else stage.toast("这个版本没有内置弹弹play 的 AppId")
-        }
     }
 
     // ---- 同步与备份 ----
@@ -977,15 +1009,6 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
             "introdb" to Database("IntroDB", "按 IMDb ID 查询；片头、前情提要、片尾，会避开片尾彩蛋。公开读取，Key 可选", "https://api.introdb.app"),
             "publicmetadb" to Database("PublicMetaDB", "按 TMDB ID 查询；片头、片尾。必须填写 API Key（PublicMetaDB 设置 → API）", "https://publicmetadb.com"),
         )
-
-        /** Only the ends of the token show. */
-        fun masked(address: String): String {
-            val url = runCatching { URI(address) }.getOrNull() ?: return "已配置"
-            val parts = url.path.orEmpty().trim('/').split('/').toMutableList()
-            val token = parts.last()
-            parts[parts.lastIndex] = if (token.length <= 6) "••••" else "${token.take(2)}••••${token.takeLast(2)}"
-            return "${url.scheme}://${url.authority}/${parts.joinToString("/")}"
-        }
     }
 }
 

@@ -21,16 +21,12 @@ internal data class MobileEpisode(val season: Int, val number: Int?, val unnumbe
 internal class MobileDetailSelection(first: ServerItem?) {
     var episode = first?.takeIf { it.item.kind == ItemKind.EPISODE }?.let(MobileEpisode::of)
         private set
-    private var version: Version? = null
-    private data class Version(val server: String, val account: String, val item: String, val source: String)
-
-    private fun key(o: PlayerSource) = Version(o.serverId, o.accountScope, o.item.id, o.source.id)
+    private var version: PlayerSource.Version? = null
 
     /** Run the progress rule on a single server's IDs. A late reply must not move the picker. */
     fun suggest(server: String, items: List<MediaItem>, fallback: MobileEpisode) {
         if (episode != null) return
-        val normalized = items.map { if (it.seasonNumber == null) it.copy(seasonNumber = 1) else it }
-        episode = PlayerRules.startEpisode(normalized)?.let { MobileEpisode.of(ServerItem(server, it)) } ?: fallback
+        episode = PlayerRules.startEpisode(items, singleServer = true)?.let { MobileEpisode.of(ServerItem(server, it)) } ?: fallback
     }
 
     fun select(at: MobileEpisode) {
@@ -39,10 +35,10 @@ internal class MobileDetailSelection(first: ServerItem?) {
     }
 
     fun choose(o: PlayerSource) {
-        version = key(o)
+        version = o.version
     }
 
     // An explicitly selected version that disappeared must not open a different copy.
     fun selected(ranked: List<PlayerSource>): PlayerSource? =
-        if (version == null) ranked.firstOrNull() else ranked.firstOrNull { key(it) == version }
+        if (version == null) ranked.firstOrNull() else ranked.firstOrNull { it.version == version }
 }

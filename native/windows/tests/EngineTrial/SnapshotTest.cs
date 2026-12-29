@@ -5,11 +5,14 @@ using Viora.WinUI.EngineTrial;
 
 internal sealed class SnapshotTest
 {
-    private enum Reply { Full, Advanced, Unavailable, Empty, Marathon }
+    private enum Reply { Full, Advanced, Unavailable, Empty, Marathon, LoginUnavailable }
     private volatile Reply _reply;
     private volatile Action<string>? _answered;
-    private readonly TaskCompletionSource _restoring = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource _restoring = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _editing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _finishEdit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _logins;
 
     public async Task Respond(HttpListenerContext context)
     {
@@ -20,13 +23,25 @@ internal sealed class SnapshotTest
             data = new { ServerName = "Snapshot", Id = "snap", Version = "4.8.0" };
         else if (path == "/emby/Users/AuthenticateByName")
         {
+            Interlocked.Increment(ref _logins);
             using var login = await JsonDocument.ParseAsync(request.InputStream);
-            var id = login.RootElement.GetProperty("Pw").GetString() == "replacement" ? "new" : "old";
+            var password = login.RootElement.GetProperty("Pw").GetString();
+            if (password == "delayed-edit")
+            {
+                _editing.TrySetResult();
+                await _finishEdit.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            var id = password == "replacement" ? "new" : "old";
             data = new { AccessToken = "session-" + id, User = new { Id = id } };
         }
         else if (path.StartsWith("/emby/Users/old/FavoriteItems/")) data = new { };
         else if (path.EndsWith("/Views"))
         {
+            if (_reply == Reply.LoginUnavailable)
+            {
+                context.Response.StatusCode = 503;
+                return;
+            }
             if (_reply == Reply.Unavailable)
             {
                 _restoring.TrySetResult();
@@ -192,5 +207,39 @@ internal sealed class SnapshotTest
         check(changed.Id == id && changed.UserId == "new", "the same server and user name can resolve to a different user ID");
         _reply = Reply.Empty;
         await ExpectEmpty("a replacement account never sees the previous owner's history or favorites, even in the first callback");
+
+        var staleDraft = session.Draft(id) with { Password = "delayed-edit" };
+        session.SignOut();
+        var logins = Volatile.Read(ref _logins);
+        _reply = Reply.LoginUnavailable;
+        check(await session.Avatar(id, 160) is null && Volatile.Read(ref _logins) == logins &&
+            vault.Get("session." + id) is not null, "side restore on 503 preserves the session without repeating password sign-in");
+        _restoring = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _reply = Reply.Unavailable;
+        var pending = session.Resume();
+        try
+        {
+            await _restoring.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            session.SignOut();
+        }
+        finally { _release.TrySetResult(); }
+        check(await pending is null && session.ServerId is null, "signing out before a cold restore completes keeps the app signed out");
+        _reply = Reply.Full;
+        check(await session.Resume() is { Length: 1 }, "a transient restore failure recovers on the same saved login");
+        var saving = session.SaveServer(staleDraft);
+        try
+        {
+            await _editing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            session.RemoveServer(id);
+        }
+        finally { _finishEdit.TrySetResult(); }
+        try { await saving; check(false, "late edit restored a deleted server"); }
+        catch (FormException) { }
+        try { await session.SaveServer(staleDraft); check(false, "obsolete draft created a new server"); }
+        catch (FormException) { }
+        check(session.Servers().Length == 0 && session.ServerId is null && !vault.Keys().Any(key => key.EndsWith(id)) &&
+            AppLog.Text("").Contains("operation=serverEdit stage=commit outcome=discarded reason=removed"),
+            "removal wins over both a delayed login and a stale draft without restoring the old account");
     }
 }

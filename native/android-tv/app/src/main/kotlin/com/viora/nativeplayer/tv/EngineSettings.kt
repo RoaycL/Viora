@@ -6,6 +6,7 @@ import uniffi.viora_engine.ParentalConfig
 import uniffi.viora_engine.RatingProviderId
 import uniffi.viora_engine.SettingsSection
 import uniffi.viora_engine.Store
+import uniffi.viora_engine.danmakuNormalizeServer
 import uniffi.viora_engine.parentalCheckPin
 import uniffi.viora_engine.parentalHashPin
 import uniffi.viora_engine.setParental
@@ -25,6 +26,13 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     fun edit(section: SettingsSection, change: JSONObject.() -> Unit) {
         settingsSet(store, section, read(section).apply(change).toString())
         touch()
+    }
+
+    // Reading a locked vault can leave a blank form. Never persist those blanks
+    // as deletions, or signal automatic sync until the real edits are stored.
+    private fun saveFields(values: Map<String, String?>) {
+        val edits = values.filter { (key, value) -> secrets.read(key).orEmpty() != value.orEmpty() }
+        if (edits.isNotEmpty()) secrets.putAll(edits)
     }
 
     /** Called when something that syncs was changed here (自动同步). */
@@ -62,6 +70,7 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
 
     /** Keeps the stable app's other fields (skip modes and friends) as they are. */
     fun saveSegments(segments: Segments) {
+        saveFields(segments.sources.associate { "segments.${it.id}" to it.apiKey.trim() })
         edit(SettingsSection.SEGMENTS) {
             put("providers", JSONArray().apply {
                 for (source in segments.sources) put(JSONObject().put("id", source.id).put("base_url", source.baseUrl.trim()).put("enabled", source.enabled))
@@ -70,7 +79,6 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
             put("chapter_names", segments.chapterNames)
             put("use_proxy", segments.useProxy)
         }
-        for (source in segments.sources) secrets.put("segments.${source.id}", source.apiKey.trim().ifEmpty { null })
     }
 
     /** What playback looks up: saved order and switches, keys from the vault, the proxy when chosen. */
@@ -82,8 +90,8 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     var tmdb: Tmdb
         get() = read(SettingsSection.TMDB).let { Tmdb(secrets.get(TMDB_KEY).orEmpty(), it.optBoolean("useProxy", false), it.optString("baseUrl").trim()) }
         set(value) {
+            saveFields(mapOf(TMDB_KEY to value.apiKey.trim()))
             edit(SettingsSection.TMDB) { put("useProxy", value.useProxy).put("baseUrl", value.baseUrl.trim()) }
-            secrets.put(TMDB_KEY, value.apiKey.trim())
         }
 
     data class Subtitles(val osUsername: String, val osPassword: String, val assrtToken: String)
@@ -95,9 +103,8 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
             secrets.get(ASSRT_TOKEN).orEmpty(),
         )
         set(value) {
+            saveFields(mapOf(OS_PASSWORD to value.osPassword, ASSRT_TOKEN to value.assrtToken.trim()))
             edit(SettingsSection.SUBTITLES) { put("osUsername", value.osUsername.trim()) }
-            secrets.put(OS_PASSWORD, value.osPassword)
-            secrets.put(ASSRT_TOKEN, value.assrtToken.trim())
         }
 
     /** One 评分 service: its place in the order, switch, address and key. */
@@ -117,12 +124,12 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     }
 
     fun saveRatings(services: List<RatingService>) {
+        saveFields(services.associate { "ratings.${it.id}" to it.apiKey })
         edit(SettingsSection.RATINGS) {
             put("providers", JSONArray().apply {
                 for (r in services) put(JSONObject().put("id", r.id).put("enabled", r.enabled).put("baseUrl", r.baseUrl.trim()))
             })
         }
-        for (r in services) secrets.put("ratings.${r.id}", r.apiKey)
     }
 
     var ratingsProxied: Boolean
@@ -140,7 +147,47 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
     fun setRatingsSyncKeys(on: Boolean) = edit(SettingsSection.RATINGS) { put("syncKeys", on) }
 
     /** Danmaku switches; danmu_api addresses carry a token, so they live in [secrets] (a JSON array, as the sync has it). */
-    data class Danmaku(val enabled: Boolean, val servers: List<String>, val useBuiltin: Boolean)
+    data class Danmaku(
+        val enabled: Boolean, val servers: List<String>, val useBuiltin: Boolean,
+        val disabledServers: Set<Int> = emptySet(),
+    ) {
+        val activeServers get() = servers.filterIndexed { i, _ -> i !in disabledServers }
+
+        fun switch(index: Int, enabled: Boolean): Danmaku {
+            if (index !in servers.indices) throw FormException("弹幕源已变更，请重新打开设置")
+            return copy(disabledServers = if (enabled) disabledServers - index else disabledServers + index)
+        }
+
+        /** Append at size, replace in place, or remove and shift the following switches. */
+        fun replace(index: Int, raw: String): Danmaku {
+            if (index !in 0..servers.size) throw FormException("弹幕源已变更，请重新打开设置")
+            val list = servers.toMutableList()
+            if (raw.isBlank() && index in servers.indices) {
+                list.removeAt(index)
+                return copy(servers = list, disabledServers = (disabledServers - index).mapTo(mutableSetOf()) { if (it > index) it - 1 else it })
+            }
+            val address = mobileUrl(danmakuNormalizeServer(raw))
+            if (address.isEmpty()) throw FormException("请填写弹幕服务器地址")
+            if (servers.indices.any { it != index && danmakuNormalizeServer(servers[it]) == address })
+                throw FormException("这个弹幕源已添加")
+            if (index == servers.size) {
+                if (index >= LIMIT) throw FormException("最多添加 $LIMIT 个自定义弹幕源")
+                list.add(address)
+            } else list[index] = address
+            return copy(servers = list)
+        }
+
+        companion object {
+            const val LIMIT = 3
+
+            // The path and query can contain credentials. Only show the host and port.
+            fun host(address: String): String {
+                val uri = runCatching { java.net.URI(address) }.getOrNull() ?: return "已配置"
+                val host = uri.host ?: return "已配置"
+                return if (uri.port < 0) host else "$host:${uri.port}"
+            }
+        }
+    }
 
     var danmaku: Danmaku
         get() {
@@ -148,12 +195,29 @@ internal class EngineSettings(private val store: Store, private val secrets: Sec
             // Older trial builds saved one address per line.
             val raw = secrets.get(DANMAKU_SERVERS).orEmpty()
             val list = runCatching { JSONArray(raw).let { a -> (0 until a.length()).map(a::optString) } }.getOrElse { raw.lines() }
-            return Danmaku(saved.optBoolean("enabled", true), list.map(String::trim).filter(String::isNotEmpty), saved.optBoolean("useBuiltin", true))
+            val servers = list.map(String::trim).filter(String::isNotEmpty)
+            val disabled = saved.optJSONArray("disabledServers")
+            val off = if (disabled == null) emptySet() else (0 until disabled.length())
+                .map { disabled.optInt(it, -1) }.filterTo(mutableSetOf()) { it in servers.indices }
+            return Danmaku(saved.optBoolean("enabled", true), servers, saved.optBoolean("useBuiltin", true), off)
         }
         set(value) {
-            val servers = value.servers.map { uniffi.viora_engine.danmakuNormalizeServer(it) }.filter(String::isNotEmpty).distinct().take(3)
-            secrets.put(DANMAKU_SERVERS, JSONArray(servers).toString().takeIf { servers.isNotEmpty() })
-            edit(SettingsSection.DANMAKU) { put("enabled", value.enabled).put("useBuiltin", value.useBuiltin) }
+            val servers = value.servers.map(::danmakuNormalizeServer)
+            if (servers.size > Danmaku.LIMIT || servers.any(String::isEmpty) || servers.distinct().size != servers.size)
+                throw FormException("请检查弹幕源地址，最多保存 ${Danmaku.LIMIT} 个不同的地址")
+            val previous = secrets.read(DANMAKU_SERVERS)
+            val next = JSONArray(servers).toString().takeIf { servers.isNotEmpty() }
+            val section = SettingsSection.DANMAKU
+            val json = read(section).put("enabled", value.enabled).put("useBuiltin", value.useBuiltin)
+                .put("disabledServers", JSONArray(value.disabledServers.filter { it in servers.indices }.sorted()))
+            if (previous != next) secrets.put(DANMAKU_SERVERS, next)
+            try {
+                settingsSet(store, section, json.toString())
+            } catch (failure: Exception) {
+                if (previous != next) secrets.put(DANMAKU_SERVERS, previous)
+                throw FormException("弹幕设置保存失败，请重试")
+            }
+            touch()
         }
 
     fun parental(): ParentalConfig {

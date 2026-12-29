@@ -109,7 +109,12 @@ internal sealed partial class ShellWindow
         };
         Canvas.SetZIndex(_fullCaption, 101);
         _root.Children.Add(_fullCaption);
-        AppWindow.Changed += (_, e) => { if (e.DidPresenterChange && !_exiting) UpdateCaption(); };
+        AppWindow.Changed += (_, e) =>
+        {
+            if (_exiting) return;
+            if (e.DidPresenterChange) UpdateCaption();
+            UpdateHomeRotation();
+        };
         _root.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler((_, e) =>
         {
             if (!_canRevealCaption) return;

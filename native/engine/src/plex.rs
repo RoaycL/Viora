@@ -324,7 +324,18 @@ impl PlexClient {
         let c = self.container("/library/sections", &[]).await?;
         let dirs = c["Directory"]
             .as_array()
-            .ok_or(Error::InvalidResponse(String::new()))?;
+            .ok_or_else(|| invalid("sections", "missing_directory"))?;
+        if dirs
+            .iter()
+            .any(|d| d["type"].as_str().is_none_or(|t| t.trim().is_empty()))
+        {
+            return Err(invalid("sections", "missing_type"));
+        }
+        if c.get("size")
+            .is_some_and(|v| v.as_u64() != Some(dirs.len() as u64))
+        {
+            return Err(invalid("sections", "wrong_size"));
+        }
         dirs.iter()
             .filter(|d| matches!(d["type"].as_str(), Some("movie" | "show")))
             .map(|d| {
@@ -379,6 +390,7 @@ impl PlexClient {
             _ => return Err(Error::InvalidResponse("plex: unknown section type".into())),
         };
         let mut staged = Vec::new();
+        let mut bytes = 0;
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total) = (0, -1);
         loop {
@@ -390,19 +402,29 @@ impl PlexClient {
                 ("X-Plex-Container-Size", PAGE_LIMIT.to_string()),
             ];
             let c = self.container(&path, &query).await?;
-            let total = c["totalSize"]
-                .as_i64()
-                .and_then(|t| i32::try_from(t).ok())
-                .ok_or(Error::InvalidResponse(String::new()))?;
-            let rows = metadata(&c);
-            let count =
-                i32::try_from(rows.len()).map_err(|_| Error::InvalidResponse(String::new()))?;
-            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)?;
+            let fail = |reason| {
+                invalid(
+                    &format!("page offset={offset} expected={expected_total}"),
+                    reason,
+                )
+            };
+            if c.get("offset").is_some_and(|v| json_i32(v) != Some(offset)) {
+                return Err(fail("wrong_offset"));
+            }
+            let total = json_i32(&c["totalSize"]).ok_or_else(|| fail("invalid_total"))?;
+            let rows = metadata(&c)?;
+            let count = i32::try_from(rows.len()).map_err(|_| fail("page_too_large"))?;
+            let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)
+                .map_err(|_| fail("inconsistent_page"))?;
             for row in rows {
-                let item = parse_item(row).ok_or(Error::InvalidResponse(String::new()))?;
-                if !seen.insert(item.id.clone()) {
-                    return Err(Error::InvalidResponse(String::new()));
+                let item = parse_item(row).ok_or_else(|| fail("missing_key"))?;
+                if !matches!(item.kind, ItemKind::Movie | ItemKind::Series) {
+                    return Err(fail("unexpected_media_type"));
                 }
+                if !seen.insert(item.id.clone()) {
+                    return Err(fail("duplicate_key"));
+                }
+                item.charge_catalog(&mut bytes)?;
                 staged.push(item);
             }
             expected_total = total;
@@ -427,8 +449,8 @@ impl PlexClient {
             }
             other => other?,
         };
-        Ok(metadata(&c)
-            .into_iter()
+        Ok(metadata(&c)?
+            .iter()
             .filter_map(parse_item)
             .filter(|i| i.user_data.as_ref().is_some_and(|u| u.position_ms > 0))
             .take(limit as usize)
@@ -450,7 +472,7 @@ impl PlexClient {
                 ("X-Plex-Container-Size", limit.to_string()),
             ];
             let c = self.container(&path, &query).await?;
-            for row in metadata(&c) {
+            for row in metadata(&c)? {
                 if let Some(item) = parse_item(row) {
                     found.push((row["lastViewedAt"].as_i64().unwrap_or(0), item));
                 }
@@ -478,7 +500,7 @@ impl PlexClient {
                 ("X-Plex-Container-Size", limit.to_string()),
             ];
             let c = self.container(&path, &query).await?;
-            found.extend(metadata(&c).into_iter().filter_map(parse_item));
+            found.extend(metadata(&c)?.iter().filter_map(parse_item));
         }
         found.truncate(limit as usize);
         Ok(found)
@@ -502,8 +524,8 @@ impl PlexClient {
         ];
         let c = self.container(&path, &query).await?;
         let mut seen = HashSet::new();
-        Ok(metadata(&c)
-            .into_iter()
+        Ok(metadata(&c)?
+            .iter()
             .filter(|j| {
                 matches!(
                     j["type"].as_str(),
@@ -523,9 +545,8 @@ impl PlexClient {
                 &[("includeGuids", "1".to_owned())],
             )
             .await?;
-        metadata(&c)
-            .into_iter()
-            .next()
+        metadata(&c)?
+            .first()
             .cloned()
             .ok_or(Error::ItemUnavailable(String::new()))
     }
@@ -545,7 +566,7 @@ impl PlexClient {
                 ],
             )
             .await?;
-        let Some(item) = metadata(&c).into_iter().next() else {
+        let Some(item) = metadata(&c)?.first() else {
             return Err(Error::ItemUnavailable(String::new()));
         };
         let rows = |key: &str| {
@@ -613,8 +634,8 @@ impl PlexClient {
         let c = self
             .container(&path, &[("includeGuids", "1".to_owned())])
             .await?;
-        Ok(metadata(&c)
-            .into_iter()
+        Ok(metadata(&c)?
+            .iter()
             .filter(|j| j["type"] == "season")
             .filter_map(parse_item)
             .collect())
@@ -632,8 +653,8 @@ impl PlexClient {
         let c = self
             .container(&path, &[("includeGuids", "1".to_owned())])
             .await?;
-        Ok(metadata(&c)
-            .into_iter()
+        Ok(metadata(&c)?
+            .iter()
             .filter(|j| j["type"] == "episode")
             .filter_map(parse_item)
             .collect())
@@ -642,23 +663,9 @@ impl PlexClient {
     /// A partly watched episode; else the first unwatched after the last
     /// watched one; else the first regular episode (specials skipped).
     pub async fn next_up(&self, series_id: &str) -> Result<Option<MediaItem>, Error> {
-        let regular: Vec<MediaItem> = self
-            .episodes(series_id, None)
-            .await?
-            .into_iter()
-            .filter(|e| e.season_number.unwrap_or(1) > 0)
-            .collect();
-        let user = |e: &MediaItem| e.user_data.clone().unwrap_or_default();
-        if let Some(p) = regular.iter().find(|e| user(e).position_ms > 0) {
-            return Ok(Some(p.clone()));
-        }
-        Ok(match regular.iter().rposition(|e| user(e).played) {
-            None => regular.first().cloned(),
-            Some(last) => regular[last + 1..]
-                .iter()
-                .find(|e| !user(e).played)
-                .cloned(),
-        })
+        Ok(crate::models::next_regular(
+            self.episodes(series_id, None).await?,
+        ))
     }
 
     /// Versions come from the item's Media list; the session id is local.
@@ -914,11 +921,37 @@ struct Section {
     composite: Option<String>,
 }
 
-fn metadata(container: &Value) -> Vec<&Value> {
-    container["Metadata"]
-        .as_array()
-        .map(|a| a.iter().filter(|m| m.is_object()).collect())
-        .unwrap_or_default()
+fn invalid(stage: &str, reason: &str) -> Error {
+    let detail = format!("provider=plex stage={stage} reason={reason}");
+    log::emit(Level::Warn, &detail);
+    Error::InvalidResponse(detail)
+}
+
+// A genuine empty Plex page can omit Metadata. A malformed page must never
+// turn into a successful empty or partial history/index and replace a snapshot.
+fn metadata(container: &Value) -> Result<&[Value], Error> {
+    let size = container.get("size");
+    let total = container.get("totalSize");
+    let rows = match container.get("Metadata") {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        None if size.or(total).and_then(Value::as_u64) == Some(0) => &[],
+        _ => return Err(invalid("metadata", "missing_array")),
+    };
+    if size.is_some_and(|n| n.as_u64() != Some(rows.len() as u64))
+        || total.is_some_and(|n| {
+            n.as_u64()
+                .is_none_or(|t| t < rows.len() as u64 || (t > 0 && rows.is_empty()))
+        })
+    {
+        return Err(invalid("metadata", "inconsistent_count"));
+    }
+    if rows.iter().any(|r| {
+        !matches!(&r["ratingKey"], Value::Number(_))
+            && r["ratingKey"].as_str().is_none_or(|s| s.trim().is_empty())
+    }) {
+        return Err(invalid("metadata", "missing_key"));
+    }
+    Ok(rows)
 }
 
 fn as_series(j: &Value) -> Option<MediaItem> {
@@ -984,7 +1017,7 @@ fn parse_item(j: &Value) -> Option<MediaItem> {
         tmdb_id: guid("tmdb"),
         imdb_id: guid("imdb"),
         tvdb_id: guid("tvdb"),
-        added_ms: j["addedAt"].as_i64().map(|s| s * 1000),
+        added_ms: j["addedAt"].as_i64().and_then(|s| s.checked_mul(1000)),
         runtime_ms: j["duration"].as_i64(),
         community_rating: j["audienceRating"]
             .as_f64()
@@ -1000,7 +1033,7 @@ fn parse_item(j: &Value) -> Option<MediaItem> {
             position_ms: offset,
             played,
             favorite: false,
-            last_played_ms: j["lastViewedAt"].as_i64().map(|s| s * 1000),
+            last_played_ms: j["lastViewedAt"].as_i64().and_then(|s| s.checked_mul(1000)),
         }),
         series_id: json_str(if kind == ItemKind::Season {
             &j["parentRatingKey"]
@@ -1116,7 +1149,10 @@ fn parse_source(item_id: &str, m: &Value) -> Option<MediaSource> {
             .unwrap_or_default(),
         name: (!name.is_empty()).then(|| name.join(" · ")),
         size: part["size"].as_i64(),
-        bitrate: m["bitrate"].as_i64().map(|b| b * 1000),
+        bitrate: m["bitrate"]
+            .as_i64()
+            .filter(|b| *b > 0)
+            .and_then(|b| b.checked_mul(1000)),
         runtime_ms: if parts.len() > 1 {
             part["duration"].as_i64()
         } else {

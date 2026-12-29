@@ -2,12 +2,14 @@ package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
 import android.text.InputType
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -163,8 +165,19 @@ internal fun MobileActivity.search() {
     var query = ""
     var filter = 0
     page("搜索") { body ->
-        val box = EditText(this).apply {
-            hint = "片名、拼音首字母或全拼"
+        val prompt = "片名、拼音首字母或全拼"
+        val box = object : EditText(this) {
+            override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                super.onSizeChanged(w, h, oldw, oldh)
+                val room = w - compoundPaddingLeft - compoundPaddingRight
+                hint = if (paint.measureText(prompt) > room) "片名或拼音" else prompt
+            }
+
+            override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(info)
+                AccessibilityNodeInfoCompat.wrap(info).hintText = prompt
+            }
+        }.apply {
             setText(query)
             setSelection(query.length)
             inputType = InputType.TYPE_CLASS_TEXT

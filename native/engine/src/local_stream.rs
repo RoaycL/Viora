@@ -270,7 +270,24 @@ impl Relay {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl")));
         if playlist {
-            let text = response.text().await.unwrap_or_default();
+            let text = match response.text().await {
+                Ok(text) if !text.trim().is_empty() => text,
+                result => {
+                    let reason = match result {
+                        Err(e) if e.is_timeout() => "timeout",
+                        Err(_) => "interrupted",
+                        Ok(_) => "empty",
+                    };
+                    log::emit(
+                        Level::Warn,
+                        &format!(
+                            "operation=local_stream stage=playlist status={} outcome={reason}",
+                            status.as_u16()
+                        ),
+                    );
+                    return reply(&mut socket, "502 Bad Gateway").await;
+                }
+            };
             let body = rewrite_playlist(&text, &self.prefix);
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.apple.mpegurl\r\ncontent-length: {}\r\nConnection: close\r\n\r\n",
@@ -293,7 +310,19 @@ impl Relay {
         out.push_str("Connection: close\r\n\r\n");
         socket.write_all(out.as_bytes()).await?;
         if !head_only {
-            while let Ok(Some(chunk)) = response.chunk().await {
+            // Once response headers have gone to the player, a second HTTP
+            // status is no longer possible. Report the failed upstream read.
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                log::emit(
+                    Level::Warn,
+                    &format!(
+                        "operation=local_stream stage=body status={} outcome=failed timeout={}",
+                        status.as_u16(),
+                        e.is_timeout()
+                    ),
+                );
+                std::io::Error::other(e.without_url())
+            })? {
                 socket.write_all(&chunk).await?;
             }
         }

@@ -49,11 +49,15 @@ internal sealed record ServerDraft(
     public ServerLine[] Parse(IReadOnlyList<ServerLine> before)
     {
         var result = new List<ServerLine>();
+        var ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in before) ids.TryAdd(line.Url.TrimEnd('/'), line.Id);
+        var used = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (name, typed) in Split(Lines))
         {
             var url = $"{(Https ? "https" : "http")}://{WithoutScheme(typed)}".TrimEnd('/');
-            if (!VioraEngineMethods.LineUrlValid(url)) throw new FormException($"线路地址无效：{typed}");
-            result.Add(new ServerLine(before.FirstOrDefault(l => l.Url.TrimEnd('/') == url)?.Id ?? Guid.NewGuid().ToString("N"),
+            if (!VioraEngineMethods.LineUrlValid(url)) throw new FormException($"第 {result.Count + 1} 条线路地址无效，请检查主机名和端口");
+            if (!used.Add(url)) throw new FormException($"第 {result.Count + 1} 条线路地址重复，请保留一条");
+            result.Add(new ServerLine(ids.GetValueOrDefault(url) ?? Guid.NewGuid().ToString("N"),
                 name.Length > 0 ? name : result.Count == 0 ? "主线路" : $"线路 {result.Count + 1}", url, Proxied, null));
         }
         return result.Count > 0 ? result.ToArray() : throw new FormException("请至少填写一个服务器地址");
@@ -95,10 +99,13 @@ internal sealed partial class EngineTrialSession
 
     private void Change(string id, Func<ServerRecord, ServerRecord> change)
     {
-        if (_store.Server(id) is not { } record) return;
-        var next = change(record);
-        _store.SaveServer(next);
-        if (next with { LastAccessMs = record.LastAccessMs } != record) Settings.Touch();
+        lock (_probes)
+        {
+            if (_store.Server(id) is not { } record) return;
+            var next = change(record);
+            _store.SaveServer(next);
+            if (next with { LastAccessMs = record.LastAccessMs } != record) Settings.Touch();
+        }
     }
 
     public void Touch(string id) => Change(id, r => r with { LastAccessMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
@@ -110,31 +117,55 @@ internal sealed partial class EngineTrialSession
     private async Task<bool> SignInOther(ServerRecord record)
     {
         if (AccountOf(record.Id) is not null) return true;
-        var opening = _opening.GetOrAdd(record.Id, _ => new(() => OpenOther(record)));
+        var opening = _opening.GetOrAdd(record.Id, id => Opening(id, OpenMode.Side));
         try { return await opening.Value.WaitAsync(SideTimeout); }
         catch (TimeoutException) { return false; }
     }
 
-    private async Task<bool> OpenOther(ServerRecord record, bool primary = false)
+    private enum OpenMode { Side, Primary, Reconnect }
+
+    // Bind the task to its own slot before starting. Looking it up when the
+    // lazy delegate runs could give a superseded request the newer one's slot.
+    private Lazy<Task<bool>> Opening(string id, OpenMode mode)
     {
-        var opening = _opening.GetValueOrDefault(record.Id);
-        if (opening is null) return false;
-        bool Wanted() => _opening.GetValueOrDefault(record.Id) == opening && (primary ? ServerId is null : record.Id != ServerId);
+        Lazy<Task<bool>>? request = null;
+        return request = new(() => OpenOther(id, mode, request!));
+    }
+
+    private async Task<bool> OpenOther(string id, OpenMode mode, Lazy<Task<bool>> request)
+    {
         try
         {
-            if (AccountOf(record.Id) is not null) return true;
-            if (await OpenSide(record, Wanted, primary) is not { } opened) return false;
-            // Signed out, edited or opened as the current server meanwhile.
-            if (!Wanted() || (!primary && !_others.TryAdd(record.Id, opened)))
+            if (_opening.GetValueOrDefault(id) != request || Record(id) is not { } record) return false;
+            bool Wanted() => _opening.GetValueOrDefault(id) == request && (mode switch
             {
-                opened.Account.Dispose();
-                return AccountOf(record.Id) is not null;
+                OpenMode.Primary => ServerId is null,
+                OpenMode.Side => id != ServerId,
+                _ => SameConfiguration(record, Record(id)),
+            });
+            if (mode != OpenMode.Reconnect && AccountOf(id) is not null) return true;
+            var opened = await OpenSide(record, Wanted, mode == OpenMode.Primary);
+            // Signed out, edited or opened as the current server meanwhile.
+            lock (_probes)
+            {
+                if (!Wanted())
+                {
+                    opened?.Account.Dispose();
+                    AppLog.Write($"operation=signIn stage=commit mode={mode} outcome=discarded reason=superseded");
+                    return mode != OpenMode.Reconnect && AccountOf(id) is not null;
+                }
+                if (opened is not { } login) return false;
+                if (mode != OpenMode.Side) Take(id, login.Account, login.UserId);
+                else if (_others.TryAdd(id, (login.Account, login.UserId))) _ = ReplayPlayback(id, login.Account);
+                else
+                {
+                    login.Account.Dispose();
+                    return AccountOf(id) is not null;
+                }
             }
-            if (primary) Take(record.Id, opened.Account, opened.UserId);
-            else _ = ReplayPlayback(record.Id, opened.Account);
             return true;
         }
-        finally { _opening.TryRemove(new(record.Id, opening)); }
+        finally { _opening.TryRemove(new(id, request)); }
     }
 
     private readonly object _restoreGate = new();
@@ -174,7 +205,7 @@ internal sealed partial class EngineTrialSession
         // Cold start: an explicit Resume would sign out the side accounts that
         // have just answered. This opening is invalidated by the same sign-out
         // and edit paths as any other in-flight login.
-        var opening = _opening.GetOrAdd(primary.Id, _ => new(() => OpenOther(primary, primary: true)));
+        var opening = _opening.GetOrAdd(primary.Id, id => Opening(id, OpenMode.Primary));
         return await opening.Value && ServerId == primary.Id;
     }
 
@@ -500,28 +531,41 @@ internal sealed partial class EngineTrialSession
         Change(id, r => r with { MovieCount = (int)counts.Movies, SeriesCount = (int)counts.Series });
     }
 
-    /// <summary>Uses this line from now on (null = the fastest).</summary>
-    public async Task UseLine(string id, string? lineId)
+    private void ChooseLine(string id, string? lineId)
     {
-        Change(id, r => r with { ActiveLineId = lineId });
-        if (AccountOf(id) is not null) await Reconnect(id);
+        lock (_probes)
+        {
+            Change(id, r => lineId is not null && !r.Lines.Any(line => line.Id == lineId)
+                ? throw new FormException("这条线路已不存在，请重新选择") : r with { ActiveLineId = lineId });
+            if (_opening.TryRemove(id, out _) && _primaryId == id) _restoring = null;
+        }
     }
+
+    /// <summary>Uses this line from now on (null = the fastest).</summary>
+    public Task UseLine(string id, string? lineId) => Reconnect(id, fresh: false, lineId);
 
     /// <summary>A new sign-in with the saved password.</summary>
-    public async Task SignInAgain(string id)
-    {
-        if (!HasPassword(id)) throw new FormException("没有保存密码，请在「编辑」里填上再保存");
-        _secrets.Put(SessionKey + id, null);
-        await Reconnect(id);
-    }
+    public Task SignInAgain(string id) => Reconnect(id, fresh: true);
 
     /// <summary>Replaces this server's open account with a new one, at the line now in use.</summary>
-    private async Task Reconnect(string id)
+    private async Task Reconnect(string id, bool fresh, string? lineId = null)
     {
-        if (_store.Server(id) is not { } record) return;
-        _opening.TryRemove(id, out _);
-        if (await OpenSide(record) is not { } opened) throw new FormException("登录失败：连不上这台服务器，或者用户名、密码不对");
-        Take(id, opened.Account, opened.UserId);
+        Lazy<Task<bool>> request;
+        lock (_probes)
+        {
+            if (fresh)
+            {
+                if (!HasPassword(id)) throw new FormException("没有保存密码，请在「编辑」里填上再保存");
+                _secrets.Put(SessionKey + id, null);
+            }
+            else
+            {
+                ChooseLine(id, lineId);
+                if (AccountOf(id) is null) return;
+            }
+            _opening[id] = request = Opening(id, OpenMode.Reconnect);
+        }
+        if (!await request.Value) throw new FormException("登录未完成，请确认服务器、账号及线路是否已变更");
     }
 
     private void Take(string id, ServerAccount account, string? userId)
@@ -590,19 +634,13 @@ internal sealed partial class EngineTrialSession
     /// <summary>Forgets a server: its sign-in, password and index. Nothing changes on the server.</summary>
     public void RemoveServer(string id)
     {
-        _opening.TryRemove(id, out _);
-        if (_others.TryRemove(id, out var side)) side.Account.Dispose();
-        if (id == ServerId)
-        {
-            _account?.Dispose();
-            (_account, _userId, ServerId, _indexed) = (null, null, null, null);
-        }
-        _secrets.Put(Pw + id, null);
-        _secrets.Put(SessionKey + id, null);
         lock (_probes)
         {
             _store.RemoveServer(id);
             _probes.Remove(id);
+            Drop(id);
+            _secrets.Put(Pw + id, null);
+            _secrets.Put(SessionKey + id, null);
         }
         foreach (var kind in Enum.GetValues<FeedKind>()) ForgetFeed(id, kind);
         Settings.Touch();
@@ -660,10 +698,23 @@ internal sealed partial class EngineTrialSession
             r.UserAgent ?? "", r.Lines.Any(l => l.Proxied), r.Adult);
     }
 
+    // Probes, title counts and navigation may complete during an edit.
+    // Ignore only those fields. In particular SaveServer is an upsert, so a
+    // deleted server must never reach it via a stale login response.
+    private static bool SameConfiguration(ServerRecord before, ServerRecord? now) =>
+        now is not null && now == before with
+        {
+            Lines = now.Lines, MovieCount = now.MovieCount, SeriesCount = now.SeriesCount, LastAccessMs = now.LastAccessMs,
+        } && before.Lines.Length == now.Lines.Length &&
+        before.Lines.Zip(now.Lines).All(p => p.First with { LatencyMs = p.Second.LatencyMs } == p.Second);
+
     /// <summary>Measures the lines, signs in and saves. Nothing is saved when that fails.</summary>
     public async Task<ServerRecord> SaveServer(ServerDraft draft)
     {
         var before = draft.Id is { } known ? _store.Server(known) : null;
+        if (draft.Id is not null && before is null) throw new FormException("这台服务器已删除，请返回资源库");
+        if (before is not null && before.Kind != draft.Kind) throw new FormException("服务器类型已变更，请重新打开编辑页");
+        var oldPassword = before is null ? null : PasswordOf(before.Id);
         var lines = draft.Parse(before?.Lines ?? []);
         var user = draft.Username.Trim();
         if (draft.Proxied && Settings.ProxyBase.Length == 0 && lines.Any(l => !VioraEngineMethods.IsLanHost(new Uri(l.Url).Host)))
@@ -680,15 +731,16 @@ internal sealed partial class EngineTrialSession
         record = record with { Lines = probed };
 
         var account = new ServerAccount(record.Kind, Saved(record).Address, user, IdentityFor(record));
-        string? userId;
         try
         {
             // The same name and password: the saved sign-in goes on, no new device on the server.
-            var same = before is not null && before.Username == user && PasswordOf(before.Id) == draft.Password ? SavedSession(before.Id) : null;
+            var same = before is not null && before.Username == user && oldPassword == draft.Password ? SavedSession(before.Id) : null;
+            string? newSession = null;
+            string? userId;
             if (same is not { } session || !await Works(account, session))
             {
                 var fresh = await account.Login(draft.Password);
-                _secrets.Put(SessionKey + record.Id, JsonSerializer.Serialize(new { userId = fresh.UserId, token = fresh.Token }));
+                newSession = JsonSerializer.Serialize(new { userId = fresh.UserId, token = fresh.Token });
                 userId = fresh.UserId;
             }
             else userId = session.UserId;
@@ -697,22 +749,33 @@ internal sealed partial class EngineTrialSession
                 try { record = record with { Name = (await account.PublicInfo()).ServerName }; }
                 catch (EngineException e) { System.Diagnostics.Debug.WriteLine($"server name: {e.GetType().Name}"); }
             }
+            lock (_probes)
+            {
+                if (before is not null)
+                {
+                    var current = Record(record.Id);
+                    if (!SameConfiguration(before, current) || oldPassword != PasswordOf(record.Id))
+                    {
+                        AppLog.Write($"operation=serverEdit stage=commit outcome=discarded reason={(current is null ? "removed" : "changed")}");
+                        throw new FormException("保存期间服务器已删除或已变更，请返回资源库重新选择");
+                    }
+                    record = record with { MovieCount = current!.MovieCount, SeriesCount = current.SeriesCount };
+                }
+                record = record with { UserId = userId };
+                _store.SaveServer(record);
+                _probes.Remove(record.Id);
+                if (newSession is not null) _secrets.Put(SessionKey + record.Id, newSession);
+                _secrets.Put(Pw + record.Id, draft.Password);
+                Take(record.Id, account, userId);
+            }
         }
         catch
         {
-            account.Dispose();
+            if (!ReferenceEquals(account, AccountOf(record.Id))) account.Dispose();
             throw;
         }
-        lock (_probes)
-        {
-            _store.SaveServer(record with { UserId = userId });
-            _probes.Remove(record.Id);
-        }
-        // An empty password is a real one for some servers; the vault can't hold it, so the sign-in alone stays.
-        _secrets.Put(Pw + record.Id, draft.Password);
         Settings.Touch();
-        Take(record.Id, account, userId);
-        return _store.Server(record.Id)!;
+        return record;
 
         static async Task<bool> Works(ServerAccount account, (string UserId, string Token) session)
         {

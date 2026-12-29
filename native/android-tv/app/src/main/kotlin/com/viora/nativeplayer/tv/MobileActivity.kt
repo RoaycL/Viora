@@ -90,6 +90,16 @@ internal class MobileActivity : ComponentActivity() {
             insets
         }
         header = row { setPadding(dp(6), 0, dp(6), 0) }
+        // The activity survives rotation and split-screen resizing. Use the space
+        // left after cutouts and system bars, without rebuilding a form underneath.
+        header.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            // Never replace navigation children while the root is laying them out.
+            if (right - left != oldRight - oldLeft) header.post {
+                if (!header.isAttachedToWindow) return@post
+                if (tab == Tab.LIBRARY && stack.size == 1) drawHeader()
+                drawNav()
+            }
+        }
         nav = row {
             background = Tv.round(0xF20C0E13.toInt(), 0f, 1, Tv.GLASS)
         }
@@ -211,7 +221,7 @@ internal class MobileActivity : ComponentActivity() {
         if (home || stack.size == 1 && tab == Tab.LIBRARY) header.addView(tool(Icon.SEARCH, "搜索", ::search))
         if (stack.size == 1 && tab == Tab.LIBRARY && !browser.settings.parental().enabled) {
             val config = resources.configuration
-            if (config.screenWidthDp < 365 * config.fontScale) {
+            if (header.width < dp(365) * config.fontScale) {
                 header.addView(tool(Icon.ADD, "添加服务器") { editServer() })
             } else {
                 header.addView(leadingIcon(button("添加服务器") { editServer() }, Icon.ADD, 17),
@@ -331,20 +341,27 @@ internal class MobileActivity : ComponentActivity() {
     private fun drawNav() {
         updateNavVisibility()
         nav.removeAllViews()
-        val wide = resources.configuration.run { screenWidthDp > screenHeightDp }
-        val labelWidth = dp(resources.configuration.screenWidthDp) / Tab.entries.size - if (wide) dp(49) else 0
+        val slot = header.width / Tab.entries.size
+        val labels = Tab.entries.map {
+            label(it.title, 14, if (it == tab) Tv.WHITE else 0x9EFFFFFF.toInt(), it == tab)
+        }
+        // Landscape can still be narrow in split screen or at large text sizes.
+        val wide = resources.configuration.run { screenWidthDp > screenHeightDp } &&
+            labels[Tab.LIBRARY.ordinal].paint.measureText(Tab.LIBRARY.title) <= slot - dp(49)
+        val labelWidth = slot - if (wide) dp(49) else 0
         for (item in Tab.entries) {
             val active = item == tab
-            val tone = if (active) Tv.WHITE else 0x9EFFFFFF.toInt()
+            val caption = labels[item.ordinal]
             nav.addView(LinearLayout(this).apply {
                 orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 isSelected = active
-                addView(icon(item.icon, dp(21), tone).apply {
+                addView(icon(item.icon, dp(21), caption.currentTextColor).apply {
                     scaleType = ImageView.ScaleType.CENTER
                     if (active) background = Tv.round(0x29A9B6FF, dp(13).toFloat())
                 }, linear(dp(44), dp(26)))
-                addView(label(item.title, if (wide) 14 else 13, tone, active).apply {
+                addView(caption.apply {
+                    if (!wide) textSize = 13f
                     if (item == Tab.HISTORY && paint.measureText(item.title) > labelWidth) {
                         text = "历史"
                         contentDescription = item.title

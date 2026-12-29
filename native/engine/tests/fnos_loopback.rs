@@ -223,6 +223,72 @@ async fn expired_token_signs_in_again_once() {
 }
 
 #[tokio::test]
+async fn automatic_relogin_cannot_replace_the_index_with_another_users_catalog() {
+    use viora_engine::index::sync_index;
+    use viora_engine::store::{account_scope, Store};
+
+    let lookups = AtomicUsize::new(0);
+    let (base, log) = server(move |seen| match path(&seen.target) {
+        "/v/api/v1/mediadb/list" if seen.header("Authorization") == Some("old") => Some(fail(-2)),
+        "/v/api/v1/mediadb/list" => Some(ok(json!([]))),
+        "/v/api/v1/user/info" if lookups.fetch_add(1, Ordering::SeqCst) > 0 => {
+            Some(ok(json!({"guid": "different-user"})))
+        }
+        _ => None,
+    });
+    let account = ServerAccount::new(ServerKind::Fnos, base, "me".into(), identity()).unwrap();
+    let first = account.login("pw".into()).await.unwrap();
+    account
+        .restore(first.user_id.clone(), "old".into())
+        .await
+        .unwrap();
+    let scope = account_scope(
+        "s".into(),
+        ServerKind::Fnos,
+        "me".into(),
+        Some(first.user_id),
+    );
+    let store = Store::in_memory().unwrap();
+    store
+        .bind_index_accounts([("s".into(), scope.clone())].into())
+        .unwrap();
+    let result = sync_index(store.clone(), account, "s".into(), scope, true).await;
+    assert!(matches!(result, Err(Error::AuthRejected(_))), "{result:?}");
+    assert_eq!(store.index_synced_at("s".into()).unwrap(), None);
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.target.ends_with("mediadb/list"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_user_info_does_not_publish_an_unverified_token() {
+    for response in [(503, String::new()), ok(json!({})), fail(-2)] {
+        let lookups = AtomicUsize::new(0);
+        let (base, _) = server(move |seen| match path(&seen.target) {
+            "/v/api/v1/mediadb/list" if seen.header("Authorization") == Some("old") => {
+                Some(fail(-2))
+            }
+            "/v/api/v1/mediadb/list" => Some(ok(json!([]))),
+            "/v/api/v1/user/info" if lookups.fetch_add(1, Ordering::SeqCst) > 0 => {
+                Some(response.clone())
+            }
+            _ => None,
+        });
+        let mut client = FnosClient::new(&base, "me", identity()).unwrap();
+        client.login("pw").await.unwrap();
+        client.set_session("user-guid", "old");
+        let before = client.session();
+        assert!(client.libraries().await.is_err());
+        assert_eq!(client.session(), before);
+    }
+}
+
+#[tokio::test]
 async fn bad_signature_is_retried() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
@@ -638,5 +704,48 @@ async fn transcode_asks_play_play_and_quits_on_stop() {
             json!("media.quit"),
             json!("/v/api/v1/play/preset/abc/index.m3u8")
         )
+    );
+}
+
+#[tokio::test]
+async fn stream_metadata_keeps_fractional_times_and_never_wraps() {
+    let (base, _) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/stream/list/m1" => Some(ok(json!({
+            "files": [{"guid":"a"}, {"guid":"b"}, {"guid":"a","file_name":"alias.mkv"}],
+            "video_streams": [
+                {"media_guid":"b","duration":1e22,"bps":i64::MAX},
+                {"media_guid":"a","duration":1.625,"bps":4000}
+            ],
+            "audio_streams": [{"media_guid":"b","bps":1},{"media_guid":"a","bps":-1}]
+        }))),
+        "/v/api/v1/play/info" => Some(ok(json!({"media_guid":"b"}))),
+        _ => None,
+    });
+    let info = signed_in(&base).playback_info("m1", true).await.unwrap();
+    let [b, a, alias] = info.sources.as_slice() else {
+        panic!("expected two versions and an alias")
+    };
+    assert_eq!(b.id, "b");
+    assert_eq!((b.runtime_ms, b.bitrate), (None, None));
+    assert_eq!((a.runtime_ms, a.bitrate), (Some(1625), Some(4000)));
+    assert_eq!(alias.streams, a.streams);
+}
+
+#[tokio::test]
+async fn broken_listings_cannot_replace_the_fnos_catalog() {
+    let (base, _) = server(|seen| match path(&seen.target) {
+        "/v/api/v1/mediadb/list" => Some(ok(json!([{"guid":"bad"}]))),
+        "/v/api/v1/item/list" => Some(ok(json!({"list":[{"guid":"missing-type"}],"total":1}))),
+        _ => None,
+    });
+    let client = signed_in(&base);
+    assert!(matches!(
+        client.libraries().await,
+        Err(Error::InvalidResponse(_))
+    ));
+    let error = client.library_items("lib").await.unwrap_err().to_string();
+    assert!(
+        error.contains("page=1") && error.contains("unexpected_media_type"),
+        "{error}"
     );
 }

@@ -55,10 +55,10 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private val episodes = HashMap<String, List<MediaItem>?>()
     private val asking = HashSet<String>()
     private val seasons = HashMap<Int, List<TmdbEpisode>?>()
-    private val asked = HashSet<String>()
+    private var asked = HashSet<Pair<String, String>>()
     private val options = ArrayList<PlayerSource>()
     private var target: String? = null
-    private var chosen: String? = null
+    private var chosen: PlayerSource.Version? = null
     private var pending = 0
     private var words = "" to ""
 
@@ -233,7 +233,6 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     }
 
     private fun key(copy: ServerItem) = "${copy.serverId}/${copy.item.id}"
-    private fun key(o: PlayerSource) = "${o.serverId}/${o.item.id}/${o.source.id}"
 
     /** A series' episodes on one server. */
     private fun askEpisodes(copy: ServerItem) {
@@ -259,8 +258,8 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private val episodesKnown get() = copiesKnown && asking.isEmpty()
     private val allSeasons get() = PlayerRules.seasonList(tmdb?.seasonList.orEmpty(), library)
 
-    private fun begin(): Pair<Int, Int>? = (nextUp?.takeIf { it.seasonNumber != null && it.episodeNumber != null } ?: PlayerRules.startEpisode(library))
-        ?.let { i -> i.seasonNumber?.let { s -> i.episodeNumber?.let { e -> s to e } } }
+    private fun begin(): Pair<Int, Int>? = (nextUp?.takeIf { it.episodeNumber != null } ?: PlayerRules.startEpisode(library))
+        ?.let { i -> i.episodeNumber?.let { e -> (i.seasonNumber ?: 1) to e } }
 
     private fun place(): Triple<Int, Int, List<TmdbEpisode>> {
         val all = allSeasons
@@ -291,20 +290,23 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             chosen = null
             pending = 0
             options.clear()
-            asked.clear()
+            asked = HashSet()
         }
         val h = home
-        if (isEpisode && h != null) ask(now, h.serverId, h.item)
+        if (isEpisode && h != null) ask(h.serverId, h.item)
         for (copy in copies) {
-            if (copy.item.kind == ItemKind.MOVIE) { ask(now, copy.serverId, copy.item); continue }
+            if (copy.item.kind == ItemKind.MOVIE) { ask(copy.serverId, copy.item); continue }
             val (s, number) = if (isEpisode) (item!!.seasonNumber ?: 1) to item!!.episodeNumber else at!!.first to at.second
             if (number == null || copy.item.kind != ItemKind.SERIES) continue
-            for (same in episodes[key(copy)].orEmpty()) if ((same.seasonNumber ?: 1) == s && same.episodeNumber == number) ask(now, copy.serverId, same)
+            for (same in episodes[key(copy)].orEmpty()) if ((same.seasonNumber ?: 1) == s && same.episodeNumber == number) ask(copy.serverId, same)
         }
     }
 
-    private fun ask(now: String, server: String, one: MediaItem) {
-        if (!asked.add("$server/${one.id}")) return
+    private fun ask(server: String, one: MediaItem) {
+        // A → B → A is two distinct requests for A. Its old reply must neither
+        // replace the current versions nor decrement the new pending count.
+        val batch = asked
+        if (!batch.add(server to one.id)) return
         pending++
         scope.launch {
             step {
@@ -314,7 +316,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
                     val fresh = if (one.kind == ItemKind.MOVIE && server != home?.serverId) browser.item(server, one.id) else one
                     found = browser.sourcesOf(server, fresh)
                 } finally {
-                    if (target == now) {
+                    if (asked === batch) {
                         pending--
                         options.removeAll { it.serverId == server && it.item.id == one.id }
                         options += found
@@ -325,17 +327,17 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     }
 
     private val ordered get() = browser.ranked(options, home?.serverId)
-    private fun picked(list: List<PlayerSource>) = list.firstOrNull { key(it) == chosen } ?: list.firstOrNull()
+    private fun picked(list: List<PlayerSource>) = list.firstOrNull { it.version == chosen } ?: list.firstOrNull()
     private val loading get() = pending > 0 || !copiesKnown || series && (!episodesKnown || !nextKnown)
 
-    private var warmed: String? = null
+    private var warmed: PlayerSource.Version? = null
     private var warming: kotlinx.coroutines.Job? = null
 
     /** 播放预加载: somebody who stays on this page for a moment is likely to press 播放. */
     private fun warm() {
         val o = picked(ordered) ?: return
-        if (loading || warmed == key(o)) return
-        warmed = key(o)
+        if (loading || warmed == o.version) return
+        warmed = o.version
         warming?.cancel()
         warming = scope.launch {
             kotlinx.coroutines.delay(1_500)
@@ -450,7 +452,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         val state = download?.let { runCatching { browser.downloadOf(it, app.downloadDir)?.state }.getOrNull() }
         // Rebuilt only when something changed: the focus may be on a button.
         val libraryCopy = if (home == null) o?.libraryCopy(copies) ?: copies.firstOrNull() else null
-        val said = "$label ${o?.let(::key)} $resume $favorite $played $state ${download != null} ${words.second.isNotEmpty()} ${i != null} ${libraryCopy?.let(::key)}"
+        val said = "$label ${o?.version} $resume $favorite $played $state ${download != null} ${words.second.isNotEmpty()} ${i != null} ${libraryCopy?.let(::key)}"
         if (said == saidButtons) return
         saidButtons = said
         val focused = (0 until buttons.childCount).firstOrNull { buttons.getChildAt(it).hasFocus() }?.let { buttons.getChildAt(it).tag }
@@ -644,7 +646,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         }
         episodeNote.visibility = View.GONE
         val have = HashMap<Int, ServerItem>()
-        for (copy in copies) for (one in episodes[key(copy)].orEmpty()) if (one.seasonNumber == s) one.episodeNumber?.let { have.putIfAbsent(it, ServerItem(copy.serverId, one)) }
+        for (copy in copies) for (one in episodes[key(copy)].orEmpty()) if ((one.seasonNumber ?: 1) == s) one.episodeNumber?.let { have.putIfAbsent(it, ServerItem(copy.serverId, one)) }
         // A server that did not answer is not a missing episode.
         val sure = episodesKnown && copies.isNotEmpty() && copies.all { episodes[key(it)] != null }
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT).format(Date())
@@ -693,7 +695,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         }
         val names = GROUPS.filter { g -> list.any { PlayerRules.resolutionGroup(it.source) == g } }
         val shown = group?.takeIf { it in names } ?: o?.let { PlayerRules.resolutionGroup(it.source) }
-        val drawn = "$loading $empty $target ${o?.let(::key)} $shown $open\n${list.joinToString("\n") { key(it) }}"
+        val drawn = "$loading $empty $target ${o?.version} $shown $open\n${list.joinToString("\n") { it.version.toString() }}"
         if (drawn == drawnSources) return
         drawnSources = drawn
         val caption = if (series) target else if (isEpisode) PlayerRules.episodeCode(item!!) else null
@@ -715,7 +717,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             for (v in listOf(sources, moreLine, facts)) v.visibility = View.GONE
         } else {
             for (g in names) groups.addView(Chip(app, "$g · ${list.count { PlayerRules.resolutionGroup(it.source) == g }}", g == shown) { group = g; showSources() }.apply { tag = g }, linear(end = 12))
-            for (one in list) if (PlayerRules.resolutionGroup(one.source) == shown) sources.line.addView(sourceCard(one, key(one) == key(o)).apply { tag = key(one) }, linear(440, 220, end = 24))
+            for (one in list) if (PlayerRules.resolutionGroup(one.source) == shown) sources.line.addView(sourceCard(one, one.version == o.version).apply { tag = one.version }, linear(440, 220, end = 24))
             moreLine.addView(PillButton(app, if (open) "收起媒体信息" else "展开媒体信息", if (open) Icon.EXPAND_LESS else Icon.EXPAND_MORE) { open = !open; showSources() }.apply { tag = "more" })
             sources.visibility = View.VISIBLE
             moreLine.visibility = View.VISIBLE
@@ -748,7 +750,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             }, linear(FILL, top = 12))
         }, FILL, FILL)
         paint = { focused -> background = Tv.round(if (focused) 0x40FFFFFF else 0x12FFFFFF, 16f, if (on) 2 else 1, if (on) 0xB3FFFFFF.toInt() else 0x1FFFFFFF) }
-        onOpen = { if (on) play(o) else { chosen = key(o); showSources(); showButtons() } }
+        onOpen = { if (on) play(o) else { chosen = o.version; showSources(); showButtons() } }
         onPlay = { play(o) }
         onMenu = {
             stage.menu(o.serverName, listOf(MenuItem("播放这个版本", Icon.PLAY_ARROW) { play(o) }, MenuItem("从头播放", Icon.REPLAY) { play(o, fromStart = true) }),

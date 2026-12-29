@@ -95,7 +95,7 @@ internal static class PlayerRules
     /// <summary>1:02:03 or 02:03.</summary>
     public static string Clock(double seconds)
     {
-        if (double.IsNaN(seconds) || seconds < 0) seconds = 0;
+        if (!double.IsFinite(seconds) || seconds < 0 || seconds >= TimeSpan.MaxValue.TotalSeconds) return "00:00";
         var t = TimeSpan.FromSeconds(seconds);
         return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes:00}:{t.Seconds:00}";
     }
@@ -123,24 +123,40 @@ internal static class PlayerRules
     }.Where(s => s.Length > 0));
 
     /// <summary>One card a series in 继续观看: its newest.</summary>
-    public static IReadOnlyList<MediaItem> OncePerTitle(IEnumerable<MediaItem> items) => Once(items, i => i);
+    public static IReadOnlyList<MediaItem> OncePerTitle(IEnumerable<MediaItem> items) =>
+        items.DistinctBy(item => TitleKey(null, item)).ToList();
 
-    public static IReadOnlyList<ServerItem> OncePerTitle(IEnumerable<ServerItem> items) => Once(items, i => i.Item);
+    public static IReadOnlyList<ServerItem> OncePerTitle(IEnumerable<ServerItem> items, int limit = int.MaxValue) =>
+        items.DistinctBy(i => TitleKey(i.ServerId, i.Item)).Take(limit).ToList();
 
-    private static List<T> Once<T>(IEnumerable<T> items, Func<T, MediaItem> of)
+    // A series ID is local to a server. Episodes without either series field
+    // are distinct items, not a single nameless series.
+    private static (ItemKind, string?, string, string, int?) TitleKey(string? server, MediaItem item)
     {
-        var seen = new HashSet<string>();
-        return items.Where(x => of(x) is var i && seen.Add(i.Kind == ItemKind.Episode ? "ep:" + (i.SeriesName ?? i.SeriesId) : i.TmdbId is { } t ? $"{i.Kind}:{t}" : $"{i.Kind}:{i.Name}:{i.Year}")).ToList();
+        if (item.Kind == ItemKind.Episode)
+        {
+            if (!string.IsNullOrWhiteSpace(item.SeriesName)) return (item.Kind, null, "name", item.SeriesName, null);
+            if (!string.IsNullOrWhiteSpace(item.SeriesId)) return (item.Kind, server, "series", item.SeriesId, null);
+        }
+        else
+        {
+            if (!string.IsNullOrWhiteSpace(item.TmdbId)) return (item.Kind, null, "tmdb", item.TmdbId, null);
+            if (!string.IsNullOrWhiteSpace(item.Name)) return (item.Kind, null, "name", item.Name, item.Year);
+        }
+        return (item.Kind, server, "item", item.Id, null);
     }
 
     /// <summary>Where a series goes on: the last episode begun, or the one after the last one finished. Null when nothing was watched.</summary>
     public static MediaItem? StartEpisode(IReadOnlyList<MediaItem> episodes)
     {
-        var last = episodes.Where(e => e is { SeasonNumber: > 0, EpisodeNumber: not null } && e.UserData is { } d && (d.Played || d.PositionMs > 0))
-            // By when it was watched where the server says so, else by how far along the series it is.
-            .OrderByDescending(e => e.UserData!.LastPlayedMs ?? 0).ThenByDescending(e => e.SeasonNumber!.Value * 10000 + e.EpisodeNumber!.Value).FirstOrDefault();
-        if (last is null || last.UserData!.Played == false) return last;
-        return Neighbour(episodes, last.Id, 1) ?? last;
+        static (int Season, int Episode) Number(MediaItem e) => (e.SeasonNumber ?? 1, e.EpisodeNumber!.Value);
+        var regular = episodes.Where(e => (e.SeasonNumber ?? 1) > 0 && e.EpisodeNumber is not null);
+        var last = regular.Where(e => e.UserData is { } d && (d.Played || d.PositionMs > 0))
+            .MaxBy(e => (e.UserData!.LastPlayedMs ?? 0, Number(e)));
+        if (last?.UserData?.Played != true) return last;
+        // Copies from multiple servers can share an episode number or reuse a local ID.
+        var current = Number(last);
+        return regular.Where(e => Number(e).CompareTo(current) > 0).MinBy(Number) ?? last;
     }
 
     /// <summary>TMDB's episodes of a season and the server's own on top (aired ahead, or not on TMDB yet).</summary>
@@ -148,7 +164,7 @@ internal static class PlayerRules
     {
         var all = new SortedDictionary<int, TmdbEpisode>();
         foreach (var e in listed.Where(e => e.Season == season)) all[e.Number] = e;
-        foreach (var item in library.Where(i => i.SeasonNumber == season && i.EpisodeNumber is not null))
+        foreach (var item in library.Where(i => (i.SeasonNumber ?? 1) == season && i.EpisodeNumber is not null))
             all.TryAdd(item.EpisodeNumber!.Value, new TmdbEpisode(season, item.EpisodeNumber!.Value, item.Name, item.Overview ?? "", null, null,
                 item.RuntimeMs is { } ms ? (int)(ms / 60000) : null));
         return all.Values.ToList();
@@ -159,40 +175,48 @@ internal static class PlayerRules
     {
         var all = new Dictionary<int, string>();
         foreach (var s in listed) all.TryAdd(s.Number, s.Name.Length > 0 ? s.Name : SeasonLabel(s.Number));
-        foreach (var n in library.Select(e => e.SeasonNumber).OfType<int>()) all.TryAdd(n, SeasonLabel(n));
+        foreach (var n in library.Select(e => e.SeasonNumber ?? 1).Distinct()) all.TryAdd(n, SeasonLabel(n));
         return all.OrderBy(s => s.Key == 0 ? int.MaxValue : s.Key).Select(s => (s.Key, s.Value)).ToList();
     }
 
     /// <summary>
     /// 资源排序 (lib/data/aggregate/sources.dart): the server this title was last watched on, then by <paramref name="order"/>.
     /// 画质: resolution, line speed, bitrate, with the server being browsed first; 速度: line speed first; 指定服务器: that one first.
-    /// Lines within 80 ms are equally fast.
+    /// Lines within 80 ms of the fastest remaining measurement share a band.
     /// </summary>
     public static IReadOnlyList<PlayerSource> Rank(IEnumerable<PlayerSource> options, string? home, SourceOrder order = SourceOrder.Quality,
         string? pinned = null, string? remembered = null, Func<string, int?>? latency = null)
     {
+        if (!Enum.IsDefined(order)) throw new ArgumentOutOfRangeException(nameof(order), order, "未知的资源排序方式");
         var first = remembered ?? (order == SourceOrder.Quality ? home : null);
-        int Is(PlayerSource o, string? server) => server is not null && o.ServerId == server ? 1 : 0;
-        int Size(PlayerSource o) => Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 };
-        int Compare(PlayerSource a, PlayerSource b)
+        // Match native/core/src/sources.rs. Pairwise "within 80 ms" is not
+        // transitive, so network arrival order used to change the selected source.
+        var rows = options.DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id)).Select(o =>
         {
-            if (Is(b, first) - Is(a, first) is var p and not 0) return p;
-            if (order == SourceOrder.Server && Is(b, pinned) - Is(a, pinned) is var q and not 0) return q;
-            var late = (latency?.Invoke(a.ServerId) ?? 99_999) - (latency?.Invoke(b.ServerId) ?? 99_999);
-            if (Math.Abs(late) <= 80) late = 0;
-            var size = Size(b) - Size(a);
-            var by = order == SourceOrder.Speed ? late != 0 ? late : size : size != 0 ? size : late;
-            return by != 0 ? by : (b.Source.Bitrate ?? 0).CompareTo(a.Source.Bitrate ?? 0);
-        }
-        // 「As fast as」 is not transitive, which a library sort may not like: insertion always ends.
-        var list = new List<PlayerSource>();
-        foreach (var option in options.DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id)))
+            var quality = Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 };
+            var priority = (o.ServerId == first, order == SourceOrder.Server && o.ServerId == pinned, order == SourceOrder.Speed ? 0 : quality);
+            long ms = latency?.Invoke(o.ServerId) is >= 0 and int measured ? measured : long.MaxValue;
+            return (Source: o, Priority: priority, Ms: ms, Quality: quality);
+        }).ToArray();
+        rows.AsSpan().Sort(static (a, b) =>
+            b.Priority.CompareTo(a.Priority) is var order and not 0 ? order : a.Ms.CompareTo(b.Ms));
+        for (int start = 0, end; start < rows.Length; start = end)
         {
-            var at = list.Count;
-            while (at > 0 && Compare(option, list[at - 1]) < 0) at--;
-            list.Insert(at, option);
+            var anchor = rows[start];
+            end = start + 1;
+            while (end < rows.Length && rows[end].Priority == anchor.Priority && rows[end].Ms - anchor.Ms <= 80) end++;
+            rows.AsSpan(start, end - start).Sort(static (a, b) =>
+            {
+                if (b.Quality.CompareTo(a.Quality) is var size and not 0) return size;
+                var x = a.Source;
+                var y = b.Source;
+                if ((y.Source.Bitrate ?? 0).CompareTo(x.Source.Bitrate ?? 0) is var rate and not 0) return rate;
+                if (string.CompareOrdinal(x.ServerId, y.ServerId) is var server and not 0) return server;
+                if (string.CompareOrdinal(x.Item.Id, y.Item.Id) is var item and not 0) return item;
+                return string.CompareOrdinal(x.Source.Id, y.Source.Id);
+            });
         }
-        return list;
+        return Array.ConvertAll(rows, static row => row.Source);
     }
 
     /// <summary>「S1E3」.</summary>
@@ -346,7 +370,7 @@ internal sealed record ManualMark(long? IntroStartMs = null, long? IntroEndMs = 
     {
         var list = new List<SkipSegment>();
         if (IntroEndMs is { } end && end > 0 && end < durationMs)
-            list.Add(new SkipSegment(SegmentType.Intro, IntroStartMs is { } start && start < end ? start : 0, end, "manual", 1));
+            list.Add(new SkipSegment(SegmentType.Intro, IntroStartMs is { } start && start >= 0 && start < end ? start : 0, end, "manual", 1));
         if (CreditsFromEndMs is { } fromEnd && fromEnd > 0 && fromEnd < durationMs && (IntroEndMs is null || durationMs - fromEnd > IntroEndMs))
             list.Add(new SkipSegment(SegmentType.Credits, durationMs - fromEnd, durationMs, "manual", 1));
         return list;

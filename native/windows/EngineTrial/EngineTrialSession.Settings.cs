@@ -135,10 +135,25 @@ internal sealed partial class EngineTrialSession
     /// <summary>A title's versions in the order 设置 → 播放 asks for; <paramref name="home"/> is the server being browsed.</summary>
     public IReadOnlyList<PlayerSource> Ranked(IReadOnlyCollection<PlayerSource> options, string? home)
     {
+        // An empty or single-source list has no sorting decision. Return a
+        // snapshot as usual, without reading the store for preferences or RTTs.
+        if (options.Count <= 1) return options.ToArray();
         var o = Options;
-        var remembered = options.FirstOrDefault() is { } any && LastServers()[TitleKey(any.Item)] is JsonValue v && v.TryGetValue<string>(out var id)
-            && options.Any(x => x.ServerId == id) ? id : null;
         var known = options.Select(x => x.ServerId).Distinct().ToDictionary(s => s, Latency);
+        // Translated titles can differ by server. Conflicting preferences
+        // fall back to policy instead of letting network order decide.
+        var saved = LastServers();
+        string? remembered = null;
+        if (saved.Count != 0)
+        {
+            foreach (var option in options)
+            {
+                if (saved[TitleKey(option.Item)] is not JsonValue v || !v.TryGetValue<string>(out var id)
+                    || id is null || !known.ContainsKey(id)) continue;
+                if (remembered != null && remembered != id) { remembered = null; break; }
+                remembered = id;
+            }
+        }
         return PlayerRules.Rank(options, home, o.Order, o.PinnedServer, remembered, s => known[s]);
     }
 
@@ -181,6 +196,47 @@ internal sealed partial class EngineTrialSession
 
     /// <summary>Whether the server is asked when a title's versions are looked for.</summary>
     public void SetAggregate(string id, bool on) => Change(id, r => r with { Aggregate = on });
+
+    public async Task<(long Before, long After)> CompactIndex()
+    {
+        // Reserve all writer slots without waiting on a sync. Future syncs queue
+        // behind the maintenance operation, never behind the foreground DB lock.
+        var held = 0;
+        var started = Environment.TickCount64;
+        try
+        {
+            lock (_refreshing)
+            {
+                if (_refreshing.Count != 0) throw new FormException("正在同步索引，请等同步结束后再压缩");
+                while (held < IndexConcurrency && _indexSlots.Wait(0)) held++;
+                if (held != IndexConcurrency) throw new FormException("正在整理索引，请稍后再试");
+            }
+            return await Task.Run(() =>
+            {
+                long Bytes() => new FileInfo(_storePath).Length + (new FileInfo(_storePath + "-wal") is { Exists: true } wal ? wal.Length : 0);
+                var before = Bytes();
+                var drive = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(_storePath))!);
+                var required = checked(2 * before + 64L * 1024 * 1024);
+                if (drive.AvailableFreeSpace < required)
+                    throw new FormException($"空间不足，压缩前请留出至少 {PlayerRules.FileSize(required)} 可用空间");
+                var rows = _store.CompactIndex();
+                var after = Bytes();
+                AppLog.Write($"operation=compact_index outcome=ok rows={rows} beforeBytes={before} afterBytes={after} elapsedMs={Environment.TickCount64 - started}");
+                return (before, after);
+            });
+        }
+        catch (EngineException.Storage e)
+        {
+            AppLog.Write($"operation=compact_index outcome=failed errorCode=Storage elapsedMs={Environment.TickCount64 - started}");
+            throw new FormException(e.Message.Contains("locked", StringComparison.OrdinalIgnoreCase) || e.Message.Contains("正在使用")
+                ? "数据库正在使用，请等播放和后台任务结束后重试"
+                : "数据库压缩未完成，请检查磁盘空间和写入权限");
+        }
+        finally
+        {
+            if (held > 0) _indexSlots.Release(held);
+        }
+    }
 
     /// <summary>Off drops the server's local index; on reads the whole library again.</summary>
     public async Task SetIndexed(string id, bool on)

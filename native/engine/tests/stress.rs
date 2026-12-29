@@ -188,9 +188,15 @@ async fn store_survives_parallel_writers_and_readers() {
 
 #[tokio::test]
 async fn rebinding_during_a_sync_discards_its_result() {
+    let old = viora_engine::store::account_scope(
+        "srv".into(),
+        ServerKind::Jellyfin,
+        "me".into(),
+        Some("u".into()),
+    );
     let store = Store::in_memory().unwrap();
     store
-        .bind_index_accounts(HashMap::from([("srv".into(), "old".into())]))
+        .bind_index_accounts(HashMap::from([("srv".into(), old.clone())]))
         .unwrap();
     let rebind = store.clone();
     let (base, _) = serve(Box::new(move |seen| {
@@ -213,10 +219,9 @@ async fn rebinding_during_a_sync_discards_its_result() {
     }));
     let account = ServerAccount::new(ServerKind::Jellyfin, base, "me".into(), identity()).unwrap();
     account.restore("u".into(), "tok".into()).await.unwrap();
-    let r =
-        viora_engine::index::sync_index(store.clone(), account, "srv".into(), "old".into(), false)
-            .await
-            .unwrap();
+    let r = viora_engine::index::sync_index(store.clone(), account, "srv".into(), old, false)
+        .await
+        .unwrap();
     assert!(!r.written);
     assert_eq!(store.index_count("srv".into()).unwrap(), 0);
 }

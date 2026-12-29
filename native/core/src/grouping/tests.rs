@@ -88,7 +88,7 @@ fn benchmark_grouping() {
             })
             .collect();
         assert_eq!(group_by_alias(&rows, true), group_titles(&rows).unwrap());
-        let mut samples = [[0u128; 11]; 2];
+        let mut samples = [Vec::with_capacity(11), Vec::with_capacity(11)];
         for round in 0..11 {
             for variant in [round % 2, 1 - round % 2] {
                 let now = Instant::now();
@@ -97,7 +97,7 @@ fn benchmark_grouping() {
                 } else {
                     black_box(group_titles(&rows).unwrap());
                 }
-                samples[variant][round] = now.elapsed().as_nanos();
+                samples[variant].push(now.elapsed().as_nanos());
             }
         }
         for results in &mut samples {
@@ -112,5 +112,56 @@ fn benchmark_grouping() {
             old[10],
             new[10]
         );
+    }
+}
+
+// Scan accepted copies in arrival order, independent of the production index.
+// A missing TMDB can bridge aliases on *different* copies of the same group.
+#[test]
+fn mixed_alias_results_match_an_ordered_scan_in_both_duplicate_modes() {
+    let values = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let mut seed = 7123_u32;
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as usize >> 10) % n
+    };
+    for _ in 0..500 {
+        let rows: Vec<_> = (0..30)
+            .map(|_| Title {
+                scope: values[pick(4)],
+                item: values[pick(8)],
+                kind: [Kind::Movie, Kind::Series][pick(2)],
+                normalized: values[pick(4)],
+                year: [None, Some(2020), Some(2022)][pick(3)],
+                ids: std::array::from_fn(|_| values.get(pick(13)).copied()),
+            })
+            .collect();
+        for local in [false, true] {
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut accepted = Vec::<(usize, usize)>::new();
+            for (i, row) in rows.iter().enumerate() {
+                let g = row
+                    .keys()
+                    .find_map(|key| {
+                        accepted.iter().find_map(|&(j, g)| {
+                            (rows[j].keys().any(|k| k == key)
+                                && groups[g].iter().any(|&x| row.matches(&rows[x])))
+                            .then_some(g)
+                        })
+                    })
+                    .unwrap_or(groups.len());
+                if accepted.iter().any(|&(j, old)| {
+                    (!local || g == old) && (row.scope, row.item) == (rows[j].scope, rows[j].item)
+                }) {
+                    continue;
+                }
+                if g == groups.len() {
+                    groups.push(Vec::new());
+                }
+                groups[g].push(i);
+                accepted.push((i, g));
+            }
+            assert_eq!(group(&rows, local), groups);
+        }
     }
 }

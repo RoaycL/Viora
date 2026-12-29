@@ -300,7 +300,9 @@ where
     }
     let key = cache_key(config, lookup, account, source_id);
     if let Some((fetched, candidates)) = cache_read(store, &key)? {
-        if let Some(segments) = rules::cached_segments(now_ms() - fetched, &candidates, duration) {
+        if let Some(segments) =
+            rules::cached_segments(now_ms().saturating_sub(fetched), &candidates, duration)
+        {
             return Ok(SegmentResult {
                 segments: segments.into_iter().map(skip_segment).collect(),
                 failures: Vec::new(),
@@ -396,49 +398,27 @@ where
             })
         })
         .collect();
-    let empty_reply: Vec<Candidate> = Vec::new();
-    let slices: Vec<Option<&[Candidate]>> = replies
+    let slices: Vec<_> = replies
         .iter()
-        .map(|r| Some(r.as_deref().unwrap_or(&empty_reply)))
+        .map(|r| Some(r.as_deref().unwrap_or_default()))
         .collect();
-    let chosen = chosen_candidates(&ids, &slices, duration);
+    let (_, winners) = rules::select_candidates(&ids, &slices, duration);
     if failures.is_empty() {
-        // Best effort: storage trouble never costs the result.
-        let _ = cache_write(store, &key, &chosen);
+        if let Err(e) = cache_write(store, &key, winners.iter().map(|(candidate, _)| *candidate)) {
+            crate::log::emit(
+                crate::log::Level::Warn,
+                &format!(
+                    "operation=segments stage=store outcome=failed errorCode={}",
+                    e.code()
+                ),
+            );
+        }
     }
-    let segments = chosen
-        .iter()
-        .filter_map(|c| rules::validate(c, duration))
-        .map(skip_segment)
-        .collect();
     Ok(SegmentResult {
-        segments,
+        segments: winners.into_iter().map(|(_, s)| skip_segment(s)).collect(),
         failures,
         ..empty
     })
-}
-
-/// The winning raw candidates (null ends, unpenalized confidence), which is
-/// what the cache keeps; `rules::select` gives the same set validated.
-fn chosen_candidates(
-    ids: &[&str],
-    replies: &[Option<&[Candidate]>],
-    duration: i64,
-) -> Vec<Candidate> {
-    let selection = rules::select(ids, replies, duration);
-    let mut out = Vec::new();
-    for segment in &selection.segments {
-        let found = replies.iter().flatten().flat_map(|r| r.iter()).find(|c| {
-            c.provider == segment.provider
-                && c.kind == segment.kind
-                && c.start_ms == segment.start_ms
-                && c.end_ms.unwrap_or(duration) == segment.end_ms
-        });
-        if let Some(c) = found {
-            out.push(c.clone());
-        }
-    }
-    out
 }
 
 fn skip_segment(s: rules::Segment) -> SkipSegment {
@@ -913,9 +893,12 @@ fn cache_read(store: &Store, key: &str) -> Result<Option<(i64, Vec<Candidate>)>,
     Ok(Some((fetched, out)))
 }
 
-fn cache_write(store: &Store, key: &str, candidates: &[Candidate]) -> Result<(), Error> {
+fn cache_write<'a>(
+    store: &Store,
+    key: &str,
+    candidates: impl Iterator<Item = &'a Candidate>,
+) -> Result<(), Error> {
     let rows: Vec<Value> = candidates
-        .iter()
         .map(|c| {
             json!({
                 "kind": kind_key(c.kind), "start_ms": c.start_ms, "end_ms": c.end_ms,

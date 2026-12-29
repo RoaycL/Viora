@@ -77,8 +77,8 @@ fn checked_page(
     limit: i32,
     max_rows: i32,
 ) -> Result<Option<i32>, ResolveError> {
-    let limit = limit.clamp(1, MAX_PAGE_LIMIT);
-    if !(0..=max_rows).contains(&reported_total)
+    if !(1..=MAX_PAGE_LIMIT).contains(&limit)
+        || !(0..=max_rows).contains(&reported_total)
         || !(0..=reported_total).contains(&offset)
         || !(0..=limit).contains(&count)
         || (if offset == 0 {
@@ -136,7 +136,12 @@ mod tests {
             next_page_sized(200, 0, -1, 2500, 1001, 1000),
             Err(ResolveError::InvalidResponse)
         );
-        // A limit above the cap is clamped, so 5000 rows in one page stay refused.
+        for bad in [i32::MIN, -1, 0, MAX_PAGE_LIMIT + 1] {
+            assert_eq!(
+                next_page_sized(200, 0, -1, 1, 1, bad),
+                Err(ResolveError::InvalidResponse)
+            );
+        }
         assert_eq!(
             next_page_sized(200, 0, -1, 9000, 5000, 5000),
             Err(ResolveError::InvalidResponse)

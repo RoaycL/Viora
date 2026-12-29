@@ -4,6 +4,8 @@ import android.util.Log
 import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.LineProbe
@@ -95,7 +97,7 @@ internal fun EngineBrowser.visibleServers(): List<ServerRecord> = store.servers(
 
 internal fun EngineBrowser.record(id: String): ServerRecord? = store.server(id)
 
-private fun EngineBrowser.change(id: String, change: (ServerRecord) -> ServerRecord) {
+private fun EngineBrowser.change(id: String, change: (ServerRecord) -> ServerRecord) = synchronized(serverWrites) {
     val record = store.server(id) ?: return
     val next = change(record)
     store.saveServer(next)
@@ -131,17 +133,20 @@ internal fun EngineBrowser.count(id: String) {
 
 /** Uses this line from now on (null = the fastest). */
 internal suspend fun EngineBrowser.useLine(id: String, lineId: String?) {
-    change(id) { it.copy(activeLineId = lineId) }
-    val open = accountOf(id) != null
-    drop(id)
-    if (open) on(id)
+    val wasOpen = synchronized(serverWrites) {
+        change(id) { it.copy(activeLineId = lineId) }
+        (accountOf(id) != null).also { drop(id) }
+    }
+    if (wasOpen) on(id)
 }
 
 /** A new sign-in with the saved password. */
 internal suspend fun EngineBrowser.signInAgain(id: String) {
-    if (!hasPassword(id)) throw FormException("没有保存密码，请在「编辑」里填上再保存")
-    drop(id)
-    forgetSession(id)
+    synchronized(serverWrites) {
+        if (secrets.read(EngineBrowser.PW + id).isNullOrEmpty()) throw FormException("没有保存密码，请在「编辑」里填上再保存")
+        forgetSession(id)
+        drop(id)
+    }
     open(id) ?: throw FormException("登录失败：连不上这台服务器，或者用户名、密码不对")
 }
 
@@ -153,7 +158,7 @@ internal suspend fun EngineBrowser.syncAgain(id: String) {
 }
 
 /** Moves the card [by] places among the ones that show: a hidden server between two cards must not swallow the step. */
-internal fun EngineBrowser.move(id: String, by: Int) {
+internal fun EngineBrowser.move(id: String, by: Int) = synchronized(serverWrites) {
     val shown = visibleServers().map { it.id }
     val target = shown.getOrNull(shown.indexOf(id).takeIf { it >= 0 }?.plus(by) ?: return) ?: return
     val ids = store.servers().map { it.id }.toMutableList()
@@ -164,12 +169,29 @@ internal fun EngineBrowser.move(id: String, by: Int) {
     settings.touch()
 }
 
+// Call under serverWrites. Stage both credentials in one vault commit before
+// changing the server. Compensate a refused database write while still locked.
+private inline fun EngineBrowser.commitServer(id: String, password: String?, session: String?, save: () -> Unit) {
+    val updates = mapOf(EngineBrowser.PW + id to password, EngineBrowser.SESSION + id to session)
+    val prior = updates.keys.associateWith(secrets::read)
+    secrets.putAll(updates)
+    try {
+        save()
+    } catch (failure: Exception) {
+        try {
+            secrets.putAll(prior)
+        } catch (rollback: Exception) {
+            failure.addSuppressed(rollback)
+            AppLog.write("operation=server_write stage=vault_rollback outcome=failed errorCode=${rollback.javaClass.simpleName}")
+        }
+        throw failure
+    }
+}
+
 /** Forgets a server: its sign-in, password and index. Nothing changes on the server. */
-internal fun EngineBrowser.removeServer(id: String) {
+internal fun EngineBrowser.removeServer(id: String) = synchronized(serverWrites) {
+    commitServer(id, null, null) { store.removeServer(id) }
     drop(id)
-    keepPassword(id, null)
-    forgetSession(id)
-    store.removeServer(id)
     offline -= id
     settings.touch()
     if (store.setting(EngineBrowser.LAST_SERVER) == id) store.setSetting(EngineBrowser.LAST_SERVER, store.servers().firstOrNull()?.id)
@@ -188,7 +210,7 @@ internal suspend fun EngineBrowser.setIndexed(id: String, on: Boolean) {
     }
 }
 
-internal fun EngineBrowser.setLineProxied(id: String, lineId: String, on: Boolean) {
+internal fun EngineBrowser.setLineProxied(id: String, lineId: String, on: Boolean) = synchronized(serverWrites) {
     change(id) { r -> r.copy(lines = r.lines.map { if (it.id == lineId) it.copy(proxied = on, latencyMs = null) else it }) }
     drop(id)
 }
@@ -196,15 +218,24 @@ internal fun EngineBrowser.setLineProxied(id: String, lineId: String, on: Boolea
 // ---- 添加 / 编辑 ----
 
 internal fun EngineBrowser.draft(id: String?): ServerDraft {
-    val r = id?.let(store::server) ?: return ServerDraft(null, ServerKind.EMBY, "", listOf("" to ""), false, "", "", "", false, false)
+    val r = id?.let(store::server) ?: return ServerDraft(id, ServerKind.EMBY, "", listOf("" to ""), false, "", "", "", false, false)
     return ServerDraft(r.id, r.kind, r.name, r.lines.map { it.name to ServerDraft.withoutScheme(it.url) },
         r.lines.firstOrNull()?.url?.startsWith("https://", true) == true, r.username, passwordOf(r.id), r.userAgent.orEmpty(),
         r.lines.any { it.proxied }, r.adult)
 }
 
+// Background probes, index counts and recent access are not configuration changes.
+private fun ServerRecord.configuration() = copy(
+    lines = lines.map { it.copy(latencyMs = null) }, lastAccessMs = null, movieCount = null, seriesCount = null,
+)
+
 /** Measures the lines, signs in and saves. Nothing is saved when that fails. */
 internal suspend fun EngineBrowser.saveServer(draft: ServerDraft): ServerRecord {
-    val before = draft.id?.let(store::server)
+    val (before, oldPassword, oldSession) = synchronized(serverWrites) {
+        val old = draft.id?.let { store.server(it) ?: throw FormException("这台服务器已删除，请返回资源库") }
+        if (old != null && old.kind != draft.kind) throw FormException("服务器类型已变更，请重新打开编辑页")
+        Triple(old, old?.let { secrets.read(EngineBrowser.PW + it.id) }, old?.let { savedSession(it.id, strict = true) })
+    }
     val lines = draft.parse(before?.lines.orEmpty())
     val user = draft.username.trim()
     if (draft.proxied && settings.proxyBase.isEmpty() && lines.any { hostOf(it.url)?.let(::isLanHost) != true }) {
@@ -220,38 +251,45 @@ internal suspend fun EngineBrowser.saveServer(draft: ServerDraft): ServerRecord 
     record = record.copy(lines = probed)
 
     val account = ServerAccount(record.kind, saved(record).address, user, identityFor(record))
-    val userId = try {
-        // Only an existing line of this account can continue a saved sign-in.
+    try {
         val selected = bestLine(record)
-        val same = before?.takeIf { old ->
-            old.username == user && old.lines.any { it.id == selected?.id && it.proxied == selected.proxied } &&
-                passwordOf(old.id) == draft.password
-        }?.let { savedSession(it.id) }
-        val works = same != null && try {
+        val same = oldSession?.takeIf {
+            before != null && before.username == user && oldPassword.orEmpty() == draft.password &&
+                before.lines.any { it.id == selected?.id && it.proxied == selected.proxied }
+        }
+        val restored = same != null && try {
             account.restore(same.first, same.second)
             account.libraries()
             true
         } catch (_: EngineException.AuthRejected) {
             false
         }
-        val id = if (works) same!!.first else account.login(draft.password).let { fresh ->
-            secrets.put(EngineBrowser.SESSION + record.id, JSONObject().put("userId", fresh.userId).put("token", fresh.token).toString())
-            fresh.userId
-        }
+        val (userId, token) = if (restored) checkNotNull(same) else account.login(draft.password).let { it.userId to it.token }
         if (record.name.isEmpty()) quietly { record = record.copy(name = account.publicInfo().serverName) }
-        id
+        val context = currentCoroutineContext()
+        synchronized(serverWrites) {
+            context.ensureActive()
+            if (before != null) {
+                val current = store.server(record.id)
+                if (current == null || current.configuration() != before.configuration() ||
+                    secrets.read(EngineBrowser.PW + record.id) != oldPassword || savedSession(record.id, strict = true) != oldSession) {
+                    AppLog.write("operation=server_edit stage=commit outcome=discarded reason=${if (current == null) "removed" else "changed"}")
+                    throw FormException("保存期间服务器已删除或已变更，请返回资源库重新选择")
+                }
+                record = record.copy(movieCount = current.movieCount, seriesCount = current.seriesCount)
+            }
+            record = record.copy(userId = userId)
+            val session = JSONObject().put("userId", userId).put("token", token).toString()
+            commitServer(record.id, draft.password, session) { store.saveServer(record) }
+            offline -= record.id
+            take(record.id, account, userId)
+        }
     } catch (failure: Throwable) {
-        account.close()
+        if (account !== accountOf(record.id)) account.close()
         throw failure
     }
-    store.saveServer(record.copy(userId = userId))
-    // An empty password is a real one for some servers; the vault can't hold it, so the sign-in alone stays.
-    keepPassword(record.id, draft.password)
-    offline -= record.id
-    indexed -= record.id
     settings.touch()
-    take(record.id, account, userId)
-    return checkNotNull(store.server(record.id))
+    return record
 }
 
 // ---- a server's own page ----

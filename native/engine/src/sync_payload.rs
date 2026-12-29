@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::error::EngineError as Error;
 use crate::models::ServerKind;
-use crate::store::{ServerLine, ServerRecord, Store};
+use crate::store::{storage, ServerLine, ServerRecord, Store};
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct ServerCredential {
@@ -41,8 +41,14 @@ pub fn sync_servers_payload(
     store: Arc<Store>,
     passwords: HashMap<String, String>,
 ) -> Result<String, Error> {
-    let servers: Vec<Value> = store
-        .servers()?
+    Ok(server_values(&store.conn(), passwords)?.to_string())
+}
+
+pub(crate) fn server_values(
+    db: &rusqlite::Connection,
+    passwords: HashMap<String, String>,
+) -> Result<Value, Error> {
+    let servers: Vec<Value> = Store::read_servers(db)?
         .into_iter()
         .map(|s| {
             json!({
@@ -57,7 +63,7 @@ pub fn sync_servers_payload(
             })
         })
         .collect();
-    Ok(Value::Array(servers).to_string())
+    Ok(Value::Array(servers))
 }
 
 /// Merges a received `servers` JSON array into the Store. A server is the
@@ -80,6 +86,27 @@ pub fn sync_merge_servers(
             ))
         }
     };
+    let mut db = store.conn();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let merge = merge_servers(&tx, &incoming, passwords, replace)?;
+    tx.commit().map_err(storage)?;
+    drop(db);
+    if merge.removed > 0 {
+        store.trim_index_wal(None);
+    }
+    Ok(merge)
+}
+
+// Server replacement and all following settings must commit as one unit.
+// A bad section must never remove servers, indexes or pending playback stops.
+pub(crate) fn merge_servers(
+    tx: &rusqlite::Transaction<'_>,
+    incoming: &[Value],
+    passwords: HashMap<String, String>,
+    replace: bool,
+) -> Result<ServerMerge, Error> {
     let mut merge = ServerMerge {
         added: 0,
         updated: 0,
@@ -93,14 +120,41 @@ pub fn sync_merge_servers(
     if incoming.is_empty() && !replace {
         return Ok(merge);
     }
-    let mut list = store.servers()?;
+    let mut list = Store::read_servers(tx)?;
     let mut kept = HashSet::new();
-    for raw in incoming.iter().filter(|r| r.is_object()) {
+    for (n, raw) in incoming.iter().enumerate() {
         let lines = parse_lines(raw);
+        if replace
+            && (lines.is_empty()
+                || lines.iter().any(|l| crate::net::base_url(&l.url).is_err())
+                || raw["lines"]
+                    .as_array()
+                    .is_none_or(|l| l.len() != lines.len()))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "servers[{n}].lines 必须包含有效线路，未替换本机服务器"
+            )));
+        }
         if lines.is_empty() {
             continue;
         }
+        // Older payloads can omit type (Emby) or have no username (Plex).
+        // Coercing an explicit unknown identity would remove a different account.
         let kind = ServerKind::from_key(raw["type"].as_str().unwrap_or_default());
+        if replace
+            && raw
+                .get("type")
+                .is_some_and(|v| v.as_str() != Some(kind.key()))
+        {
+            return Err(Error::InvalidArgument(format!(
+                "servers[{n}].type 必须是 emby、jellyfin、plex 或 fnos，未替换本机服务器"
+            )));
+        }
+        if replace && raw.get("username").is_some_and(|v| !v.is_string()) {
+            return Err(Error::InvalidArgument(format!(
+                "servers[{n}].username 必须是字符串，未替换本机服务器"
+            )));
+        }
         let text = |k: &str| raw[k].as_str().unwrap_or_default().trim().to_owned();
         let (username, name) = (text("username"), text("name"));
         let incoming_password = raw["password"].as_str().unwrap_or_default().to_owned();
@@ -193,18 +247,18 @@ pub fn sync_merge_servers(
     }
     if replace {
         for gone in list.iter().filter(|s| !kept.contains(&s.id)) {
-            store.remove_server(gone.id.clone())?;
+            Store::delete_server(tx, &gone.id)?;
             merge.removed_ids.push(gone.id.clone());
         }
         merge.removed = merge.removed_ids.len() as u32;
-        list.retain(|s| kept.contains(&s.id));
     }
+    // Existing rows retain their positions. Inserts append in input order.
+    let changed: HashSet<_> = merge.changed_ids.iter().collect();
     for server in &list {
-        if merge.changed_ids.contains(&server.id) {
-            store.save_server(server.clone())?;
+        if changed.contains(&server.id) {
+            Store::insert_server(tx, server, true).map_err(storage)?;
         }
     }
-    store.reorder_servers(list.iter().map(|s| s.id.clone()).collect())?;
     let mut parts = vec![];
     for (n, what) in [
         (merge.added, "新增"),

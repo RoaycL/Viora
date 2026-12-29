@@ -254,6 +254,17 @@ struct Inner {
     speed_limit: u32,
 }
 
+impl Inner {
+    fn update_progress(&self, entries: &mut [DownloadEntry]) {
+        if let Some(a) = self.active.as_ref().filter(|a| a.cancel.is_some()) {
+            if let Some(e) = entries.iter_mut().find(|e| e.id == a.id) {
+                e.received = a.received;
+                e.total = a.total;
+            }
+        }
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct Downloads {
     store: Arc<Store>,
@@ -311,6 +322,43 @@ impl Downloads {
             .map_err(storage)?;
         let rows = stmt.query_map([], Self::row).map_err(storage)?;
         rows.collect::<Result<_, _>>().map_err(storage)
+    }
+
+    /// Both native and migrated rows use account/item/source as the primary key.
+    /// '/' is immediately followed by '0' in SQLite BINARY order. Restrict the
+    /// query to that prefix, then check the fields (IDs may themselves contain '/').
+    fn copies(&self, server: &str, account: &str, item: &str) -> Result<Vec<DownloadEntry>, Error> {
+        let inner = self.lock();
+        let db = self.store.conn();
+        let mut stmt = db.prepare(
+            "SELECT * FROM downloads WHERE id >= ?1 AND id < ?2 AND server_id = ?3 AND account = ?4
+             AND json_extract(item, '$.id') = ?5 ORDER BY added_ms, id",
+        ).map_err(storage)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    format!("{account}/{item}/"),
+                    format!("{account}/{item}0"),
+                    server,
+                    account,
+                    item
+                ],
+                Self::row,
+            )
+            .map_err(storage)?;
+        let mut copies = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
+        inner.update_progress(&mut copies);
+        Ok(copies)
+    }
+
+    fn log_failure(stage: &str, e: &Error) {
+        log::emit(
+            Level::Error,
+            &format!(
+                "operation=download stage={stage} outcome=failed errorCode={}",
+                e.code()
+            ),
+        );
     }
 
     fn get(&self, id: &str) -> Result<Option<DownloadEntry>, Error> {
@@ -378,10 +426,7 @@ impl Downloads {
     // after releasing the lock: listeners can reenter the queue immediately.
     fn pump(self: &Arc<Self>) {
         if let Err(e) = self.start_next() {
-            log::emit(
-                Level::Error,
-                &format!("operation=download stage=claim outcome=error {e}"),
-            );
+            Self::log_failure("claim", &e);
         }
         self.notify();
     }
@@ -438,22 +483,26 @@ impl Downloads {
                 // already have removed it and added another with the same id.
                 if active.cancel.is_none() {
                     None
-                } else if let Err(e) = result.and_then(|n| this.finish(&entry, n)) {
-                    let saved = this.save_active(&active, DownloadState::Failed, Some(&e));
-                    Some(match saved {
-                        Ok(()) => e,
-                        Err(db) => format!("{e} stage=save_error {db}"),
-                    })
+                } else if let Err((stage, message)) = result
+                    .map_err(|e| ("transfer", e))
+                    .and_then(|n| this.finish(&entry, n).map_err(|e| ("publish", e)))
+                {
+                    // Keep the user-facing reason on the row, out of the host log.
+                    let saved = this.save_active(&active, DownloadState::Failed, Some(&message));
+                    Some((stage, saved.err()))
                 } else {
                     inner.requests.remove(&entry.id);
                     None
                 }
             };
-            if let Some(e) = error {
+            if let Some((stage, save_error)) = error {
+                if let Some(db) = save_error {
+                    Self::log_failure("save_error", &db);
+                }
                 log::emit(
                     Level::Warn,
                     &format!(
-                        "operation=download stage=transfer elapsedMs={} outcome=error {e}",
+                        "operation=download stage={stage} elapsedMs={} outcome=failed",
                         started.elapsed().as_millis()
                     ),
                 );
@@ -599,10 +648,7 @@ impl Downloads {
             if let Some(a) = inner.active.as_mut() {
                 if let Err(e) = self.stop_active(a, DownloadState::Queued) {
                     drop(inner);
-                    log::emit(
-                        Level::Error,
-                        &format!("operation=download stage=hold outcome=error {e}"),
-                    );
+                    Self::log_failure("hold", &e);
                     return;
                 }
             }
@@ -693,12 +739,7 @@ impl Downloads {
     pub fn entries(&self) -> Result<Vec<DownloadEntry>, Error> {
         let inner = self.lock();
         let mut all = self.all()?;
-        if let Some(a) = inner.active.as_ref().filter(|a| a.cancel.is_some()) {
-            if let Some(e) = all.iter_mut().find(|e| e.id == a.id) {
-                e.received = a.received;
-                e.total = a.total;
-            }
-        }
+        inner.update_progress(&mut all);
         Ok(all)
     }
 
@@ -812,10 +853,7 @@ impl Downloads {
             }
         };
         if let Err(e) = result {
-            log::emit(
-                Level::Error,
-                &format!("operation=download stage=pause outcome=error {e}"),
-            );
+            Self::log_failure("pause", &e);
         }
         self.notify();
     }
@@ -883,16 +921,17 @@ impl Downloads {
         account: String,
         source_id: Option<String>,
     ) -> Option<DownloadEntry> {
-        self.all().ok()?.into_iter().find(|e| {
-            e.server_id == server_id
-                && e.item.id == item_id
-                && e.account == account
-                && e.state == DownloadState::Done
-                && source_id.as_ref().is_none_or(|s| *s == e.source.id)
-                && e.received > 0
-                && e.total == Some(e.received)
-                && file_len(Path::new(&e.path)) == Ok(e.received)
-        })
+        self.copies(&server_id, &account, &item_id)
+            .inspect_err(|e| Self::log_failure("lookup", e))
+            .ok()?
+            .into_iter()
+            .find(|e| {
+                e.state == DownloadState::Done
+                    && source_id.as_ref().is_none_or(|s| *s == e.source.id)
+                    && e.received > 0
+                    && e.total == Some(e.received)
+                    && file_len(Path::new(&e.path)) == Ok(e.received)
+            })
     }
 
     /// Any state, this version first.
@@ -903,10 +942,10 @@ impl Downloads {
         account: String,
         source_id: Option<String>,
     ) -> Option<DownloadEntry> {
-        self.entries()
+        self.copies(&server_id, &account, &item_id)
+            .inspect_err(|e| Self::log_failure("lookup", e))
             .ok()?
             .into_iter()
-            .filter(|e| e.server_id == server_id && e.item.id == item_id && e.account == account)
             .min_by_key(|e| source_id.as_ref() != Some(&e.source.id))
     }
 
@@ -925,14 +964,16 @@ impl Downloads {
             .execute(
                 "UPDATE downloads SET position_ms = ?4, played = ?5, progress_ms = ?6
                  WHERE server_id = ?1 AND account = ?3 AND state = 'done'
-                 AND json_extract(item, '$.id') = ?2",
+                 AND id >= ?7 AND id < ?8 AND json_extract(item, '$.id') = ?2",
                 rusqlite::params![
                     server_id,
                     item_id,
                     account,
                     if played { 0 } else { position_ms.max(0) },
                     i64::from(played),
-                    now_ms()
+                    now_ms(),
+                    format!("{account}/{item_id}/"),
+                    format!("{account}/{item_id}0")
                 ],
             )
             .map_err(storage)?;
@@ -967,12 +1008,18 @@ impl Downloads {
             let inner = self.lock();
             inner.hold && inner.pause_while_playing
         };
-        holds
-            && self
-                .entries()
-                .unwrap_or_default()
-                .iter()
-                .any(|e| matches!(e.state, DownloadState::Queued | DownloadState::Downloading))
+        if !holds {
+            return false;
+        }
+        let waiting = self.store.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE state IN ('queued','downloading'))",
+            [],
+            |row| row.get(0),
+        );
+        waiting.unwrap_or_else(|e| {
+            Self::log_failure("waiting", &storage(e));
+            false
+        })
     }
 }
 

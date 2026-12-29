@@ -43,11 +43,11 @@ internal sealed partial class ShellWindow
             ("快进 / 快退步长", Playback, "快进 快退 秒"), ("关闭播放器后清除播放缓存", Playback, "缓存 磁盘"), ("立即清除播放缓存", Playback, "缓存 清理"),
             ("自动跳过片头 / 前情提要 / 片尾", Skipping, "跳过 片头 片尾 前情提要 下一集 skip"), ("第一集不自动跳过片头", Skipping, "第一集 片头"),
             ("片头片尾数据来源", Skipping, "TheIntroDB 手动标记 章节 Intro Skipper API Key"),
-            ("弹幕服务器", Network, "弹幕源 danmu_api 地址 token 弹弹play"), ("播放时显示弹幕", Danmaku, "弹幕开关"), ("弹幕数量上限", Danmaku, "密度 数量"),
+            ("弹幕源", Danmaku, "弹幕服务器 添加 danmu_api 地址 token 弹弹play"), ("播放时显示弹幕", Danmaku, "弹幕开关"), ("弹幕数量上限", Danmaku, "密度 数量"),
             ("弹幕字号 / 不透明度 / 显示区域 / 速度", Danmaku, "字号 透明度 区域 速度 大小"), ("顶部 / 底部弹幕、繁简转换、弹幕颜色", Danmaku, "繁简 颜色 固定弹幕"),
             ("弹幕屏蔽词", Danmaku, "屏蔽 关键词 剧透"),
             ("播放 UA", Servers, "User-Agent UA 客户端"), ("客户端名称 / 设备名称", Servers, "Emby Jellyfin 设备"), ("API 与图片请求也使用播放 UA", Servers, "UA"),
-            ("聚合搜索", Servers, "搜索 服务器"), ("本地索引", Servers, "索引 搜索 拼音"),
+            ("聚合搜索", Servers, "搜索 服务器"), ("本地索引", Servers, "索引 搜索 拼音"), ("压缩本地数据库", Servers, "索引 磁盘 空间 清理 SQLite VACUUM"),
             ("反向代理", Network, "代理 proxy emby-reverse-proxy-go 线路"), ("跟随 Windows 系统代理", Network, "系统代理 Clash VPN proxy"),
             ("TMDB API", Network, "TMDB API Key 元数据 推荐 中文标题"), ("评分", Network, "OMDb Trakt MDBList IMDb 烂番茄"),
             ("在线字幕", Network, "字幕 射手网 assrt OpenSubtitles 下载 token 账号"), ("片头片尾数据库", Network, "TheIntroDB 代理"),
@@ -116,6 +116,7 @@ internal sealed partial class ShellWindow
                 _entries.Add(tab);
                 items.Children.Add(tab);
             }
+            items.SizeChanged += (_, _) => RevealTab();
             _tabs.SizeChanged += (_, _) => RevealTab();
             Under(_tabs);
             _results = new ScrollViewer
@@ -227,10 +228,13 @@ internal sealed partial class ShellWindow
             var button = Bare(name);
             var label = Words(name, 20, bold: true);
             label.VerticalAlignment = VerticalAlignment.Center;
+            label.HorizontalAlignment = HorizontalAlignment.Center;
+            var glyph = PlayerIcons.Create(icon, 22, PlayerUi.Brush(0xFFFFFFFF));
+            glyph.HorizontalAlignment = HorizontalAlignment.Center;
             var line = new StackPanel
             {
                 Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center,
-                Children = { PlayerIcons.Create(icon, 22, PlayerUi.Brush(0xFFFFFFFF)), label },
+                Children = { glyph, label },
             };
             var marker = new Border { Height = 4, Width = 40, CornerRadius = new CornerRadius(2), Background = PlayerUi.Brush(Accent), VerticalAlignment = VerticalAlignment.Bottom };
             var face = new Border
@@ -239,6 +243,16 @@ internal sealed partial class ShellWindow
                 Child = new Grid { Children = { line, marker } },
             };
             button.Content = face;
+            // Keep the nine icons and their labels together at laptop widths.
+            // Very small windows still support drag and keyboard scrolling.
+            _tabs.SizeChanged += (_, e) =>
+            {
+                var compact = e.NewSize.Width < 1420;
+                line.Orientation = compact ? Orientation.Vertical : Orientation.Horizontal;
+                line.Spacing = compact ? 0 : 10;
+                face.Padding = compact ? new Thickness(8, 0, 8, 0) : new Thickness(16, 0, 16, 0);
+                line.Margin = new Thickness(0, 0, 0, compact ? 4 : 0);
+            };
             var active = false;
             void Paint()
             {
@@ -347,16 +361,16 @@ internal sealed partial class ShellWindow
         private void Put(string id, FrameworkElement view, double gap, params Control[] stops) =>
             _parts.Add(new Part(id, view, stops.Select((s, i) => ($"{i}", s)).ToArray(), gap));
 
-        private static TextBlock Heading(double size, string text)
+        private static FrameworkElement Heading(double size, string text, string? help = null)
         {
             var words = Words(text, size);
             words.FontWeight = new() { Weight = 600 };
             AutomationProperties.SetHeadingLevel(words, Microsoft.UI.Xaml.Automation.Peers.AutomationHeadingLevel.Level2);
-            return words;
+            return EngineForm.WithHelp(words, help);
         }
 
         /// <summary>A heading inside the category, with room above.</summary>
-        private void Subtitle(string text) => Put("sub:" + text, Heading(21, text), 36);
+        private void Subtitle(string text, string? help = null) => Put("sub:" + text, Heading(21, text, help), 36);
 
         private void Text(string id, string text, double gap = 16, double size = 18, uint color = PlayerUi.TextTertiary)
         {
@@ -365,7 +379,7 @@ internal sealed partial class ShellWindow
             Put(id, words, gap);
         }
 
-        private void Intro(string text) => Text("intro", text, 16, 20, PlayerUi.TextSecondary);
+        private void Intro(string text) => _parts[0] = _parts[0] with { View = Heading(24, Categories[_category].Name, text) };
 
         private void Toggle(string label, bool on, Action<bool> set, string? note = null, double gap = 12, string? id = null)
         {
@@ -398,7 +412,7 @@ internal sealed partial class ShellWindow
         /// <summary>A box that saves by itself, 0.8 s after the last key and when it is left.</summary>
         private EngineForm.Field Typed(string id, string label, string value, string hint, Action<string> save, string? helper = null)
         {
-            var field = new EngineForm.Field(label, value, hint, compact: true) { Helper = helper };
+            var field = new EngineForm.Field(label, value, hint, compact: true, help: helper);
             var kept = value;
             field.Changed = () =>
             {

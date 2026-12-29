@@ -97,33 +97,54 @@ pub struct UserData {
 pub struct MediaItem {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub original_title: Option<String>,
     pub kind: ItemKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub year: Option<i32>,
     pub genres: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub overview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tmdb_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub imdb_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tvdb_id: Option<String>,
     /// When it reached the library; for a series, when its newest episode did.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub added_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub community_rating: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub official_rating: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_image_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backdrop_image_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub user_data: Option<UserData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub series_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub series_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub season_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub season_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub episode_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub child_count: Option<i32>,
     /// When it came out (midnight UTC of that day).
     #[uniffi(default = None)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub premiere_ms: Option<i64>,
     /// The title as a picture (Emby, Jellyfin: its tag; Plex: its path).
     #[uniffi(default = None)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logo_image_tag: Option<String>,
 }
 
@@ -226,4 +247,22 @@ pub struct RemoteSubtitle {
     pub language: Option<String>,
     pub downloads: Option<i64>,
     pub rating: Option<f64>,
+}
+
+/// In episode order, prefer a resumable regular episode (including a Plex
+/// rewatch), otherwise the first one after the last played episode.
+pub(crate) fn next_regular(episodes: Vec<MediaItem>) -> Option<MediaItem> {
+    let mut next = None;
+    for ep in episodes
+        .into_iter()
+        .filter(|e| e.season_number.unwrap_or(1) > 0)
+    {
+        match ep.user_data.as_ref() {
+            Some(u) if u.position_ms > 0 => return Some(ep),
+            Some(u) if u.played => next = None,
+            _ if next.is_none() => next = Some(ep),
+            _ => {}
+        }
+    }
+    next
 }

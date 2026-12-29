@@ -42,7 +42,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 SetupIconFile={#SourceDir}\Assets\Images\app_icon.ico
-CloseApplications=force
+; Request a clean session end so the player can record its final position.
+CloseApplications=yes
 RestartApplications=no
 ; 卸载列表使用原生程序内嵌的 Viora 图标。
 UninstallDisplayIcon={app}\Viora.Native.Windows.exe

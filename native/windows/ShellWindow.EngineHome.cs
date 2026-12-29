@@ -57,7 +57,7 @@ internal sealed partial class ShellWindow
     }
 
     private PosterCache EngineImages => _engineImages ??= new PosterCache(
-        System.IO.Path.Combine(EnginePlaces.DataDir, "images"), Engine.PosterRequest);
+        System.IO.Path.Combine(EnginePlaces.DataDir, "images"), Engine.Picture);
 
     private EngineHomeSurface? _engineHome;
 
@@ -90,6 +90,7 @@ internal sealed partial class ShellWindow
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
         _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
         _engineHome = home;
+        UpdateHomeRotation();
         AddAccelerator(home, Windows.System.VirtualKey.O, Windows.System.VirtualKeyModifiers.Control, () => OpenPlayer());
 
         var scope = Engine.HomeScope;
@@ -354,7 +355,7 @@ internal sealed partial class ShellWindow
         await EngineImages.File($"tmdb|{path}|{size}", () => Task.FromResult<PlaybackRequest?>(new PlaybackRequest(Engine.TmdbImage(path, size), []))) is { } file
             ? new MediaArt(file, width) : null;
 
-    private async Task<ImageSource?> TitleArt(bool tv, long id) =>
+    private async Task<DecodedArt?> TitleArt(bool tv, long id) =>
         await Engine.TmdbLogo(tv, id) is { } path && await TmdbArt(path, "w500", 620) is { } art ? await art.Decode() : null;
 
     private bool _openingStream;
@@ -457,7 +458,7 @@ internal sealed partial class ShellWindow
                 Sources = sources,
                 PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
                 PrepareEpisode = episode => PrepareStream(new ServerItem(server, episode)),
-                Picture = episode => EngineImages.File(episode, HomePosterWidth),
+                Picture = episode => EngineImages.File(server, episode, HomePosterWidth),
                 Danmaku = () => engine.Danmaku(playback),
                 Segments = duration => engine.Segments(playback, duration),
                 Subtitles = language => OnlineSubtitlesFor(playback, language),

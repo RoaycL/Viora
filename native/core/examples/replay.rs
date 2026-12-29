@@ -30,7 +30,9 @@ fn main() {
         match row.as_slice() {
             ["rank", order, pinned, preferred, rows @ ..] if rows.len() % 4 == 0 => {
                 let mut rows: Vec<_> = rows
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|s| Source {
                         server: s[0],
                         account: "user",

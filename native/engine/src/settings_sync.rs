@@ -12,8 +12,8 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::error::EngineError as Error;
-use crate::store::Store;
-use crate::sync_payload::{sync_merge_servers, sync_servers_payload, ServerMerge};
+use crate::store::{storage, Store};
+use crate::sync_payload::{merge_servers, server_values, ServerMerge};
 
 /// Secret keys in the `secrets` maps:
 /// servers `server.<id>`; tmdb `tmdb.apiKey`; danmaku `danmaku.servers`
@@ -79,7 +79,8 @@ pub enum SyncSection {
 }
 
 /// Danmaku fields shared between devices; size, opacity... stay per device.
-const DANMAKU_SYNCED: [&str; 6] = [
+const DANMAKU_SYNCED: [&str; 7] = [
+    "disabledServers",
     "servers",
     "convert",
     "colorMode",
@@ -93,15 +94,31 @@ fn setting_key(section: SettingsSection) -> String {
     format!("config.{}", section.key())
 }
 
-fn object(text: Option<String>) -> Map<String, Value> {
-    match text.and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-        Some(Value::Object(m)) => m,
-        _ => Map::new(),
+fn object(text: Option<String>, section: SettingsSection) -> Result<Map<String, Value>, Error> {
+    match text {
+        Some(t) => serde_json::from_str(&t).map_err(|e| {
+            Error::Storage(format!(
+                "{}: expected a settings object at line {} column {}",
+                setting_key(section),
+                e.line(),
+                e.column()
+            ))
+        }),
+        None => Ok(Map::new()),
     }
 }
 
 /// Removes secrets: top-level fields and providers' `apiKey`.
 fn strip(section: SettingsSection, m: &mut Map<String, Value>) {
+    // The absent list already means all sources are enabled. Do not manufacture
+    // a local settings edit when two fresh devices exchange empty sections.
+    if matches!(section, SettingsSection::Danmaku)
+        && m.get("disabledServers")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        m.remove("disabledServers");
+    }
     for f in section.secret_fields() {
         m.remove(*f);
     }
@@ -112,13 +129,8 @@ fn strip(section: SettingsSection, m: &mut Map<String, Value>) {
     }
 }
 
-fn load(store: &Store, section: SettingsSection) -> Result<Map<String, Value>, Error> {
-    Ok(object(store.setting(setting_key(section))?))
-}
-
-fn save(store: &Store, section: SettingsSection, mut m: Map<String, Value>) -> Result<(), Error> {
-    strip(section, &mut m);
-    store.set_setting(setting_key(section), Some(Value::Object(m).to_string()))
+fn load(db: &rusqlite::Connection, section: SettingsSection) -> Result<Map<String, Value>, Error> {
+    object(Store::read_setting(db, setting_key(section))?, section)
 }
 
 /// The section's JSON (the stable app's shape), without secrets; None if never set.
@@ -135,7 +147,10 @@ pub fn settings_set(
     json: String,
 ) -> Result<(), Error> {
     match serde_json::from_str::<Value>(&json) {
-        Ok(Value::Object(m)) => save(&store, section, m),
+        Ok(Value::Object(mut m)) => {
+            strip(section, &mut m);
+            store.set_setting(setting_key(section), Some(Value::Object(m).to_string()))
+        }
         _ => Err(Error::InvalidArgument(format!(
             "{} settings must be a JSON object",
             section.key()
@@ -150,6 +165,16 @@ fn secret<'a>(secrets: &'a HashMap<String, String>, key: &str) -> Option<&'a str
         .filter(|s| !s.is_empty())
 }
 
+fn server_passwords(secrets: &HashMap<String, String>) -> HashMap<String, String> {
+    secrets
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix("server.")
+                .map(|id| (id.to_owned(), value.clone()))
+        })
+        .collect()
+}
+
 /// This device's sync JSON for the ticked sections. `from` names the
 /// device (「Windows · 书房」). Rating keys go only when this device's
 /// ratings settings allow it (`syncKeys`).
@@ -160,28 +185,24 @@ pub fn sync_build_payload(
     secrets: HashMap<String, String>,
     from: String,
 ) -> Result<String, Error> {
+    // All exported sections belong to one database snapshot.
+    let mut db = store.conn();
+    let tx = db.transaction().map_err(storage)?;
     let mut p = Map::new();
     p.insert("viora".into(), json!(1));
     p.insert("from".into(), json!(from));
     let has = |s: SyncSection| sections.contains(&s);
     if has(SyncSection::Servers) {
-        let passwords: HashMap<String, String> = secrets
-            .iter()
-            .filter_map(|(k, v)| {
-                k.strip_prefix("server.")
-                    .map(|id| (id.to_owned(), v.clone()))
-            })
-            .collect();
-        let servers: Value = serde_json::from_str(&sync_servers_payload(store.clone(), passwords)?)
-            .map_err(|e| Error::Storage(e.to_string()))?;
+        let passwords = server_passwords(&secrets);
+        let servers = server_values(&tx, passwords)?;
         p.insert("servers".into(), servers);
     }
     if has(SyncSection::Network) {
         p.insert(
             "proxy".into(),
-            Value::Object(load(&store, SettingsSection::Proxy)?),
+            Value::Object(load(&tx, SettingsSection::Proxy)?),
         );
-        let playback = load(&store, SettingsSection::Playback)?;
+        let playback = load(&tx, SettingsSection::Playback)?;
         let shared: Map<String, Value> = ["userAgent", "uaForApi", "clientName"]
             .iter()
             .filter_map(|k| playback.get(*k).map(|v| ((*k).to_owned(), v.clone())))
@@ -189,7 +210,7 @@ pub fn sync_build_payload(
         p.insert("playback".into(), Value::Object(shared));
     }
     if has(SyncSection::Tmdb) {
-        let mut m = load(&store, SettingsSection::Tmdb)?;
+        let mut m = load(&tx, SettingsSection::Tmdb)?;
         m.insert(
             "apiKey".into(),
             json!(secret(&secrets, "tmdb.apiKey").unwrap_or_default()),
@@ -197,21 +218,23 @@ pub fn sync_build_payload(
         p.insert("tmdb".into(), Value::Object(m));
     }
     if has(SyncSection::Danmaku) {
-        let mut m: Map<String, Value> = load(&store, SettingsSection::Danmaku)?
+        let mut m: Map<String, Value> = load(&tx, SettingsSection::Danmaku)?
             .into_iter()
             .filter(|(k, _)| DANMAKU_SYNCED.contains(&k.as_str()))
             .collect();
-        let servers = secret(&secrets, "danmaku.servers")
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
+        let servers = match secret(&secrets, "danmaku.servers") {
+            None => json!([]),
+            Some(raw) => Value::Array(serde_json::from_str(raw).map_err(|_| {
+                Error::InvalidArgument("danmaku.servers 必须是 JSON 数组，已取消导出".into())
+            })?),
+        };
         m.insert("servers".into(), servers);
         p.insert("danmaku".into(), Value::Object(m));
     }
     if has(SyncSection::Subtitles) {
         // Only filled fields: an empty one would clear the other device's.
         let mut m = Map::new();
-        let local = load(&store, SettingsSection::Subtitles)?;
+        let local = load(&tx, SettingsSection::Subtitles)?;
         if let Some(u) = local
             .get("osUsername")
             .and_then(Value::as_str)
@@ -230,7 +253,7 @@ pub fn sync_build_payload(
         p.insert("subtitles".into(), Value::Object(m));
     }
     if has(SyncSection::Webdav) {
-        let mut m = load(&store, SettingsSection::Webdav)?;
+        let mut m = load(&tx, SettingsSection::Webdav)?;
         let configured = m
             .get("url")
             .and_then(Value::as_str)
@@ -248,8 +271,8 @@ pub fn sync_build_payload(
         }
     }
     if has(SyncSection::Segments) {
-        if let Some(raw) = store.setting(setting_key(SettingsSection::Segments))? {
-            let settings = object(Some(raw));
+        if let Some(raw) = Store::read_setting(&tx, setting_key(SettingsSection::Segments))? {
+            let settings = object(Some(raw), SettingsSection::Segments)?;
             let keys: Map<String, Value> = provider_ids(&settings)
                 .into_iter()
                 .filter_map(|id| {
@@ -263,8 +286,8 @@ pub fn sync_build_payload(
         }
     }
     if has(SyncSection::Ratings) {
-        if let Some(raw) = store.setting(setting_key(SettingsSection::Ratings))? {
-            let mut settings = object(Some(raw));
+        if let Some(raw) = Store::read_setting(&tx, setting_key(SettingsSection::Ratings))? {
+            let mut settings = object(Some(raw), SettingsSection::Ratings)?;
             let sync_keys = settings
                 .remove("syncKeys")
                 .and_then(|v| v.as_bool())
@@ -283,6 +306,8 @@ pub fn sync_build_payload(
             p.insert("ratings".into(), section);
         }
     }
+    tx.commit().map_err(storage)?;
+    drop(db);
     Ok(Value::Object(p).to_string())
 }
 
@@ -308,12 +333,6 @@ pub struct SyncApplied {
     pub summary: String,
 }
 
-fn merge_into(local: &mut Map<String, Value>, incoming: &Map<String, Value>) {
-    for (k, v) in incoming {
-        local.insert(k.clone(), v.clone());
-    }
-}
-
 /// Merges a received sync JSON into this device. Servers as in
 /// `sync_merge_servers` (passwords from `server.<id>` secrets); the other
 /// sections overwrite only the fields they bring. A section that isn't an
@@ -336,20 +355,16 @@ pub fn sync_apply_payload(
         summary: String::new(),
     };
     let mut summary: Vec<String> = Vec::new();
-    if let Some(servers) = p.get("servers").filter(|s| s.is_array()) {
-        let passwords: HashMap<String, String> = secrets
-            .iter()
-            .filter_map(|(k, v)| {
-                k.strip_prefix("server.")
-                    .map(|id| (id.to_owned(), v.clone()))
-            })
-            .collect();
-        let merge = sync_merge_servers(
-            store.clone(),
-            servers.to_string(),
-            passwords,
-            replace_servers,
-        )?;
+    let mut db = store.conn();
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    if let Some(servers) = p.get("servers") {
+        let servers = servers
+            .as_array()
+            .ok_or_else(|| Error::InvalidArgument("servers 必须是服务器列表".into()))?;
+        let passwords = server_passwords(&secrets);
+        let merge = merge_servers(&tx, servers, passwords, replace_servers)?;
         for c in &merge.credentials {
             out.secrets
                 .insert(format!("server.{}", c.server_id), c.password.clone());
@@ -369,39 +384,20 @@ pub fn sync_apply_payload(
             Some(_) => Err(Error::InvalidArgument(format!("{key} 设置格式错误"))),
         }
     };
-    // What each touched section held before, to report only real changes.
-    let mut before: Vec<(SettingsSection, Option<String>)> = Vec::new();
-    for s in [
-        SettingsSection::Proxy,
-        SettingsSection::Playback,
-        SettingsSection::Tmdb,
-        SettingsSection::Webdav,
-        SettingsSection::Danmaku,
-        SettingsSection::Subtitles,
-        SettingsSection::Segments,
-        SettingsSection::Ratings,
-    ] {
-        before.push((s, store.setting(setting_key(s))?));
-    }
-    let mut plain =
-        |s: SettingsSection, _label: &str, incoming: &Map<String, Value>| -> Result<(), Error> {
-            let mut local = load(&store, s)?;
-            merge_into(&mut local, incoming);
-            save(&store, s, local)?;
-            out.changed.push(s);
-            Ok(())
-        };
+    // Stage only the sections the payload contains. Strip secrets and compare
+    // with local values before writing, instead of writing then undoing no-ops.
+    let mut sections = Vec::new();
     if let Some(m) = section("proxy")? {
-        plain(SettingsSection::Proxy, "反向代理", m)?;
+        sections.push((SettingsSection::Proxy, m.clone()));
     }
     if let Some(m) = section("playback")? {
-        plain(SettingsSection::Playback, "播放 UA", m)?;
+        sections.push((SettingsSection::Playback, m.clone()));
     }
     if let Some(m) = section("tmdb")? {
         if let Some(k) = m.get("apiKey").and_then(Value::as_str) {
             out.secrets.insert("tmdb.apiKey".into(), k.to_owned());
         }
-        plain(SettingsSection::Tmdb, "TMDB", m)?;
+        sections.push((SettingsSection::Tmdb, m.clone()));
     }
     if let Some(m) = section("webdav")? {
         for (field, key) in [
@@ -412,20 +408,39 @@ pub fn sync_apply_payload(
                 out.secrets.insert(key.into(), v.to_owned());
             }
         }
-        plain(SettingsSection::Webdav, "WebDAV 同步", m)?;
+        sections.push((SettingsSection::Webdav, m.clone()));
     }
     if let Some(m) = section("danmaku")? {
         // Shared fields only: an old full payload's sizes don't overwrite ours.
-        let shared: Map<String, Value> = m
+        let mut shared: Map<String, Value> = m
             .iter()
             .filter(|(k, _)| DANMAKU_SYNCED.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if let Some(servers) = shared.get("servers").filter(|s| s.is_array()) {
+        if let Some(servers) = shared.get("servers") {
+            let Some(urls) = servers.as_array() else {
+                return Err(Error::InvalidArgument("danmaku.servers 必须是数组".into()));
+            };
+            // Disabled indexes refer only to the accompanying ordered URL list.
+            // A legacy replacement has every source enabled. A partial update
+            // without URLs cannot change the meaning of local source indexes.
+            if let Some(ids) = shared.get("disabledServers") {
+                if !ids.as_array().is_some_and(|a| {
+                    a.iter()
+                        .all(|v| v.as_u64().is_some_and(|n| n < urls.len() as u64))
+                }) {
+                    return Err(Error::InvalidArgument(
+                        "danmaku.disabledServers 与源列表不匹配".into(),
+                    ));
+                }
+            }
             out.secrets
                 .insert("danmaku.servers".into(), servers.to_string());
+            shared.entry("disabledServers").or_insert_with(|| json!([]));
+        } else {
+            shared.remove("disabledServers");
         }
-        plain(SettingsSection::Danmaku, "弹幕", &shared)?;
+        sections.push((SettingsSection::Danmaku, shared));
     }
     if let Some(m) = section("subtitles")?.filter(|m| !m.is_empty()) {
         for (field, key) in [
@@ -436,7 +451,7 @@ pub fn sync_apply_payload(
                 out.secrets.insert(key.into(), v.to_owned());
             }
         }
-        plain(SettingsSection::Subtitles, "在线字幕", m)?;
+        sections.push((SettingsSection::Subtitles, m.clone()));
     }
     if let Some(seg) = section("segments")? {
         let keys: Vec<(String, String)> = seg
@@ -457,7 +472,7 @@ pub fn sync_apply_payload(
         if !keys.is_empty() || incoming.is_some() {
             let mut settings = incoming
                 .cloned()
-                .unwrap_or(load(&store, SettingsSection::Segments)?);
+                .unwrap_or(load(&tx, SettingsSection::Segments)?);
             // A provider whose key came in is switched on.
             if let Some(Value::Array(list)) = settings.get_mut("providers") {
                 for p in list.iter_mut().filter_map(Value::as_object_mut) {
@@ -474,8 +489,7 @@ pub fn sync_apply_payload(
             for (id, k) in keys {
                 out.secrets.insert(format!("segments.{id}"), k);
             }
-            save(&store, SettingsSection::Segments, settings)?;
-            out.changed.push(SettingsSection::Segments);
+            sections.push((SettingsSection::Segments, settings));
         }
     }
     if let Some(r) = section("ratings")? {
@@ -504,7 +518,7 @@ pub fn sync_apply_payload(
             Some(_) => return Err(Error::InvalidArgument("外部评分设置格式错误".into())),
         };
         if !keys.is_empty() || incoming.is_some() {
-            let local = load(&store, SettingsSection::Ratings)?;
+            let local = load(&tx, SettingsSection::Ratings)?;
             let had_settings = incoming.is_some();
             let mut settings = incoming.unwrap_or_else(|| local.clone());
             // Permission to export keys is ours, never granted by a peer.
@@ -529,8 +543,7 @@ pub fn sync_apply_payload(
             for (id, k) in keys {
                 out.secrets.insert(format!("ratings.{id}"), k);
             }
-            save(&store, SettingsSection::Ratings, settings)?;
-            out.changed.push(SettingsSection::Ratings);
+            sections.push((SettingsSection::Ratings, settings));
         }
     }
     // Keep only secrets that differ from the vault (an empty one clears an existing entry).
@@ -538,37 +551,31 @@ pub fn sync_apply_payload(
         Some(old) => old != v,
         None => !v.is_empty() && v != "[]",
     });
-    let secret_prefix = |s: SettingsSection| match s {
-        SettingsSection::Tmdb => "tmdb.",
-        SettingsSection::Webdav => "webdav.",
-        SettingsSection::Danmaku => "danmaku.",
-        SettingsSection::Subtitles => "subtitles.",
-        SettingsSection::Segments => "segments.",
-        SettingsSection::Ratings => "ratings.",
-        _ => "\0",
-    };
-    let mut changed = Vec::new();
-    for s in std::mem::take(&mut out.changed) {
-        let was = before
-            .iter()
-            .find(|(b, _)| *b == s)
-            .and_then(|(_, v)| v.clone());
-        let stored = store.setting(setting_key(s))?;
-        let same = match (&was, &stored) {
-            (Some(a), Some(b)) => object(Some(a.clone())) == object(Some(b.clone())),
-            (None, Some(b)) => object(Some(b.clone())).is_empty(),
-            (a, b) => a == b,
+    for (s, incoming) in sections {
+        let local = load(&tx, s)?;
+        let mut next = if matches!(s, SettingsSection::Segments | SettingsSection::Ratings) {
+            incoming
+        } else {
+            let mut next = local.clone();
+            next.extend(incoming);
+            next
         };
-        let secret_changed = out.secrets.keys().any(|k| k.starts_with(secret_prefix(s)));
-        if !same || secret_changed {
+        strip(s, &mut next);
+        let secret_changed = out.secrets.keys().any(|k| {
+            k.split_once('.')
+                .is_some_and(|(section, _)| section == s.key())
+        });
+        if next != local || secret_changed {
+            Store::write_setting(&tx, setting_key(s), Some(Value::Object(next).to_string()))?;
             summary.push(label(s).to_owned());
-            changed.push(s);
-        } else if was.is_none() {
-            // Nothing new: don't leave an empty section behind where there was none.
-            store.set_setting(setting_key(s), None)?;
+            out.changed.push(s);
         }
     }
-    out.changed = changed;
+    tx.commit().map_err(storage)?;
+    drop(db);
+    if out.servers.as_ref().is_some_and(|m| m.removed > 0) {
+        store.trim_index_wal(None);
+    }
     out.summary = summary.join("、");
     Ok(out)
 }
@@ -627,6 +634,47 @@ mod tests {
     }
 
     #[test]
+    fn disabled_sources_travel_with_urls_and_legacy_replacement_clears_old_indexes() {
+        let store = Store::in_memory().unwrap();
+        let apply = |fields: Value| {
+            sync_apply_payload(
+                store.clone(),
+                json!({"viora":1,"danmaku":fields}).to_string(),
+                HashMap::new(),
+                false,
+            )
+        };
+        let current = || -> Value {
+            serde_json::from_str(
+                &settings_get(store.clone(), SettingsSection::Danmaku)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let sources =
+            json!({"servers":["https://d/first","https://d/second"],"disabledServers":[1]});
+        let saved = apply(sources.clone()).unwrap();
+        let exported: Value = serde_json::from_str(
+            &sync_build_payload(
+                store.clone(),
+                vec![SyncSection::Danmaku],
+                saved.secrets,
+                "test".into(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exported["danmaku"], sources);
+        apply(json!({"convert":"t2s","disabledServers":[]})).unwrap();
+        assert_eq!(current()["disabledServers"], json!([1]));
+        assert!(apply(json!({"servers":[],"disabledServers":[0]})).is_err());
+        assert_eq!(current()["disabledServers"], json!([1]));
+        apply(json!({"servers":["https://d/third"]})).unwrap();
+        assert!(current().get("disabledServers").is_none());
+    }
+
+    #[test]
     fn apply_merges_fields_keeps_local_sync_permission_and_returns_secrets() {
         let store = Store::in_memory().unwrap();
         settings_set(
@@ -680,6 +728,32 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn write_failure_in_a_late_section_keeps_old_servers_and_settings() {
+        let store = Store::in_memory().unwrap();
+        let old =
+            json!({"viora":1,"servers":[{"lines":[{"url":"home"}]}],"proxy":{"baseUrl":"before"}});
+        sync_apply_payload(store.clone(), old.to_string(), HashMap::new(), true).unwrap();
+        let before = store.servers().unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_tmdb BEFORE INSERT ON settings WHEN NEW.key='config.tmdb'
+             BEGIN SELECT RAISE(ABORT,'simulated storage error'); END;",
+            )
+            .unwrap();
+        let replacement =
+            json!({"viora":1,"servers":[],"proxy":{"baseUrl":"after"},"tmdb":{"language":"zh-CN"}});
+        let failure =
+            sync_apply_payload(store.clone(), replacement.to_string(), HashMap::new(), true);
+        assert!(matches!(failure, Err(Error::Storage(_))));
+        assert_eq!(before, store.servers().unwrap());
+        assert_eq!(
+            store.setting("config.proxy".into()).unwrap(),
+            Some(old["proxy"].to_string())
+        );
     }
 
     #[test]

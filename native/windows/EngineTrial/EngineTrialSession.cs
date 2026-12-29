@@ -119,7 +119,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     private const int HistoryLimit = 60;
     private const uint SearchLimit = 100;
     private string? _userId;
-    private string? _indexed;
+    private volatile string? _indexed;
     private const string Pw = "pw.";
     private const string SessionKey = "session.";
 
@@ -127,10 +127,10 @@ internal sealed partial class EngineTrialSession : IDisposable
     private readonly ISecretVault _secrets;
     private readonly ClientIdentity _identity;
     private ServerAccount? _account;
+    // A cold restore may still be waiting when SignOut sees a null account.
+    private volatile object _loginScope = new();
     /// <summary>Other saved servers signed in for a search across servers: id to (account, user id).</summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (ServerAccount Account, string? UserId)> _others = new();
-    /// <summary>Search results that live on another server than the current one: item id to server id.</summary>
-    private readonly Dictionary<string, string> _itemServer = new();
     private static readonly TimeSpan SideTimeout = TimeSpan.FromSeconds(8);
     private static readonly long SideIndexMaxAgeMs = (long)TimeSpan.FromHours(6).TotalMilliseconds;
 
@@ -159,6 +159,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         _existingNative = new FileInfo(storePath) is { Exists: true, Length: > 0 };
         AppLog.Listen();
         _store = Store.Open(storePath);
+        AppLog.Observe(_store);
         _secrets = secrets;
         _deviceName = deviceName;
         // Import the old device id before generating one. The parental PIN
@@ -207,8 +208,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     public void ChooseLine(string? lineId)
     {
         var id = ServerId ?? _store.Setting(LastServerKey);
-        if (id is null || _store.Server(id) is not { } record) return;
-        _store.SaveServer(record with { ActiveLineId = lineId });
+        if (id is not null) ChooseLine(id, lineId);
     }
 
     // ---- One-time migration from Flutter. ----
@@ -309,6 +309,17 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// </summary>
     private string? Import(string prefs, JsonElement root, IReadOnlyDictionary<string, string> vault)
     {
+        // Credential Manager can reject a write without the vault adapter throwing.
+        // Keep migration pending unless the exact value is readable afterwards.
+        bool SaveMissing(string key, string value)
+        {
+            if (!string.IsNullOrEmpty(_secrets.Get(key))) return false;
+            _secrets.Put(key, value);
+            if (_secrets.Get(key) == value) return true;
+            AppLog.Write("operation=stableImport stage=vault outcome=failed errorCode=WriteNotConfirmed");
+            throw new IOException("The imported credential was not saved");
+        }
+
         var summary = _store.ImportFlutterPrefs(prefs, new Dictionary<string, string>(vault));
         ImportPins(root);
         var moved = 0;
@@ -318,11 +329,10 @@ internal sealed partial class EngineTrialSession : IDisposable
             if (secret.Field == "token")
             {
                 // Still signed in where the stable app was; a refused token falls back to the password.
-                if (secret is { ServerId: { } server, Value: { Length: > 0 } token } && _store.Server(server)?.UserId is { Length: > 0 } user
-                    && SavedSession(server) is null)
+                if (secret is { ServerId: { } server, Value: { Length: > 0 } token } && _store.Server(server)?.UserId is { Length: > 0 } user)
                 {
-                    _secrets.Put(SessionKey + server, JsonSerializer.Serialize(new { userId = user, token }));
-                    signedIn.Add(server);
+                    if (SaveMissing(SessionKey + server, JsonSerializer.Serialize(new { userId = user, token })) || SavedSession(server)?.UserId == user)
+                        signedIn.Add(server);
                 }
                 continue;
             }
@@ -341,8 +351,7 @@ internal sealed partial class EngineTrialSession : IDisposable
             if (key is null) continue;
             if (secret.Value is { Length: > 0 } value)
             {
-                if (string.IsNullOrEmpty(_secrets.Get(key))) _secrets.Put(key, value);
-                moved++;
+                if (SaveMissing(key, value)) moved++;
             }
             else if (secret is { Field: "password", ServerId: { } id }) wanting.Add(id);
         }
@@ -574,49 +583,27 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// Signs in to the last server again without asking: its saved session first (no
     /// password sent), else its saved password. Null when nothing is saved.
     /// </summary>
-    public async Task<MediaLibrary[]?> Resume()
+    public Task<MediaLibrary[]?> Resume() => _store.Setting(LastServerKey) is { } id
+        ? OpenSaved(id) : Task.FromResult<MediaLibrary[]?>(null);
+
+    private async Task<MediaLibrary[]?> OpenSaved(string id)
     {
-        var id = _store.Setting(LastServerKey);
-        var record = id is null ? null : _store.Server(id);
-        if (id is null || record is null) return null;
-        var address = Saved(record).Address;
-        string? userId = null, token = null;
-        try
+        if (Record(id) is not { } record) return null;
+        var previous = _account;
+        var scope = _loginScope;
+        bool Current() => scope == _loginScope && ReferenceEquals(previous, _account) && SameConfiguration(record, Record(id));
+        if (await OpenSide(record, Current, primary: true) is not { } opened) return null;
+        lock (_probes)
         {
-            if (_secrets.Get(SessionKey + id) is { } json && JsonNode.Parse(json) is JsonObject o)
+            if (!Current())
             {
-                userId = o["userId"]?.GetValue<string>();
-                token = o["token"]?.GetValue<string>();
+                opened.Account.Dispose();
+                return null;
             }
+            SignOut();
+            Take(id, opened.Account, opened.UserId);
+            return opened.Libraries;
         }
-        catch (JsonException) { }
-        if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(token))
-        {
-            var next = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
-            try
-            {
-                await next.Restore(userId, token);
-                var libraries = await next.Libraries();
-                SignOut();
-                _account = next;
-                ServerId = id;
-                _userId = userId;
-                _ = ReplayPlayback(id, next);
-                return libraries;
-            }
-            catch (EngineException.AuthRejected)
-            {
-                next.Dispose();
-                _secrets.Put(SessionKey + id, null);
-            }
-            catch
-            {
-                next.Dispose();
-                throw;
-            }
-        }
-        var password = _secrets.Get(Pw + id);
-        return password is null ? null : await SignIn(record.Kind, address, record.Username, password);
     }
 
     private ServerAccount Account => _account ?? throw new InvalidOperationException("Sign in first.");
@@ -754,44 +741,75 @@ internal sealed partial class EngineTrialSession : IDisposable
     private static MediaItem LibraryAsItem(MediaLibrary library) => new(library.Id, library.Name, null, ItemKind.Other, null, [], null, null, null, null,
         null, null, null, null, library.PrimaryImageTag, null, null, null, null, null, null, null, null);
 
-    /// <summary>The wide backdrop of a server title, sized on the server.</summary>
-    public async Task<PlaybackRequest?> BackdropRequest(MediaItem item, uint width)
-    {
-        var account = _itemServer.TryGetValue(item.Id, out var other) && _others.TryGetValue(other, out var side) ? side.Account : _account;
-        return account is null ? null : await account.BackdropRequest(item, width);
-    }
-
     // Home and search may resume together. Share their automatic refresh only
     // for this exact login; a manual full sync still supersedes it.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ServerAccount, string), Lazy<Task<IndexSync>>> _refreshing = new();
+    private readonly Dictionary<(ServerAccount, string), Lazy<Task<IndexSync>>> _refreshing = new();
     // A sync holds a complete snapshot through validation and commit. Keep
     // sign-in, live search and playback independent of the bulk-read budget.
-    private readonly System.Threading.SemaphoreSlim _indexSlots = new(2, 2);
+    private const int IndexConcurrency = 2;
+    private readonly System.Threading.SemaphoreSlim _indexSlots = new(IndexConcurrency, IndexConcurrency);
 
-    private async Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope, bool full = false)
+    private Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope, bool full = false, bool automaticPrimary = false)
     {
         var key = (account, scope);
         Lazy<Task<IndexSync>>? request = null;
-        request = new(Run);
-        if (full) _refreshing[key] = request;
-        var refresh = full ? request : _refreshing.GetOrAdd(key, request);
-        try { return await refresh.Value; }
-        finally { _refreshing.TryRemove(new(key, refresh)); }
+        lock (_refreshing)
+        {
+            // The bind in EnsureIndex may have overlapped another completed sync.
+            // Manual incremental requests must still run after an automatic one.
+            if (automaticPrimary && _indexed == scope) return Task.FromResult(new IndexSync(false, 0, false));
+            if (!full && _refreshing.TryGetValue(key, out var current)) request = current;
+            else _refreshing[key] = request = new(Run);
+        }
+        return request.Value;
 
         async Task<IndexSync> Run()
         {
+            var written = false;
+            var started = false;
             await _indexSlots.WaitAsync();
             try
             {
                 // A queued request must not claim a newer Rust write ticket
                 // after removal, a different login, or a manual rebuild.
-                if (!_refreshing.TryGetValue(key, out var current) || current != request ||
-                    !ReferenceEquals(account, AccountOf(id))) return new IndexSync(full, 0, false);
-                AppLog.Sample("sync_begin");
-                try { return await VioraEngineMethods.SyncIndex(_store, account, id, scope, full); }
-                finally { AppLog.Sample("sync_end"); }
+                lock (_refreshing)
+                    if (_refreshing.GetValueOrDefault(key) != request || !ReferenceEquals(account, AccountOf(id)))
+                        return new IndexSync(full, 0, false);
+                started = true;
+                AppLog.Syncing(true);
+                // UniFFI polls the Rust future on its caller's context, including
+                // the synchronous SQLite commit. Move the call itself, not just
+                // its continuation. Keep the account alive across dispatch even
+                // if the user removes the server before the worker starts.
+                using var owner = account.CallWithPointer(pointer => new ServerAccount(pointer));
+                var result = await Task.Run(() =>
+                {
+                    // A later manual rebuild may reach the pool first. Serialize
+                    // only the initial poll per login, never the network wait.
+                    lock (account)
+                    {
+                        lock (_refreshing)
+                            if (_refreshing.GetValueOrDefault(key) != request)
+                                return Task.FromResult(new IndexSync(full, 0, false));
+                        return VioraEngineMethods.SyncIndex(_store, owner, id, scope, full);
+                    }
+                });
+                written = result.Written;
+                return result;
             }
-            finally { _indexSlots.Release(); }
+            finally
+            {
+                lock (_refreshing)
+                {
+                    if (_refreshing.GetValueOrDefault(key) == request)
+                    {
+                        if (written && ReferenceEquals(_account, account) && ServerId == id) _indexed = scope;
+                        _refreshing.Remove(key);
+                    }
+                }
+                _indexSlots.Release();
+                if (started) AppLog.Syncing(false);
+            }
         }
     }
 
@@ -805,8 +823,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         if (_indexed == scope) return false;
         // Every known server stays bound, so the current one's sync keeps the others' indexes.
         _store.BindIndexAccounts(IndexScopes());
-        var result = await RefreshIndex(account, id, scope);
-        if (result.Written && ReferenceEquals(_account, account) && ServerId == id) _indexed = scope;
+        await RefreshIndex(account, id, scope, automaticPrimary: true);
         return true;
     }
 
@@ -842,18 +859,24 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     private (string UserId, string Token)? SavedSession(string id)
     {
+        if (_secrets.Get(SessionKey + id) is not { } json) return null;
         try
         {
-            if (_secrets.Get(SessionKey + id) is { } json && JsonNode.Parse(json) is JsonObject o
-                && o["userId"]?.GetValue<string>() is { Length: > 0 } user && o["token"]?.GetValue<string>() is { Length: > 0 } token)
-                return (user, token);
+            using var saved = JsonDocument.Parse(json);
+            var root = saved.RootElement;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("userId", out var user) && user.ValueKind == JsonValueKind.String &&
+                root.TryGetProperty("token", out var token) && token.ValueKind == JsonValueKind.String &&
+                user.GetString() is { Length: > 0 } uid && token.GetString() is { Length: > 0 } value)
+                return (uid, value);
         }
         catch (JsonException) { }
+        AppLog.Write("operation=signIn stage=readSession outcome=failed errorCode=InvalidFormat");
         return null;
     }
 
     /// <summary>Another saved server signed in without asking: saved session, else saved password. Null if neither works.</summary>
-    private async Task<(ServerAccount Account, string? UserId)?> OpenSide(ServerRecord record, Func<bool>? stillWanted = null,
+    private async Task<(ServerAccount Account, string? UserId, MediaLibrary[]? Libraries)?> OpenSide(ServerRecord record, Func<bool> stillWanted,
         bool primary = false)
     {
         var address = Saved(record).Address;
@@ -864,40 +887,46 @@ internal sealed partial class EngineTrialSession : IDisposable
             try
             {
                 await next.Restore(saved.UserId, saved.Token);
-                await next.Libraries();
-                return (next, saved.UserId);
+                return (next, saved.UserId, await next.Libraries());
             }
-            catch (EngineException.AuthRejected) when (primary)
+            catch (EngineException.AuthRejected)
             {
                 next.Dispose();
-                if (stillWanted?.Invoke() == false || SavedSession(record.Id) != saved) return null;
-                _secrets.Put(SessionKey + record.Id, null);
+                lock (_probes)
+                {
+                    if (!stillWanted() || SavedSession(record.Id) != saved) return null;
+                    _secrets.Put(SessionKey + record.Id, null);
+                }
             }
-            catch (Exception)
+            catch (Exception error) when (error is not OutOfMemoryException)
             {
                 next.Dispose();
-                if (primary) throw; // As in Resume, a temporary outage must not resend the password.
+                AppLog.Write($"operation=signIn stage=restore provider={record.Kind} outcome=failed errorCode={error.GetType().Name}");
+                if (primary) throw;
+                return null; // A temporary outage must not trigger a password login.
             }
         }
-        if (stillWanted?.Invoke() == false || _secrets.Get(Pw + record.Id) is not { } password) return null;
+        if (!stillWanted() || _secrets.Get(Pw + record.Id) is not { } password) return null;
         var fresh = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
         try
         {
             var session = await fresh.Login(password);
-            if (primary) await fresh.Libraries();
-            // Removal or a replacement sign-in while Login was pending must not
-            // let an obsolete reply restore its token into the credential vault.
-            if (stillWanted?.Invoke() == false)
+            var libraries = primary ? await fresh.Libraries() : null;
+            lock (_probes)
             {
-                fresh.Dispose();
-                return null;
+                if (!stillWanted())
+                {
+                    fresh.Dispose();
+                    return null;
+                }
+                _secrets.Put(SessionKey + record.Id, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
             }
-            _secrets.Put(SessionKey + record.Id, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
-            return (fresh, session.UserId);
+            return (fresh, session.UserId, libraries);
         }
-        catch (Exception)
+        catch (Exception error) when (error is not OutOfMemoryException)
         {
             fresh.Dispose();
+            AppLog.Write($"operation=signIn stage=login provider={record.Kind} outcome=failed errorCode={error.GetType().Name}");
             if (primary) throw;
             return null;
         }
@@ -958,7 +987,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// Title search on the signed-in server through the engine's local index (pinyin
     /// and initials work). The first search of a session brings the index up to date.
     /// </summary>
-    public async Task<MediaItem[]> Search(string query)
+    public async Task<ServerItem[]> Search(string query)
     {
         var turn = ResetSearch();
         var id = ServerId ?? throw new InvalidOperationException("Sign in first.");
@@ -966,35 +995,16 @@ internal sealed partial class EngineTrialSession : IDisposable
         var missed = await PrepareOtherServers();
         lock (_searchGate)
             if (turn == _searchTurn) SearchMissed = missed;
-        _itemServer.Clear();
-        var output = new List<MediaItem>();
-        foreach (var title in _store.SearchIndex(query, SearchLimit))
-        {
-            // The current server's copy when it has one, else a copy on a server signed in now.
-            var copy = title.Copies.FirstOrDefault(c => c.ServerId == id) ?? title.Copies.FirstOrDefault(c => _others.ContainsKey(c.ServerId));
-            if (copy is null) continue;
-            if (copy.ServerId != id) _itemServer[copy.Item.Id] = copy.ServerId;
-            output.Add(copy.Item);
-        }
-        return output.ToArray();
+        // Item IDs are only unique within a server. Keep the owner on each
+        // result, including after another search or a primary server change.
+        return _store.SearchIndex(query, SearchLimit)
+            .Select(title => title.Copies.FirstOrDefault(c => c.ServerId == id)
+                ?? title.Copies.FirstOrDefault(c => _others.ContainsKey(c.ServerId)))
+            .OfType<ServerItem>().ToArray();
     }
-
-    /// <summary>A poster sized on the server (from the server the title came from, for a search result).</summary>
-    public async Task<PlaybackRequest?> PosterRequest(MediaItem item, uint width)
-    {
-        var account = _itemServer.TryGetValue(item.Id, out var other) && _others.TryGetValue(other, out var side) ? side.Account : _account;
-        return account is null ? null : await account.ImageRequest(item, width);
-    }
-
-    /// <summary>The other server a search result lives on, or null when it's on the current one.</summary>
-    public string? ServerOf(MediaItem item) => _itemServer.TryGetValue(item.Id, out var id) ? id : null;
 
     public string ServerName(string id) => _store.Server(id) is { } r ? (r.Name.Length > 0 ? r.Name : r.Username) : "";
 
-    /// <summary>
-    /// Makes a server signed in for search the current one (the old current one stays
-    /// signed in on the side) and lists its libraries.
-    /// </summary>
     /// <summary>Every saved server, for 资源库's server cards (name, kind, title counts).</summary>
     public ServerRecord[] Servers() => _store.Servers();
 
@@ -1006,19 +1016,8 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         if (id == ServerId) return await Account.Libraries();
         if (_others.ContainsKey(id)) return await SwitchTo(id);
-        var previous = _store.Setting(LastServerKey);
-        _store.SetSetting(LastServerKey, id);
-        try
-        {
-            if (await Resume() is { } libraries) return libraries;
-        }
-        catch
-        {
-            if (previous is not null) _store.SetSetting(LastServerKey, previous);
-            throw;
-        }
-        if (previous is not null) _store.SetSetting(LastServerKey, previous);
-        return null;
+        // Commit LastServerKey only after the selected login is still current.
+        return await OpenSaved(id);
     }
 
     /// <summary>The newest titles of one library, for the server page's 最新 rows.</summary>
@@ -1045,7 +1044,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         ServerId = id;
         _userId = next.UserId;
         _indexed = null;
-        foreach (var key in _itemServer.Where(p => p.Value == id).Select(p => p.Key).ToList()) _itemServer.Remove(key);
     }
 
     public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
@@ -1196,6 +1194,7 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public void SignOut()
     {
+        _loginScope = new();
         ResetSearch();
         lock (_feedWrites) _feedWrites.Clear();
         _restoring = null;
@@ -1205,7 +1204,6 @@ internal sealed partial class EngineTrialSession : IDisposable
         foreach (var side in _others.Values) side.Account.Dispose();
         _others.Clear();
         _opening.Clear();
-        _itemServer.Clear();
         ServerId = null;
         _userId = null;
         _indexed = null;
@@ -1265,6 +1263,12 @@ internal sealed partial class EngineTrialSession : IDisposable
         EngineException.Timeout => "连接超时，检查地址和网络",
         EngineException.Transport e => $"连不上服务器：{e.Message}",
         EngineException.ItemUnavailable e => $"找不到这个条目：{e.Message}",
+        EngineException.InvalidResponse e when e.Message.Contains("reason=body_too_large", StringComparison.Ordinal) && e.Message.Contains("danmaku", StringComparison.OrdinalIgnoreCase) =>
+            "弹幕源返回的数据超过 64 MiB，请换一个弹幕源或减少服务端合并的平台",
+        EngineException.InvalidResponse e when e.Message.Contains("reason=catalog_too_large", StringComparison.Ordinal) =>
+            "媒体库数据量或单条标题过大，已停止读取并保留原索引。请检查异常条目或关闭此服务器的本地索引",
+        EngineException.Storage e when e.Message.Contains("reason=wal_limit", StringComparison.Ordinal) =>
+            "索引写入量过大，已回滚并保留原索引。请检查磁盘空间及媒体库数据，暂勿反复同步",
         EngineException.InvalidResponse e when e.Message.Contains("stage=page", StringComparison.Ordinal) =>
             e.Message switch
             {

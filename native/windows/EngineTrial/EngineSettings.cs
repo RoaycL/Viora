@@ -12,7 +12,36 @@ namespace Viora.WinUI.EngineTrial;
 
 internal sealed record TmdbSettings(string ApiKey, bool UseProxy, string BaseUrl = "");
 internal sealed record SubtitleSettings(string OsUsername, string OsPassword, string AssrtToken);
-internal sealed record DanmakuSettings(bool Enabled, string[] Servers, bool UseBuiltin);
+internal sealed record DanmakuSettings(bool Enabled, string[] Servers, bool UseBuiltin)
+{
+    public int[] DisabledServers { get; init; } = [];
+    public string[] ActiveServers => Servers.Where((_, i) => !DisabledServers.Contains(i)).ToArray();
+
+    public DanmakuSettings SetActive(int index, bool active) => this with
+    {
+        DisabledServers = active ? DisabledServers.Except([index]).ToArray() : DisabledServers.Union([index]).ToArray()
+    };
+
+    public DanmakuSettings EditSource(int index, string url)
+    {
+        if (index < 0 || index > Servers.Length || index >= 3) throw new FormException("最多可添加三个自定义弹幕源");
+        url = VioraEngineMethods.DanmakuNormalizeServer(url);
+        if (url.Length == 0)
+        {
+            if (index == Servers.Length) throw new FormException("请填写弹幕源地址");
+            return this with
+            {
+                Servers = Servers.Where((_, i) => i != index).ToArray(),
+                DisabledServers = DisabledServers.Where(i => i != index).Select(i => i > index ? i - 1 : i).ToArray()
+            };
+        }
+        if (Servers.Where((_, i) => i != index).Contains(url)) throw new FormException("该弹幕源已经添加");
+        var updated = Servers.ToList();
+        if (index == updated.Count) updated.Add(url);
+        else updated[index] = url;
+        return this with { Servers = updated.ToArray() };
+    }
+}
 /// <summary>One 片头片尾 database: switch, address and personal key (the key lives in the vault).</summary>
 internal sealed record SegmentSource(string Id, bool Enabled, string BaseUrl, string ApiKey)
 {
@@ -96,18 +125,43 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
                     servers = a.Select(n => n?.GetValue<string>()?.Trim() ?? "").Where(x => x.Length > 0).ToArray();
             }
             catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException) { }
-            return new DanmakuSettings(Flag(saved, "enabled", true), servers, Flag(saved, "useBuiltin", true));
+            var disabled = saved["disabledServers"] as JsonArray;
+            return new DanmakuSettings(Flag(saved, "enabled", true), servers, Flag(saved, "useBuiltin", true))
+            {
+                DisabledServers = disabled?.OfType<JsonValue>()
+                    .Select(v => v.TryGetValue<int>(out var i) ? i : -1)
+                    .Where(i => i >= 0 && i < servers.Length).Distinct().ToArray() ?? []
+            };
         }
         set
         {
-            Edit(SettingsSection.Danmaku, o =>
+            var servers = new List<string>();
+            var disabled = new JsonArray();
+            for (var i = 0; i < value.Servers.Length; i++)
             {
-                o["enabled"] = value.Enabled;
-                o["useBuiltin"] = value.UseBuiltin;
-            });
-            var servers = value.Servers.Select(VioraEngineMethods.DanmakuNormalizeServer)
-                .Where(x => x.Length > 0).Distinct().Take(3).ToArray();
-            secrets.Put(DanmakuServers, servers.Length == 0 ? null : new JsonArray(servers.Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()).ToJsonString());
+                var url = VioraEngineMethods.DanmakuNormalizeServer(value.Servers[i]);
+                if (url.Length == 0 || servers.Contains(url)) continue;
+                if (servers.Count == 3) throw new FormException("最多可添加三个自定义弹幕源");
+                if (value.DisabledServers.Contains(i)) disabled.Add(servers.Count);
+                servers.Add(url);
+            }
+            var before = secrets.Get(DanmakuServers);
+            var next = servers.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(servers);
+            if (before != next) secrets.Put(DanmakuServers, next);
+            try
+            {
+                Edit(SettingsSection.Danmaku, o =>
+                {
+                    o["enabled"] = value.Enabled;
+                    o["useBuiltin"] = value.UseBuiltin;
+                    o["disabledServers"] = disabled;
+                });
+            }
+            catch
+            {
+                if (before != next) secrets.Put(DanmakuServers, before);
+                throw;
+            }
         }
     }
 

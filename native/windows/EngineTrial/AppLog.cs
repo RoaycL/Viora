@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -58,19 +59,78 @@ internal static class AppLog
         Record("navigation", new { page });
     }
 
-    public static void Sample(string stage)
+    // The current-process pseudo-handle never needs opening or closing.
+    [DllImport("kernel32.dll")]
+    private static extern bool GetProcessHandleCount(nint process, out int count);
+
+    [DllImport("user32.dll")]
+    private static extern int GetGuiResources(nint process, uint flags);
+
+    private static int? LiveHandles() =>
+        OperatingSystem.IsWindows() && GetProcessHandleCount(-1, out var n) ? n : null;
+
+    // Sampling must neither keep the store alive nor wait on a writer.
+    private static WeakReference<Store>? _store;
+    private static int _syncs;
+
+    public static void Observe(Store store)
+    {
+        Volatile.Write(ref _store, new WeakReference<Store>(store));
+        Sample("store_open");
+    }
+
+    private static object? Sqlite()
+    {
+        if (Volatile.Read(ref _store) is not { } reference || !reference.TryGetTarget(out var store)) return null;
+        try
+        {
+            var m = store.SqliteMemory();
+            return new
+            {
+                usedBytes = m.UsedBytes, peakBytes = m.PeakBytes, busy = m.Busy,
+                cacheBytes = m.CacheBytes, schemaBytes = m.SchemaBytes, statementBytes = m.StatementBytes,
+                cacheHits = m.CacheHits, cacheMisses = m.CacheMisses
+            };
+        }
+        catch (ObjectDisposedException) { return null; }
+        catch (Exception e) { return new { errorCode = e.GetType().Name }; }
+    }
+
+    public static void Syncing(bool started)
+    {
+        Interlocked.Add(ref _syncs, started ? 1 : -1);
+        Sample(started ? "sync_begin" : "sync_end");
+    }
+
+    public static void Sample(string stage, string? syncId = null)
     {
         try
         {
-            using var process = Process.GetCurrentProcess();
+            var before = LiveHandles();
+            long workingSet, privateBytes, cpuMs;
+            int threads, handles;
+            using (var process = Process.GetCurrentProcess())
+            {
+                workingSet = process.WorkingSet64;
+                privateBytes = process.PrivateMemorySize64;
+                cpuMs = (long)process.TotalProcessorTime.TotalMilliseconds;
+                handles = before ?? process.HandleCount;
+                var wrappers = process.Threads;
+                threads = wrappers.Count;
+                foreach (ProcessThread thread in wrappers) thread.Dispose();
+            }
+            // This difference can include work on other threads too. Sustained growth
+            // between samples is distinct from a spike while gathering the counters.
+            var sampleHandleDelta = LiveHandles() - before;
             var heap = GC.GetGCMemoryInfo();
             Record("resources", new
             {
-                stage, workingSet = process.WorkingSet64, privateBytes = process.PrivateMemorySize64,
+                stage, workingSet, privateBytes, syncId, activeSyncs = Volatile.Read(ref _syncs), sqlite = Sqlite(),
                 managedBytes = GC.GetTotalMemory(false), heapBytes = heap.HeapSizeBytes,
                 gcCommitted = heap.TotalCommittedBytes, gen2 = GC.CollectionCount(2),
-                threads = process.Threads.Count, handles = process.HandleCount,
-                cpuMs = (long)process.TotalProcessorTime.TotalMilliseconds,
+                threads, handles, cpuMs, sampleHandleDelta,
+                gdiObjects = OperatingSystem.IsWindows() ? GetGuiResources(-1, 0) : (int?)null,
+                userObjects = OperatingSystem.IsWindows() ? GetGuiResources(-1, 1) : (int?)null,
 #if VIORA_ENGINE
                 artwork = MediaArt.Statistics,
 #endif
@@ -100,7 +160,11 @@ internal static class AppLog
             var causes = new List<object>();
             for (var e = error; e is not null && causes.Count < 8; e = e.InnerException)
                 causes.Add(new { type = e.GetType().FullName, hresult = $"0x{e.HResult:X8}", stack = new StackTrace(e, false).ToString() });
-            Record("exception", new { source, causes });
+            // At first chance the exception itself often knows only the WinRT
+            // throw helper. Sample the live call chain before unwinding, without
+            // the source paths that Environment.StackTrace may include.
+            var callerStack = source == "FirstChance" ? new StackTrace(1, false).ToString() : null;
+            Record("exception", new { source, causes, callerStack });
         }
         catch (Exception) { /* Preserve the original exception even during shutdown. */ }
     }
@@ -132,7 +196,7 @@ internal static class AppLog
         lock (Lines) return head + Environment.NewLine + string.Join(Environment.NewLine, Lines) + Environment.NewLine;
     }
 
-    private sealed class Sink : EngineLogger
+    internal sealed class Sink : EngineLogger
     {
         public void Log(Level level, string message)
         {
@@ -141,23 +205,49 @@ internal static class AppLog
             if (message.StartsWith("emby Items ", StringComparison.Ordinal) || message.StartsWith("jellyfin Items ", StringComparison.Ordinal))
             {
                 fields["operation"] = "library_items";
-                fields["provider"] = message.Split(' ')[0];
+                var end = message.IndexOf(' ');
+                fields["provider"] = message[..end];
+                message = message[(end + " Items ".Length)..];
             }
-            else if (!message.StartsWith("operation=", StringComparison.Ordinal)) return;
+            // Map the two fixed fnOS routes to labels. Never log arbitrary paths.
+            else if (message.StartsWith("provider=fnos operation=/item/list ", StringComparison.Ordinal))
+                fields["operation"] = "library_items";
+            else if (message.StartsWith("provider=fnos operation=/favorite/list ", StringComparison.Ordinal))
+                fields["operation"] = "favorites";
+            else if (!message.StartsWith("provider=plex stage=", StringComparison.Ordinal) &&
+                     !message.StartsWith("operation=", StringComparison.Ordinal)) return;
 
             foreach (var word in message.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 var equals = word.IndexOf('=');
-                if (equals < 1) continue;
+                if (equals < 1) break;
                 var key = word[..equals];
-                if (key is not ("operation" or "provider" or "stage" or "outcome" or "errorCode" or "elapsedMs" or "status" or "method"
-                    or "syncId" or "full" or "titles" or "writtenRows" or "deletedRows" or "walBytes" or "remainingBytes" or "frames" or "copied"
-                    or "offset" or "total" or "count" or "limit" or "max" or "reason" or "expected")) continue;
                 var value = word[(equals + 1)..];
-                if (value.Length is > 0 and <= 64 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
-                    fields.TryAdd(key, value);
+                if (value.Length is 0 or > 64) continue;
+                // Update verification formats its optional byte count as Some(n).
+                if (key == "expected" && value.StartsWith("Some(", StringComparison.Ordinal) && value.EndsWith(')'))
+                    value = value[5..^1];
+                var allowed = key switch
+                {
+                    "sessionId" => value.Length == 16 && value.All(char.IsAsciiHexDigit) && fields.GetValueOrDefault("operation") == "playback",
+                    "mode" => value is "Auto" or "Upload" or "Download",
+                    "retry" => value is "true" or "false" or "proxy",
+                    "snapshotBytes" or "page" or "attempt" or "serverIndex" or "received" or "hop" or "expected" =>
+                        (key == "expected" && value is "-1" or "None") ||
+                        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _),
+                    "operation" or "provider" or "stage" or "outcome" or "errorCode" or "elapsedMs" or "status" or "method"
+                        or "syncId" or "full" or "titles" or "writtenRows" or "deletedRows" or "walBytes" or "remainingBytes" or "frames" or "copied"
+                        or "offset" or "total" or "count" or "limit" or "max" or "reason" =>
+                        value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'),
+                    _ => false
+                };
+                if (allowed) fields.TryAdd(key, value);
+                if (word == "outcome=error") break; // Download errors append free-form text.
             }
             Record("engine", fields);
+            if (fields.GetValueOrDefault("operation") == "sync_index" &&
+                fields.GetValueOrDefault("stage") == "prepared" && fields.TryGetValue("syncId", out var id))
+                Sample("sync_prepared", id);
         }
     }
 

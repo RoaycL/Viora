@@ -12,22 +12,23 @@ namespace Viora.WinUI;
 // The rows of 设置 (lib/ui/widgets/form.dart VChoice, lib/ui/panels/form_dialog.dart SettingsEntry).
 internal static partial class EngineForm
 {
-    /// <summary>A longer note than this stands behind an 「i」.</summary>
-    private const int ShortNote = 16;
-
     /// <summary>The 「i」 and what it says under the pointer.</summary>
     public static FrameworkElement Tip(string text)
     {
-        var words = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
+        // ToolTips live outside the scaled page. Use native DIPs here.
+        var words = PlayerUi.Text(13, color: PlayerUi.TextSecondary);
         words.Text = text;
         words.TextWrapping = TextWrapping.Wrap;
         words.TextTrimming = TextTrimming.None;
-        words.LineHeight = 27;
+        words.LineHeight = 19;
+        words.MaxWidth = 280;
         // Its background makes the whole square answer the pointer.
         var mark = new Border { Width = 26, Height = 26, Background = PlayerUi.Brush(0), Child = PlayerIcons.Create(PlayerIcons.InfoOutlined, 20, PlayerUi.Brush(PlayerUi.TextTertiary)) };
+        AutomationProperties.SetName(mark, "说明");
+        AutomationProperties.SetHelpText(mark, text);
         ToolTipService.SetToolTip(mark, new ToolTip
         {
-            Content = words, MaxWidth = 520, Padding = new Thickness(14, 10, 14, 10), CornerRadius = new CornerRadius(10),
+            Content = words, MaxWidth = 304, Padding = new Thickness(10, 7, 10, 7), CornerRadius = new CornerRadius(7),
             Background = PlayerUi.Brush(0xF21C1F2A), BorderBrush = PlayerUi.Brush(0x1FFFFFFF), BorderThickness = new Thickness(1),
         });
         return mark;
@@ -40,16 +41,25 @@ internal static partial class EngineForm
         return at > 0 && label.EndsWith('）') ? (label[..at], label[(at + 1)..^1]) : (label, null);
     }
 
-    private static (StackPanel View, TextBlock Note) Heading(string title, string? note)
+    public static FrameworkElement WithHelp(TextBlock label, string? help)
+    {
+        if (string.IsNullOrWhiteSpace(help)) return label;
+        AutomationProperties.SetHelpText(label, help);
+        var tip = Tip(help);
+        Grid.SetColumn(tip, 1);
+        return new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+            ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(), new ColumnDefinition { Width = GridLength.Auto } },
+            Children = { label, tip },
+        };
+    }
+
+    private static FrameworkElement Heading(string title, string? note)
     {
         var words = PlayerUi.Text(19);
         words.Text = title;
-        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { words } };
-        var small = PlayerUi.Text(16, color: PlayerUi.TextTertiary);
-        small.TextWrapping = TextWrapping.Wrap;
-        small.Text = note ?? "";
-        small.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
-        return (new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2, Children = { line, small } }, small);
+        return WithHelp(words, note);
     }
 
     private const double PickerTextLimit = 560;
@@ -78,9 +88,7 @@ internal static partial class EngineForm
         var (title, note) = Split(label);
         var button = Press($"{title}：{value}");
         button.HorizontalAlignment = HorizontalAlignment.Stretch;
-        var tucked = note is { Length: > ShortNote };
-        var (heading, _) = Heading(title, tucked ? null : note);
-        if (tucked) ((StackPanel)heading.Children[0]).Children.Add(Tip(note!));
+        var heading = Heading(title, note);
         if (note is not null) AutomationProperties.SetHelpText(button, note);
         var now = PlayerUi.Text(17, color: PlayerUi.TextSecondary);
         now.Text = Split(value).Title;
@@ -156,12 +164,13 @@ internal static partial class EngineForm
     /// <summary>A title with what is set now, and its buttons at the end.</summary>
     public static FrameworkElement Entry(string title, string? note, string? status, IEnumerable<Control> controls)
     {
-        var (heading, _) = Heading(title, note);
+        var heading = Heading(title, note);
         var end = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, VerticalAlignment = VerticalAlignment.Center };
         if (status is not null)
         {
             var words = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
             words.Text = status;
+            words.MaxWidth = 340;
             words.Margin = new Thickness(0, 0, 4, 0);
             words.VerticalAlignment = VerticalAlignment.Center;
             end.Children.Add(words);

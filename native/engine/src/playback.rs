@@ -27,6 +27,7 @@ pub(crate) struct Delivery<'a> {
     pub replay: bool,
 }
 
+#[derive(Clone)]
 struct Event {
     kind: ReportKind,
     position: i64,
@@ -352,14 +353,16 @@ impl PlaybackRun {
         let mut failed = None;
         loop {
             let event = {
-                let mut state = self.lane.state();
+                let state = self.lane.state();
                 if state.owner != self.order {
                     return Ok(());
                 }
                 if let Some(error) = &state.stop_error {
                     return Err(error.clone());
                 }
-                state.queue.pop_front()
+                // A host task can be cancelled during delivery. Do not lose the
+                // queued stop (or report success to a later flush) in that case.
+                state.queue.front().cloned()
             };
             let Some(event) = event else {
                 return failed.map_or(Ok(()), Err);
@@ -390,13 +393,25 @@ impl PlaybackRun {
                     Ok(())
                 });
             let stage = event.kind;
+            {
+                let mut state = self.lane.state();
+                // Progress may have been coalesced or the source switched
+                // while the network request was outstanding.
+                if state.owner == self.order
+                    && state
+                        .queue
+                        .front()
+                        .is_some_and(|head| head.revision == event.revision)
+                {
+                    state.queue.pop_front();
+                    if stop {
+                        state.stop_error = result.as_ref().err().cloned();
+                    }
+                }
+            }
             if let Err(e) = result {
                 log::emit(Level::Warn, &format!("operation=playback sessionId={} stage={stage:?} outcome=failed errorCode={} elapsedMs={}", self.id, e.code(), began.elapsed().as_millis()));
                 if stop {
-                    let mut state = self.lane.state();
-                    if state.owner == self.order {
-                        state.stop_error = Some(e.clone());
-                    }
                     return Err(e);
                 }
                 failed = Some(e);

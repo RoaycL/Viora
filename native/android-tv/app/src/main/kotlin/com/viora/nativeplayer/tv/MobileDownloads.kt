@@ -13,10 +13,8 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
     MobileForm(this, body).downloadControls()
     val entries = column()
     body.addView(entries, linear(FILL, top = dp(12)))
-    fun current(id: String) = browser.downloadsShown(downloadDir).firstOrNull { it.id == id }
-        ?: throw FormException("此下载已删除或账号已切换，请刷新")
     fun act(id: String) = work {
-        val entry = current(id)
+        val entry = browser.currentDownload(id, downloadDir)
         when (entry.state) {
             DownloadState.DONE -> play(EnginePlayerActivity.offline(this, entry))
             DownloadState.QUEUED, DownloadState.DOWNLOADING -> queue.pause(id)
@@ -27,7 +25,7 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
         AlertDialog.Builder(this).setTitle("删除下载？")
             .setMessage("将移除此设备上的《${PlayerRules.title(entry.item)}》及下载文件。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("删除") { _, _ -> work { queue.remove(current(entry.id).id) } }.show()
+            .setPositiveButton("删除") { _, _ -> work { queue.remove(browser.currentDownload(entry.id, downloadDir).id) } }.show()
     }
     val updates = Channel<Unit>(Channel.CONFLATED)
     work {

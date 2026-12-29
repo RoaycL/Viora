@@ -347,9 +347,18 @@ internal sealed partial class ShellWindow
             if (!shell._portraits.TryGetValue(known, out var asked))
                 shell._portraits[known] = asked = shell.EngineImages.File(known, () => Engine.Avatar(s.Id, 160));
             bool Current() => shell.Showing(this) && over.IsLoaded && over.XamlRoot is { } root && ReferenceEquals(root, XamlRoot);
-            if (await asked is not { } path || !Current() || await new MediaArt(path, 160).Decode() is not { } avatar || !Current()) return;
+            if (await asked is not { } path || !Current() || await new MediaArt(path, 160).Decode() is not { } avatar) return;
+            if (!Current()) { avatar.Dispose(); return; }
             // The tile stays under it: some pictures are transparent.
-            over.Child = new Border { CornerRadius = over.CornerRadius, Background = new ImageBrush { ImageSource = avatar, Stretch = Stretch.UniformToFill } };
+            var brush = new ImageBrush { ImageSource = avatar.Source, Stretch = Stretch.UniformToFill };
+            over.Child = new Border { CornerRadius = over.CornerRadius, Background = brush };
+            over.Unloaded += Release;
+            void Release(object sender, RoutedEventArgs args)
+            {
+                over.Unloaded -= Release;
+                brush.ImageSource = null;
+                avatar.Dispose();
+            }
         }
 
         private void Enter(ServerRecord s)
@@ -465,7 +474,7 @@ internal sealed partial class ShellWindow
         /// <summary>For the screenshots of a CI run.</summary>
         public void ShotMenu() => OpenMenu("demo", () => Menu(Engine.VisibleServers()[0].Id), _cards.Values.First());
 
-        public void ShotAsk() => _ = Ask("删除「demo」？", "会删除这台服务器的登录信息和聚合索引，服务器上的内容和观看记录不受影响。", "删除", PlayerIcons.DeleteForever, dangerous: true);
+        public void ShotAsk(string name = "demo") => _ = Ask($"删除「{name}」？", "会删除这台服务器的登录信息和聚合索引，服务器上的内容和观看记录不受影响。", "删除", PlayerIcons.DeleteForever, dangerous: true);
 #endif
 
         private async Task Run(Func<Task<string?>> work, string failed)

@@ -48,7 +48,7 @@ internal static partial class EngineForm
             }
         }
 
-        public Field(string label, string value = "", string hint = "", bool secret = false, bool compact = false)
+        public Field(string label, string value = "", string hint = "", bool secret = false, bool compact = false, string? help = null)
         {
             double height = compact ? 52 : 68, size = compact ? 19 : 22;
             _label = PlayerUi.Text(compact ? 17 : 20, color: PlayerUi.TextTertiary);
@@ -99,7 +99,8 @@ internal static partial class EngineForm
             if (_text is not null) _text.TextChanged += (_, _) => Changed?.Invoke();
             else _secret!.PasswordChanged += (_, _) => Changed?.Invoke();
             row.Margin = new Thickness(0, compact ? 8 : 10, 0, 0);
-            View = new StackPanel { Children = { _label, row, _helper } };
+            if (help is not null) AutomationProperties.SetHelpText(Input, help);
+            View = new StackPanel { Children = { WithHelp(_label, help), row, _helper } };
         }
 
         private static Button Eye(PasswordBox box, double side, bool compact)
@@ -214,8 +215,8 @@ internal static partial class EngineForm
         {
             set
             {
-                // In 设置 a long note waits behind an 「i」.
-                var tucked = _compact && value is { Length: > ShortNote };
+                // In 设置 a note waits behind an 「i」.
+                var tucked = _compact && !string.IsNullOrWhiteSpace(value);
                 _note.Text = value ?? "";
                 _note.Visibility = tucked || string.IsNullOrEmpty(value) ? Visibility.Collapsed : Visibility.Visible;
                 _tip.Child = tucked ? Tip(value!) : null;
@@ -230,6 +231,7 @@ internal static partial class EngineForm
             View.HorizontalAlignment = HorizontalAlignment.Stretch;
             var words = PlayerUi.Text(compact ? 19 : 22);
             words.Text = label;
+            Grid.SetColumn(_tip, 1);
             _note = PlayerUi.Text(compact ? 16 : 18, color: PlayerUi.TextTertiary);
             _note.TextWrapping = TextWrapping.Wrap;
             double knob = compact ? 22 : 28;
@@ -238,7 +240,7 @@ internal static partial class EngineForm
             var row = new Grid { ColumnSpacing = 16 };
             row.ColumnDefinitions.Add(new ColumnDefinition());
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.Children.Add(new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2, Children = { new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { words, _tip } }, _note } });
+            row.Children.Add(new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2, Children = { new Grid { HorizontalAlignment = HorizontalAlignment.Left, ColumnSpacing = 8, ColumnDefinitions = { new ColumnDefinition(), new ColumnDefinition { Width = GridLength.Auto } }, Children = { words, _tip } }, _note } });
             Grid.SetColumn(_track, 1);
             row.Children.Add(_track);
             var face = new Border

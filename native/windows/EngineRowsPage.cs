@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -60,6 +61,7 @@ internal abstract class EngineRowsPage : Grid
     private readonly Grid _design = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
     private readonly ScaleTransform _scale = new();
     private readonly Image[] _pictures = [Picture(), Picture()];
+    private readonly DecodedArt?[] _backdrops = new DecodedArt?[2];
     private readonly Border _shade = new() { Background = PlayerUi.Brush(ShellLayout.Background), Opacity = 0, IsHitTestVisible = false };
     private readonly List<Line> _lines = [];
     protected IEnumerable<Wall> Walls => _lines.OfType<Wall>();
@@ -554,7 +556,8 @@ internal abstract class EngineRowsPage : Grid
 
     private bool _artVisible;
     private MediaArt? _backdropArt;
-    private int _paintTurn;
+    private CancellationTokenSource? _painting;
+    private Storyboard? _crossfade;
 
     // Pages below a detail layer stay loaded but collapsed. Keep their scroll position
     // and files, not their decoded posters and full-screen textures.
@@ -564,8 +567,10 @@ internal abstract class EngineRowsPage : Grid
         _artVisible = visible;
         if (!visible)
         {
-            _paintTurn++;
-            foreach (var picture in _pictures) picture.Source = null;
+            _painting?.Cancel();
+            EndFade();
+            MediaArt.SetBackdrop(_pictures[_front], ref _backdrops[_front], null);
+            _pictures[_front].Opacity = 0;
             foreach (var line in _lines) line.ReleasePictures();
             return;
         }
@@ -603,37 +608,64 @@ internal abstract class EngineRowsPage : Grid
     /// <summary>The picture behind the page; the one before fades out under it.</summary>
     protected void Paint(MediaArt? art)
     {
+        if (art == _backdropArt && art is not null &&
+            (_painting is { IsCancellationRequested: false } || _pictures[_front].Source is not null)) return;
         _backdropArt = art;
-        if (_artVisible) _ = PaintBackdrop(art, ++_paintTurn);
+        if (_artVisible) _ = PaintBackdrop(art);
     }
 
-    private async Task PaintBackdrop(MediaArt? art, int turn)
+    private async Task PaintBackdrop(MediaArt? art)
     {
-        var decoded = art is null ? null : await art.Decode();
-        if (turn != _paintTurn) return;
-        var old = _pictures[_front];
-        _front = 1 - _front;
-        var next = _pictures[_front];
-        next.Source = decoded;
-        Fade(next, decoded is null ? 0 : 1);
-        Fade(old, 0);
-    }
-
-    private void Fade(Image element, double to)
-    {
-        var fade = new DoubleAnimation { To = to, Duration = TimeSpan.FromMilliseconds(Motion ? 400 : 0) };
-        Storyboard.SetTarget(fade, element);
-        Storyboard.SetTargetProperty(fade, "Opacity");
-        var board = new Storyboard { Children = { fade } };
-        // The animation can outlive its image. Do not capture a decoded bitmap in its callback.
-        element.Tag = null;
-        if (to == 0 && element.Source is not null)
+        _painting?.Cancel();
+        using var painting = new CancellationTokenSource();
+        _painting = painting;
+        try
         {
-            var turn = _paintTurn;
-            element.Tag = turn;
-            board.Completed += (_, _) => { if (element.Tag is int id && id == turn) element.Source = null; };
+            var decoded = art is null ? null : await art.Decode(painting.Token);
+            if (painting.IsCancellationRequested) { decoded?.Dispose(); return; }
+            // Finish the old transition before reusing either image. A fast
+            // switch must not let an old Completed handler clear the new one.
+            if (_crossfade is not null) EndFade();
+            var old = _pictures[_front];
+            _front = 1 - _front;
+            var next = _pictures[_front];
+            MediaArt.SetBackdrop(next, ref _backdrops[_front], decoded);
+            if (!Motion || (old.Source is null && decoded is null)) { EndFade(); return; }
+            var board = _crossfade = new Storyboard();
+            if (decoded is not null) Fade(next, 1);
+            if (old.Source is not null) Fade(old, 0);
+            board.Completed += Faded;
+            board.Begin();
+
+            void Fade(Image target, double to)
+            {
+                var fade = new DoubleAnimation { To = to, Duration = TimeSpan.FromMilliseconds(400) };
+                Storyboard.SetTarget(fade, target);
+                Storyboard.SetTargetProperty(fade, "Opacity");
+                board.Children.Add(fade);
+            }
         }
-        board.Begin();
+        catch (OperationCanceledException) when (painting.IsCancellationRequested) { }
+        finally { if (ReferenceEquals(_painting, painting)) _painting = null; }
+    }
+
+    private void Faded(object? sender, object? args)
+    {
+        if (ReferenceEquals(sender, _crossfade)) EndFade();
+    }
+
+    private void EndFade()
+    {
+        if (_crossfade is { } board)
+        {
+            _crossfade = null;
+            board.Completed -= Faded;
+            board.Stop();
+        }
+        var old = _pictures[1 - _front];
+        MediaArt.SetBackdrop(old, ref _backdrops[1 - _front], null);
+        old.Opacity = 0;
+        _pictures[_front].Opacity = _pictures[_front].Source is null ? 0 : 1;
     }
 
     protected static Border Shade(Point from, Point to, params (double Offset, uint Color)[] stops)

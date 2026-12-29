@@ -111,14 +111,12 @@ internal sealed partial class ShellWindow
 
     private async Task<MediaArt?> ServerArt(string server, MediaItem item, int width, bool backdrop = false)
     {
-        var tag = backdrop ? item.BackdropImageTag : item.PrimaryImageTag;
-        if (string.IsNullOrEmpty(tag)) return null;
-        var path = await EngineImages.File($"{server}|{item.Id}|{(backdrop ? "backdrop" : "primary")}|{tag}|{width}", () => Engine.Picture(server, item, (uint)width, backdrop));
+        var path = await EngineImages.File(server, item, (uint)width, backdrop);
         return path is null ? null : new MediaArt(path, width);
     }
 
     /// <summary>The title as its server has it as a picture.</summary>
-    private async Task<ImageSource?> ServerLogo(ServerItem o)
+    private async Task<DecodedArt?> ServerLogo(ServerItem o)
     {
         if (o.Item.LogoImageTag is not { Length: > 0 } tag || o.Item.Kind == ItemKind.Episode) return null;
         return await EngineImages.File($"{o.ServerId}|{o.Item.Id}|logo|{tag}", () => Engine.Logo(o.ServerId, o.Item, 640)) is { } path
@@ -137,9 +135,9 @@ internal sealed partial class ShellWindow
         private ServerItem? _home;
         private MediaItem? _parent, _nextUp;
         private TmdbDetail? _tmdb;
-        private ImageSource? _logo;
+        private DecodedArt? _logo;
         /// <summary>The browsed server's own; only for the name it has there (it is usually in English).</summary>
-        private ImageSource? _ownLogo;
+        private DecodedArt? _ownLogo;
         private IReadOnlyList<ExternalRating> _ratings = [];
         private bool _tmdbKnown, _nextKnown, _copiesKnown, _open = true, _busy;
         private List<ServerItem> _copies = [];
@@ -177,12 +175,16 @@ internal sealed partial class ShellWindow
         {
             _open = false;
             _warming?.Cancel();
+            View.DetachLogo();
+            _logo?.Dispose();
+            _ownLogo?.Dispose();
+            _logo = _ownLogo = null;
         }
 
         public void Start()
         {
             ShowTop();
-            ShowSources();
+            ShowSources(Options);
             _shell.WhenLoaded(View, () => View.FocusFirst(_shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic));
             _ = Load();
         }
@@ -255,8 +257,10 @@ internal sealed partial class ShellWindow
             ShowTop();
             if (_ownLogo is null) _ = Run(async () =>
             {
-                _ownLogo = await _shell.ServerLogo(_home);
-                if (_ownLogo is not null) ShowTop();
+                if (await _shell.ServerLogo(_home) is not { } logo) return;
+                if (!_open || _ownLogo is not null) { logo.Dispose(); return; }
+                _ownLogo = logo;
+                ShowTop();
             });
             if (fresh is { Kind: ItemKind.Episode, SeriesId: { } series } && _parent is null) _parent = await Engine.Item(home.ServerId, series);
         }
@@ -294,7 +298,9 @@ internal sealed partial class ShellWindow
             if (t.LogoPath is { Length: > 0 } logo)
                 _ = Run(async () =>
                 {
-                    _logo = await _shell.TmdbArt(logo, "w500", 640) is { } art ? await art.Decode() : null;
+                    if (await _shell.TmdbArt(logo, "w500", 640) is not { } art || await art.Decode() is not { } decoded) return;
+                    if (!_open) { decoded.Dispose(); return; }
+                    _logo = decoded;
                     ShowTop();
                 });
         }
@@ -367,21 +373,22 @@ internal sealed partial class ShellWindow
 
         private bool EpisodesKnown => _copiesKnown && !_copies.Any(c => _asking.Contains(Key(c)));
 
-        private (int Season, int Episode)? Begin()
+        private (int Season, int Episode)? Begin(IReadOnlyList<MediaItem> library)
         {
-            if (_nextUp is { SeasonNumber: { } s, EpisodeNumber: { } e }) return (s, e);
-            return PlayerRules.StartEpisode(Library) is { SeasonNumber: { } season, EpisodeNumber: { } episode } ? (season, episode) : null;
+            var start = _nextUp?.EpisodeNumber is not null ? _nextUp : PlayerRules.StartEpisode(library);
+            return start?.EpisodeNumber is { } episode ? (start.SeasonNumber ?? 1, episode) : null;
         }
 
         private IReadOnlyList<(int Number, string Name)> AllSeasons => PlayerRules.SeasonList(_tmdb?.SeasonList ?? [], Library);
 
         private (int Season, int Episode, IReadOnlyList<TmdbEpisode> List) Place()
         {
-            var seasons = AllSeasons;
-            var begin = Begin();
+            var library = Library;
+            var seasons = PlayerRules.SeasonList(_tmdb?.SeasonList ?? [], library);
+            var begin = Begin(library);
             var season = _season ?? begin?.Season ?? seasons.FirstOrDefault((Number: 1, Name: "")).Number;
             if (seasons.Count > 0 && !seasons.Any(s => s.Number == season)) season = seasons[0].Number;
-            var list = PlayerRules.SeasonEpisodes(_seasons.GetValueOrDefault(season) ?? [], Library, season);
+            var list = PlayerRules.SeasonEpisodes(_seasons.GetValueOrDefault(season) ?? [], library, season);
             var episode = _episode ?? (begin?.Season == season ? begin?.Episode : null) ?? list.FirstOrDefault()?.Number ?? 1;
             return (season, episode, list);
         }
@@ -518,8 +525,7 @@ internal sealed partial class ShellWindow
                 ShowEpisodes(season, episode, list);
             }
             AskSources();
-            ShowSources();
-            ShowButtons();
+            ShowSelection();
         }
 
         private void ShowTop()
@@ -538,7 +544,7 @@ internal sealed partial class ShellWindow
             (_title, _overview) = (title, overview.Trim());
             View.Say(new DetailWords(title)
             {
-                Logo = IsEpisode ? null : title == item?.Name ? _ownLogo ?? _logo : _logo,
+                Logo = IsEpisode ? null : (title == item?.Name ? _ownLogo ?? _logo : _logo)?.Source,
                 Under = IsEpisode ? item!.SeriesName is { } series ? $"{series}  {PlayerRules.EpisodeCode(item)}" : null
                     : item is null && card!.OriginalTitle is { } original && original != title ? original : null,
                 Facts = string.Join("  •  ", new[]
@@ -555,10 +561,10 @@ internal sealed partial class ShellWindow
 
         private string _title = "", _overview = "";
 
-        private void ShowButtons()
+        private void ShowButtons(IReadOnlyList<PlayerSource>? options = null)
         {
             if (!_open) return;
-            var options = Options;
+            options ??= Options;
             var chosen = Chosen(options);
             var resume = Engine.ResumeAt(options, chosen);
             Warm(chosen, resume);
@@ -679,7 +685,8 @@ internal sealed partial class ShellWindow
                 return;
             }
             var library = _copies.SelectMany(c => (_episodes.GetValueOrDefault(Key(c)) ?? []).Select(e => new ServerItem(c.ServerId, e)))
-                .Where(e => e.Item.SeasonNumber == season && e.Item.EpisodeNumber is not null).GroupBy(e => e.Item.EpisodeNumber!.Value).ToDictionary(g => g.Key, g => g.First());
+                .Where(e => (e.Item.SeasonNumber ?? 1) == season && e.Item.EpisodeNumber is not null)
+                .DistinctBy(e => e.Item.EpisodeNumber).ToDictionary(e => e.Item.EpisodeNumber!.Value);
             // A server that did not answer is not a missing episode.
             var sure = EpisodesKnown && _copies.Count > 0 && _copies.All(c => _episodes.GetValueOrDefault(Key(c)) is not null);
             var today = DateTime.Today;
@@ -720,22 +727,36 @@ internal sealed partial class ShellWindow
             (have is null ? null : await _shell.ServerArt(have.ServerId, have.Item, 800))
             ?? (path is { Length: > 0 } ? await _shell.TmdbArt(path, "w500", 800) : null);
 
-        private void ShowSources()
+        private void ShowSelection()
         {
             if (!_open) return;
             var options = Options;
-            var empty = Engine.LastServer() is null ? "还没有添加服务器"
-                : _series ? _copies.Count == 0 ? "暂未找到资源" : $"暂未找到第 {Place().Season} 季第 {Place().Episode} 集的播放资源" : "暂未找到播放资源";
+            ShowSources(options);
+            ShowButtons(options);
+        }
+
+        private void ShowSources(IReadOnlyList<PlayerSource> options)
+        {
+            if (!_open) return;
+            var empty = options.Count == 0 && !Loading ? EmptyMessage() : null;
             var chosen = Chosen(options);
             var drawn = $"{Loading} {empty} {_target} {chosen?.VersionKey}\n{string.Join("\n", options.Select(o => o.VersionKey))}";
             if (drawn == _drawnSources) return;
             _drawnSources = drawn;
-            View.Sources(options, chosen, Loading, _series ? _target : IsEpisode ? PlayerRules.EpisodeCode(Item!) : null, Loading ? null : empty, o =>
+            View.Sources(options, chosen, Loading, _series ? _target : IsEpisode ? PlayerRules.EpisodeCode(Item!) : null, empty, o =>
             {
                 _chosen = o.VersionKey;
-                ShowSources();
-                ShowButtons();
+                ShowSelection();
             }, o => Play(o));
+
+            string EmptyMessage()
+            {
+                if (Engine.LastServer() is null) return "还没有添加服务器";
+                if (!_series) return "暂未找到播放资源";
+                if (_copies.Count == 0) return "暂未找到资源";
+                var place = Place();
+                return $"暂未找到第 {place.Season} 季第 {place.Episode} 集的播放资源";
+            }
         }
 
         private void ShowMore(TmdbDetail t) => View.More(

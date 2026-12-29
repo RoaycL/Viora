@@ -34,7 +34,9 @@ internal sealed record PlayerMenuItem(string Label, string Icon, Action? Run = n
 internal sealed class PlayerMenu : Grid
 {
     private const double Edge = 16;
+    private const double Gap = 10;
     private double _width = 340;
+    private double _rootHeight;
 
     private sealed class Level
     {
@@ -53,24 +55,36 @@ internal sealed class PlayerMenu : Grid
     public event Action? Closed;
     public bool IsOpen => _levels.Count > 0;
 
-    public PlayerMenu() => Visibility = Visibility.Collapsed;
+    public PlayerMenu()
+    {
+        Visibility = Visibility.Collapsed;
+        // A menu can have several levels anchored to rows in different
+        // scrollers. After a resize the captured rectangles are obsolete.
+        SizeChanged += (_, e) =>
+        {
+            if (IsOpen && e.PreviousSize.Width > 0 && e.PreviousSize.Height > 0) CloseAll();
+        };
+    }
 
     /// <summary>Below <paramref name="button"/> (above it when there is no room), or at a point when it is empty-sized.</summary>
     public void Open(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect button, bool keyboard, double width = 340)
     {
         CloseAll(notify: false);
-        _width = width;
         Visibility = Visibility.Visible;
         UpdateLayout(); // it was collapsed: its size places the menu
+        _width = Math.Min(width, Math.Max(1, ActualWidth - 2 * Edge));
+        var above = button.Top - Gap - Edge;
+        var below = ActualHeight - Edge - button.Bottom - Gap;
+        // A long list scrolls on the roomier side instead of covering its anchor.
+        _rootHeight = button.Height > 0 ? Math.Max(above, below) : ActualHeight - 2 * Edge;
         Push(title, items, size =>
         {
-            const double gap = 10;
             var x = button.Left;
             if (x + size.Width > ActualWidth - Edge) x = button.Right - size.Width;
-            var y = button.Bottom + (button.Height > 0 ? gap : 0);
+            var y = button.Bottom + (button.Height > 0 ? Gap : 0);
             // Flip only for buttons. A right click stays at the pointer, clamped to the window in Fill.
-            if (button.Height > 0 && y + size.Height > ActualHeight - Edge && button.Top - gap - size.Height >= Edge)
-                y = button.Top - gap - size.Height;
+            if (button.Height > 0 && size.Height > below && above > below)
+                y = button.Top - Gap - size.Height;
             return new Point(x, y);
         }, keyboard);
     }
@@ -113,14 +127,20 @@ internal sealed class PlayerMenu : Grid
         {
             var title = PlayerUi.Text(16, color: PlayerUi.TextTertiary);
             title.Text = level.Title;
+            title.TextWrapping = TextWrapping.Wrap;
+            title.MaxLines = 2;
             title.Margin = new Thickness(12, 8, 12, 6);
             body.Children.Add(title);
         }
         Grid.SetRow(level.Scroll, 1);
         body.Children.Add(level.Scroll);
         var glass = PlayerUi.Glass(16, new Thickness(6), body);
+        // Text and switches behind the menu must not read as menu content
+        // when the compositor has no backdrop for acrylic.
+        if (glass.Background is AcrylicBrush tint) tint.FallbackColor = PlayerUi.Argb(0xFF1C1E25);
         glass.Width = _width;
-        glass.MaxHeight = Math.Max(100, ActualHeight - 2 * Edge);
+        var limit = ReferenceEquals(level, _levels[0]) ? _rootHeight : ActualHeight - 2 * Edge;
+        glass.MaxHeight = Math.Min(Math.Max(100, limit), Math.Max(1, ActualHeight - 2 * Edge));
         glass.HorizontalAlignment = HorizontalAlignment.Left;
         glass.VerticalAlignment = VerticalAlignment.Top;
         level.Layer.Children.Add(glass);
@@ -156,6 +176,7 @@ internal sealed class PlayerMenu : Grid
         if (item.Ticked == true)
         {
             var tick = PlayerIcons.Create(PlayerIcons.Check, 22, PlayerUi.Brush(0xFFFFFFFF));
+            tick.Margin = new Thickness(8, 0, 0, 0);
             Grid.SetColumn(tick, 2);
             line.Children.Add(tick);
         }

@@ -79,7 +79,8 @@ internal sealed partial class ShellWindow
                 more: marks == 0 ? [] : [EngineForm.Small(PlayerIcons.DeleteOutline, "全部清除", "清除所有手动标记", () => { Engine.ClearMarks(); Say("已清除所有手动标记"); Draw(); })]);
             Toggle("① 媒体服务器标记", sources.ServerMarkers, v => Saved.SaveSegments(sources with { ServerMarkers = v }), "Emby 4.8+ 的章节标记、Jellyfin 10.10+ 的媒体片段（含 Intro Skipper 插件）。最准确，始终最优先");
             var enabled = sources.Sources.Where(p => p.Enabled).Select(p => Databases[p.Id].Name).ToList();
-            Text("databases", $"② 第三方数据库：{(enabled.Count == 0 ? "未启用" : string.Join(" → ", enabled))}（在「设置 → 接口与网络」里填写 Key、调整顺序）", 20, 20, PlayerUi.TextSecondary);
+            var order = Words($"② 第三方数据库：{(enabled.Count == 0 ? "未启用" : string.Join(" → ", enabled))}", 20, PlayerUi.TextSecondary, wrap: true);
+            Put("databases", EngineForm.WithHelp(order, "在「设置 → 接口与网络」里填写 Key、调整顺序。"), 20);
             Toggle("③ 章节名识别（兜底）", sources.ChapterNames, v => Saved.SaveSegments(sources with { ChapterNames = v }), "以上都没有数据时，把名为 OP / Opening / 片头、ED / Ending / 片尾 的章节当作片头片尾", 20);
         }
 
@@ -89,10 +90,8 @@ internal sealed partial class ShellWindow
         {
             var saved = Saved.Danmaku;
             var (o, look) = (Options, Engine.Player);
-            var configured = saved.Servers.Length + (saved.UseBuiltin && VioraEngineMethods.DanmakuBuiltinAvailable() ? 1 : 0);
-            Intro("播放时按「剧名 + 季 + 集」自动匹配；匹配不对时在播放菜单 → 弹幕里手动选择，同一季后面的集会记住。" +
-                (configured > 0 ? $"已启用 {configured} 个弹幕源（在「设置 → 接口与网络」里管理）。" : ""));
-            if (configured == 0) Text("none", "还没有配置弹幕服务器：在「设置 → 接口与网络」里添加，或打开内置的弹弹play。", 6, 20, Warn);
+            Intro("播放时按剧名、季和集自动匹配。匹配有误可在播放菜单的弹幕选项中手动选择，同季后续集数会沿用选择。");
+            BuildDanmakuServers(saved);
             Toggle("播放时显示弹幕", saved.Enabled, v => Saved.Danmaku = Saved.Danmaku with { Enabled = v }, "关闭后仍可在播放菜单里临时打开", 20);
             Pick("每集弹幕数量上限（超出时按全片等比例随机剔除）", PlaybackOptions.DanmakuCounts.Select(n => (n, n == 0 ? "不限" : $"{n}")).ToList(), o.DanmakuCount, v => o.DanmakuCount = v);
             Pick("字号", PlayerPreferences.DanmakuFonts, look.DanmakuFont, v => look.DanmakuFont = v);
@@ -131,14 +130,12 @@ internal sealed partial class ShellWindow
             Toggle("API 与图片请求也使用播放 UA", o.UaForApi, v => Renamed(() => o.UaForApi = v), "默认只有视频流使用播放 UA", 20);
 
             var servers = Engine.VisibleServers();
-            Subtitle("聚合搜索");
-            Text("about-aggregate", "进入详情页时，会在勾选的服务器上查找同一部作品，列出各服务器的版本供选择、播放中切换。不勾选的服务器不参与查找，只在浏览它自己的媒体库时使用；「搜索」页仍然会搜索所有服务器。", 14);
+            Subtitle("聚合搜索", "进入详情页时，会在勾选的服务器上查找同一部作品，列出各服务器的版本供选择、播放中切换。不勾选的服务器不参与查找，只在浏览它自己的媒体库时使用；「搜索」页仍然会搜索所有服务器。");
             if (servers.Length == 0) Text("no-servers", "还没有添加服务器", 20, 22, Muted);
             foreach (var s in servers)
                 Toggle(EngineTrialSession.NameOf(s), s.Aggregate, v => Engine.SetAggregate(s.Id, v), KindName(s.Kind), s == servers[0] ? 20 : 10, "aggregate:" + s.Id);
 
-            Subtitle("本地索引");
-            Text("about-index", "在本机保存一份片库目录，用于首字母搜索、单字搜索和跨服务器查找同一部片。启动后只同步新增内容，每 30 天完整同步一次。偶尔用、片库特别大或同步总出错的服务器可以关掉：关掉后删除它的本地索引，搜索时输入两个字以上仍会实时查询这台服务器。", 14);
+            Subtitle("本地索引", "在本机保存一份片库目录，用于首字母搜索、单字搜索和跨服务器查找同一部片。启动后只同步新增内容，每 30 天完整同步一次。偶尔用、片库特别大或同步总出错的服务器可以关掉：关掉后删除它的本地索引，搜索时输入两个字以上仍会实时查询这台服务器。");
             if (servers.Length == 0) Text("no-servers-2", "还没有添加服务器", 20, 22, Muted);
             foreach (var s in servers)
                 Toggle(EngineTrialSession.NameOf(s), s.IndexEnabled, v => Do(async () =>
@@ -146,6 +143,35 @@ internal sealed partial class ShellWindow
                     if (v) Say($"正在读取「{EngineTrialSession.NameOf(s)}」的片库…");
                     await Engine.SetIndexed(s.Id, v);
                 }), s.IndexEnabled ? "已开启" : "已关闭 · 只实时搜索", s == servers[0] ? 20 : 10, "index:" + s.Id);
+            Entry("压缩本地数据库", "精简旧索引、回收空闲空间，保留服务器和观看记录。请先关闭播放，等索引同步结束后操作。", null, () => Do(async () =>
+            {
+                if (shell._playerWindow is not null || shell._mpvPage is not null || shell._openingStream)
+                    throw new FormException("请先关闭播放器，再压缩数据库");
+                if (!IsLoaded || XamlRoot is not { } root || !shell.Showing(this)) return;
+                // A separate WAL connection allows reads, but VACUUM still takes
+                // the writer slot. Keep playback and settings edits out until it returns.
+                Flush();
+                var progress = new ContentDialog
+                {
+                    XamlRoot = root, Title = "压缩本地数据库", PrimaryButtonText = "完成", IsPrimaryButtonEnabled = false,
+                    Content = "正在整理索引并回收空间，请稍候。完成前请勿退出应用。"
+                };
+                var running = true;
+                progress.Closing += (_, e) => e.Cancel = running && !shell._exiting;
+                var shown = progress.ShowAsync();
+                string result;
+                try
+                {
+                    var (before, after) = await Engine.CompactIndex();
+                    result = $"数据库压缩完成，{PlayerRules.FileSize(before)} → {PlayerRules.FileSize(after)}";
+                }
+                catch (Exception e) when (e is not OutOfMemoryException) { result = EngineTrialSession.Describe(e); }
+                running = false;
+                if (shell._exiting || !IsLoaded || XamlRoot != root) return;
+                progress.IsPrimaryButtonEnabled = true;
+                progress.Content = result;
+                await shown;
+            }), action: "压缩", icon: PlayerIcons.CleaningServicesOutlined);
         }
 
         // ---- 接口与网络 ----
@@ -159,13 +185,12 @@ internal sealed partial class ShellWindow
 
         private void BuildNetwork()
         {
-            Text("intro", "所有第三方服务的 API Key、地址集中在这里。哪些服务走反向代理，统一在下面的「反向代理」里设置。");
+            Intro("在这里配置第三方服务的地址、API Key 和反向代理。密钥保存在 Windows 凭据管理器中。弹幕源请到「弹幕」分类管理。");
             BuildProxy();
             BuildTmdb();
             BuildRatings();
             BuildSubtitles();
             BuildDatabases();
-            BuildDanmakuServers();
             Subtitle("应用更新");
             Field("manifest", Typed("manifest", "自定义更新地址（latest.json）", Engine.UpdateManifest, "https://example.com/viora/latest.json", v => Engine.UpdateManifest = v,
                 EngineTrialSession.OfficialBuild ? "留空使用 GitHub Releases" : "预览版留空不检查更新"), 14);
@@ -189,16 +214,14 @@ internal sealed partial class ShellWindow
                 else set(v);
             }, note, gap, "through:" + id);
 
-            Put("through", Heading(20, "经过反向代理的服务"), 24);
-            Text("about-through", Saved.ProxyBase.Length > 0 ? "打开的服务经上面的地址访问；国内直连不稳定的服务打开即可。内网地址始终直连。" : "先填写上面的地址，才能打开下面的开关。", 8);
+            Put("through", Heading(20, "经过反向代理的服务", Saved.ProxyBase.Length > 0 ? "打开的服务经上面的地址访问；国内直连不稳定的服务打开即可。内网地址始终直连。" : "先填写上面的地址，才能打开下面的开关。"), 24);
             var tmdb = Saved.Tmdb;
             var segments = Saved.Segments();
             Through("tmdb", "TMDB", "元数据、推荐和图片（image.tmdb.org）", tmdb.UseProxy, false, v => Saved.Tmdb = tmdb with { UseProxy = v }, 14);
             Through("ratings", "外部评分", "OMDb、Trakt、MDBList（IMDb / 烂番茄 / Metacritic）", Saved.RatingsProxied, true, v => Saved.RatingsProxied = v);
             Through("segments", "片头片尾数据库", "TheIntroDB 等第三方片头片尾数据", segments.UseProxy, false, v => Saved.SaveSegments(segments with { UseProxy = v }));
             Through("update", "应用更新", "检查和下载更新", Engine.UpdateProxied, false, v => Engine.UpdateProxied = v);
-            Put("server-lines", Heading(20, "媒体服务器线路"), 14);
-            Text("about-lines", "勾选后，登录、浏览、图片和视频播放都会经过代理。也可在添加或编辑服务器时勾选。局域网地址始终直连。", 8);
+            Put("server-lines", Heading(20, "媒体服务器线路", "勾选后，登录、浏览、图片和视频播放都会经过代理。也可在添加或编辑服务器时勾选。局域网地址始终直连。"), 14);
             var servers = Engine.VisibleServers();
             if (servers.Length == 0) Text("no-servers", "还没有添加服务器", 16, 20, Muted);
             foreach (var server in servers)
@@ -223,8 +246,7 @@ internal sealed partial class ShellWindow
         {
             var builtin = VioraEngineMethods.TmdbBuiltinAvailable();
             var tmdb = Saved.Tmdb;
-            Subtitle("TMDB（元数据、推荐、中文标题）");
-            Text("about-tmdb", builtin ? "已内置 TMDB 读取令牌，可直接使用；填写自己的令牌后优先使用你的。" : "首页推荐、详情页演职员 / 相似推荐，以及媒体库不是中文时的标题简介补全，都来自 TMDB。", 14, 20, PlayerUi.TextSecondary);
+            Subtitle("TMDB（元数据、推荐、中文标题）", builtin ? "已内置 TMDB 读取令牌，可直接使用；填写自己的令牌后优先使用你的。" : "首页推荐、详情页演职员 / 相似推荐，以及媒体库不是中文时的标题简介补全，都来自 TMDB。");
             Entry("TMDB API", tmdb.BaseUrl.Length > 0 ? tmdb.BaseUrl : "api.themoviedb.org", tmdb.ApiKey.Length > 0 ? "使用自己的令牌" : builtin ? "使用内置令牌" : "未配置", () =>
             {
                 var key = new EngineForm.Field("API Key 或读取令牌", tmdb.ApiKey, secret: true);
@@ -246,8 +268,7 @@ internal sealed partial class ShellWindow
 
         private void BuildRatings()
         {
-            Subtitle("评分（OMDb / Trakt / MDBList）");
-            Text("about-ratings", "进入详情页时按作品 ID 查询。几个服务都给出同一种评分（如 IMDb）时，只显示排在前面的服务的，可以用箭头调整顺序。年龄分级是参考信息，不是详细家长指南。", 14, 20, PlayerUi.TextSecondary);
+            Subtitle("评分（OMDb / Trakt / MDBList）", "进入详情页时按作品 ID 查询。几个服务都给出同一种评分（如 IMDb）时，只显示排在前面的服务的，可以用箭头调整顺序。年龄分级是参考信息，不是详细家长指南。");
             var all = Saved.Ratings();
             for (var i = 0; i < all.Length; i++)
             {
@@ -284,7 +305,8 @@ internal sealed partial class ShellWindow
 
         private void EditRating(RatingService p, string name, string address)
         {
-            var key = new EngineForm.Field(p.Id == "trakt" ? "Trakt Client ID" : name + " API Key", p.ApiKey, secret: true) { Helper = p.BuiltIn ? "留空使用构建时配置的凭据" : "留空清除凭据" };
+            var key = new EngineForm.Field(p.Id == "trakt" ? "Trakt Client ID" : name + " API Key", p.ApiKey, secret: true,
+                help: p.BuiltIn ? "留空使用构建时配置的凭据" : "留空清除凭据");
             var url = new EngineForm.Field("API 地址（可填写 HTTPS 反代，留空恢复默认）", p.BaseUrl, address);
             Form(name + " 评分", p.Id switch
             {
@@ -318,8 +340,7 @@ internal sealed partial class ShellWindow
 
         private void BuildSubtitles()
         {
-            Subtitle("在线字幕");
-            Text("about-subtitles", "播放时「字幕 → 在线搜索字幕」会查下面的来源，下载后直接在本机加载，不写入服务器。", 14, 20, PlayerUi.TextSecondary);
+            Subtitle("在线字幕", "播放时「字幕 → 在线搜索字幕」会查下面的来源，下载后直接在本机加载，不写入服务器。");
             var now = Saved.Subtitles;
             Entry("射手网（伪）", "中文字幕最全；需要自己的 token（assrt.net 注册后在用户中心领取）", now.AssrtToken.Length > 0 ? "已填写 token" : "未填写", () =>
             {
@@ -354,8 +375,7 @@ internal sealed partial class ShellWindow
 
         private void BuildDatabases()
         {
-            Subtitle("片头片尾数据库");
-            Text("about-databases", "媒体服务器没有片头片尾标记时，按下面的顺序查询（取第一个有数据的）。", 14, 20, PlayerUi.TextSecondary);
+            Subtitle("片头片尾数据库", "媒体服务器没有片头片尾标记时，按下面的顺序查询（取第一个有数据的）。");
             var now = Saved.Segments();
             for (var i = 0; i < now.Sources.Length; i++)
             {
@@ -388,52 +408,54 @@ internal sealed partial class ShellWindow
                     }),
                 ]);
             }
-            Text("keys", "API Key 保存在 Windows 凭据管理器中，不写入普通配置文件。", 12);
         }
 
-        private void BuildDanmakuServers()
+        private void BuildDanmakuServers(DanmakuSettings now)
         {
-            Subtitle("弹幕服务器");
-            Text("about-danmaku", "自部署的 danmu_api（弹弹play 兼容接口，聚合腾讯、爱奇艺、优酷、B 站等）。多个时并发搜索，结果合并。", 14, 20, PlayerUi.TextSecondary);
-            var now = Saved.Danmaku;
-            for (var i = 0; i < 3; i++)
+            Subtitle("弹幕源", "默认使用内置弹弹play。最多添加三个兼容 danmu_api 的自定义源，启用后优先匹配，未命中时使用已启用的内置源。");
+            var builtin = VioraEngineMethods.DanmakuBuiltinAvailable();
+            if (builtin)
+                Toggle("内置弹幕源（弹弹play）", now.UseBuiltin, v => Saved.Danmaku = Saved.Danmaku with { UseBuiltin = v });
+            else Text("no-builtin", "当前构建未配置内置弹弹play，可添加自定义源。", 12);
+            for (var i = 0; i < now.Servers.Length; i++)
             {
                 var at = i;
-                var address = i < now.Servers.Length ? now.Servers[i] : "";
-                Entry($"服务器 {i + 1}{(i == 0 ? "" : "（可选）")}", address.Length > 0 ? Masked(address) : "未配置", address.Length > 0 ? "已配置" : null, () =>
-                {
-                    var field = new EngineForm.Field("服务器地址", address, "https://danmu.example.com/87654321");
-                    Form($"弹幕服务器 {at + 1}", "填写自部署的 danmu_api 地址（github.com/huangxd-/danmu_api），格式：https://域名/token，局域网如 http://192.168.1.10:9321/87654321。留空保存即删除。", "保存并测试", async () =>
+                var name = $"自定义源 {i + 1}";
+                var host = Uri.TryCreate(now.Servers[i], UriKind.Absolute, out var u) ? u.Host : "已配置";
+                Entry($"{name} · {host}", null, null, () => Edit(at), action: "编辑", id: $"danmaku:{i}",
+                    more: [EngineForm.Switch(name, !now.DisabledServers.Contains(i), on =>
                     {
-                        var url = VioraEngineMethods.DanmakuNormalizeServer(field.Text);
-                        if (url.Length > 0)
-                            try { await VioraEngineMethods.DanmakuTest(url); }
-                            catch (EngineException e) { Say("连接失败：" + EngineTrialSession.Describe(e)); return false; }
-                        var list = Saved.Danmaku.Servers.ToList();
-                        if (at < list.Count) list[at] = url;
-                        else list.Add(url);
-                        Saved.Danmaku = Saved.Danmaku with { Servers = list.Where(x => x.Length > 0).ToArray() };
-                        Say(url.Length == 0 ? $"已删除弹幕服务器 {at + 1}" : "弹幕服务器连接成功");
-                        return true;
-                    }, field);
-                }, i == 0 ? 16 : 12, id: $"danmaku:{i}");
+                        var current = Saved.Danmaku;
+                        if (current.Servers.SequenceEqual(now.Servers)) Saved.Danmaku = current.SetActive(at, on);
+                        else Say("弹幕源列表已变更，请重新操作");
+                        Draw();
+                    })]);
             }
-            var builtin = VioraEngineMethods.DanmakuBuiltinAvailable();
-            Toggle("内置弹幕源（弹弹play）", now.UseBuiltin && builtin, v =>
-            {
-                if (builtin) Saved.Danmaku = Saved.Danmaku with { UseBuiltin = v };
-                else Say("这个版本没有内置弹弹play 的 AppId");
-            }, builtin ? "不用自己部署也能看弹幕；配置了上面的服务器时，自动匹配优先用自己的服务器，匹配不上再用弹弹play"
-                : "这个版本没有内置弹弹play 的 AppId，暂时不能使用（正式发布的版本内置）", 20);
+            if (now.Servers.Length < 3)
+                Entry("添加自定义弹幕源", null, null, () => Edit(now.Servers.Length), action: "添加", icon: PlayerIcons.Add);
+            if (now.ActiveServers.Length == 0 && !(builtin && now.UseBuiltin))
+                Text("no-source", "当前没有启用的弹幕源", 12, 18, Warn);
+            Subtitle("显示与过滤");
 
-            // Only the ends of the token show.
-            static string Masked(string url)
+            void Edit(int at)
             {
-                if (!Uri.TryCreate(url, UriKind.Absolute, out var u)) return "已配置";
-                var parts = u.AbsolutePath.Trim('/').Split('/');
-                var token = parts[^1];
-                parts[^1] = token.Length <= 6 ? "••••" : $"{token[..2]}••••{token[^2..]}";
-                return $"{u.Scheme}://{u.Authority}/{string.Join('/', parts)}";
+                var adding = at == now.Servers.Length;
+                var field = new EngineForm.Field("服务器地址", adding ? "" : now.Servers[at], "https://danmu.example.com/token", secret: true);
+                Form(adding ? "添加弹幕源" : $"编辑自定义源 {at + 1}",
+                    "填写兼容 danmu_api 的完整地址，包含令牌。" + (adding ? "" : "清空地址并保存即可删除。"), "保存并测试", async () =>
+                {
+                    var url = VioraEngineMethods.DanmakuNormalizeServer(field.Text);
+                    _ = now.EditSource(at, url);
+                    if (url.Length > 0)
+                        try { await VioraEngineMethods.DanmakuTest(url); }
+                        catch (EngineException e) { Say("连接失败：" + EngineTrialSession.Describe(e)); return false; }
+                    var current = Saved.Danmaku;
+                    if (!FormOpen || !shell.Showing(this)) return false;
+                    if (!current.Servers.SequenceEqual(now.Servers)) { Say("弹幕源已变更，请重新打开编辑"); return false; }
+                    Saved.Danmaku = current.EditSource(at, url);
+                    Say(url.Length == 0 ? "已删除弹幕源" : "弹幕源连接成功");
+                    return true;
+                }, field);
             }
         }
 
@@ -464,7 +486,7 @@ internal sealed partial class ShellWindow
 
         private void BuildParental()
         {
-            Intro("儿童模式下：隐藏标记了「R18」的服务器；按年龄分级过滤影片（服务器按分级过滤，Viora 再检查一遍）；首页推荐换成适合儿童的动画和家庭影片。关闭儿童模式需要家长 PIN。");
+            Intro("儿童模式下：隐藏标记了「R18」的服务器；按年龄分级过滤影片（服务器按分级过滤，Viora 再检查一遍）；首页推荐换成适合儿童的动画和家庭影片。关闭儿童模式需要家长 PIN。在资源库编辑服务器并勾选 R18，即可在儿童模式下隐藏整个服务器。");
             (int, string)[] ages = [(7, "7 岁以下"), (12, "12 岁以下"), (16, "16 岁以下")];
             var kids = Saved.Parental();
             if (kids.Enabled)
@@ -485,7 +507,7 @@ internal sealed partial class ShellWindow
                 Put("enter", on, 24, on);
             }
             var hidden = Engine.Servers().Count(s => s.Adult);
-            Text("adult", hidden == 0 ? "提示：在「资源库 → 编辑服务器」里勾选 R18 的服务器，儿童模式下会整个隐藏。" : $"已标记 R18 的服务器 {hidden} 台，儿童模式下整个隐藏。", 20);
+            if (hidden > 0) Text("adult", $"已标记 R18 的服务器 {hidden} 台，儿童模式下整个隐藏。", 20);
         }
 
         private void EnterKids()

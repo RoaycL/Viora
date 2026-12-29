@@ -379,8 +379,9 @@ internal sealed partial class EngineTrialSession
     private DanmakuConfig? DanmakuSources()
     {
         var s = Settings.Danmaku;
-        return s.Servers.Length == 0 && !(s.UseBuiltin && VioraEngineMethods.DanmakuBuiltinAvailable()) ? null
-            : new DanmakuConfig(s.Servers, s.UseBuiltin, Options.Convert, Options.Colors, Options.BlockWords, Options.SearchBlockWords, Options.DanmakuCount);
+        var sources = s.ActiveServers;
+        return sources.Length == 0 && !(s.UseBuiltin && VioraEngineMethods.DanmakuBuiltinAvailable()) ? null
+            : new DanmakuConfig(sources, s.UseBuiltin, Options.Convert, Options.Colors, Options.BlockWords, Options.SearchBlockWords, Options.DanmakuCount);
     }
 
     public bool DanmakuReady => DanmakuSources() is not null;

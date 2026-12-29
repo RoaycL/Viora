@@ -6,7 +6,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{serve, Seen};
+use common::{serve, serve_raw, Seen};
 use serde_json::{json, Value};
 use viora_engine::danmaku::{
     danmaku_choice, danmaku_load, danmaku_resolve, danmaku_search, danmaku_set_choice,
@@ -335,4 +335,151 @@ async fn nothing_fits_gives_none() {
     none.use_builtin = false;
     let t = danmaku_target("srv".into(), episode("天外", 1, 2));
     assert!(danmaku_resolve(store, none, t).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn filtered_hit_does_not_steal_the_id_of_a_clean_result() {
+    let (base, _) = serve(Box::new(|_| {
+        (
+            200,
+            json!({"animes": [
+                {"animeId":7,"animeTitle":"天外 解说"},
+                {"animeId":7,"animeTitle":"天外"}
+            ]})
+            .to_string(),
+        )
+    }));
+    let mut cfg = config(&base);
+    cfg.use_builtin = false;
+    let found = danmaku_search(cfg, "天外".into(), None, false).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].title, "天外");
+}
+
+#[tokio::test]
+async fn missing_lists_are_errors_but_explicit_empty_comments_are_valid() {
+    let (base, _) = serve(Box::new(|s| {
+        if s.target.contains("/comment/1?") {
+            (200, r#"{"comments":[]}"#.into())
+        } else {
+            (200, r#"{"error":"backend offline"}"#.into())
+        }
+    }));
+    let cfg = config(&base);
+    let url = format!("{base}/{TOKEN}");
+    assert!(danmaku_load(cfg.clone(), url.clone(), 1, "".into())
+        .await
+        .unwrap()
+        .comments
+        .is_empty());
+    assert!(matches!(
+        danmaku_load(cfg, url.clone(), 2, "".into()).await,
+        Err(Error::InvalidResponse(_))
+    ));
+    assert!(matches!(
+        danmaku_test(url).await,
+        Err(Error::InvalidResponse(_))
+    ));
+}
+
+#[tokio::test]
+async fn oversized_episode_is_rejected_from_headers_before_a_short_read() {
+    let (base, _) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n".to_vec()
+    }));
+    let error = danmaku_load(config(&base), format!("{base}/{TOKEN}"), 1, String::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidResponse(_)));
+    let message = error.to_string();
+    assert!(message.contains("reason=body_too_large") && message.contains("64 MiB"));
+    assert!(!message.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn late_failure_and_trailing_junk_cannot_publish_or_cache_partial_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = AtomicUsize::new(0);
+    let (base, seen) = serve(Box::new(move |_| {
+        let body = match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => r#"{"comments":[{"p":"1","m":"stale"}],"success":false}"#,
+            1 => r#"{"comments":[{"p":"1","m":"stale"}]}trailing"#,
+            _ => r#"{"comments":[null,{"p":"2","m":null,"message":"ok"}]}"#,
+        };
+        (200, body.to_string())
+    }));
+    let load = || danmaku_load(config(&base), format!("{base}/{TOKEN}"), 8, String::new());
+    assert!(matches!(load().await, Err(Error::ServerError(_))));
+    assert!(matches!(load().await, Err(Error::InvalidResponse(_))));
+    assert_eq!(load().await.unwrap().comments[0].text, "ok");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn large_episode_filters_before_sampling_and_does_not_keep_the_raw_track() {
+    use std::fmt::Write;
+    let (base, seen) = serve(Box::new(|_| {
+        let mut body = String::from(r#"{"comments":["#);
+        for i in (1..=110_000).rev() {
+            let message = if i > 9 { "剧透" } else { "可以看" };
+            write!(body, r#"{{"p":"{i},1,42","m":"{message}"}}, "#).unwrap();
+        }
+        body.push_str(r#"{"p":"0,5,0,255,1,2,3,4","message":"最后一条"}]}"#);
+        (200, body)
+    }));
+    let mut cfg = config(&base);
+    cfg.max_count = 10;
+    let server = format!("{base}/{TOKEN}");
+    let track = danmaku_load(cfg.clone(), server.clone(), 9, String::new())
+        .await
+        .unwrap();
+    assert_eq!(track.comments.len(), 10);
+    assert_eq!(track.comments[0].text, "最后一条");
+    assert_eq!(track.comments[0].color, 255);
+    assert!(track
+        .comments
+        .windows(2)
+        .all(|w| w[0].time_ms < w[1].time_ms));
+    cfg.block_words.clear();
+    cfg.max_count = 3000;
+    let again = danmaku_load(cfg, server, 9, String::new()).await.unwrap();
+    assert_eq!(again.comments.len(), 3000);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn concurrent_picks_for_different_seasons_survive_and_bad_history_is_preserved() {
+    let store = Store::in_memory().unwrap();
+    let pick = DanmakuChoice {
+        server: None,
+        anime_id: None,
+        anime_title: None,
+        offset: 1,
+        shift_ms: -10,
+    };
+    let start = std::sync::Barrier::new(12);
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let (store, pick, start) = (store.clone(), pick.clone(), &start);
+            scope.spawn(move || {
+                start.wait();
+                danmaku_set_choice(store, format!("srv/title/s{i}"), pick).unwrap();
+            });
+        }
+    });
+    for i in 0..12 {
+        assert_eq!(
+            danmaku_choice(store.clone(), format!("srv/title/s{i}"))
+                .unwrap()
+                .as_ref(),
+            Some(&pick)
+        );
+    }
+    let key = "danmaku.choices.v1";
+    store.set_setting(key.into(), Some("[".into())).unwrap();
+    assert!(matches!(
+        danmaku_set_choice(store.clone(), "next".into(), pick),
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(store.setting(key.into()).unwrap().as_deref(), Some("["));
 }

@@ -3,7 +3,7 @@
 //! UI never branches on the server kind. Arguments are checked here, before
 //! any request, and every failure is logged with the operation that failed.
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::RwLock;
 
@@ -19,7 +19,7 @@ use crate::segments::{self, Lookup, SegmentConfig, SegmentResult};
 use crate::store::Store;
 use crate::{ClientIdentity, Error};
 
-enum Client {
+pub(crate) enum Client {
     Emby(EmbyClient),
     Plex(PlexClient),
     Fnos(FnosClient),
@@ -116,27 +116,36 @@ fn limit_arg(limit: i32) -> Result<(), Error> {
 #[derive(uniffi::Object)]
 pub struct ServerAccount {
     client: RwLock<Client>,
+    ratings_scope: OnceLock<String>,
     kind: ServerKind,
     username: String,
 }
 
+impl Drop for ServerAccount {
+    fn drop(&mut self) {
+        self.forget_ratings();
+    }
+}
+
 impl ServerAccount {
-    fn verify_owner(&self, client: &Client, server: &str, scope: &str) -> Result<(), Error> {
-        let user = match client {
+    fn user_id(client: &Client) -> Option<String> {
+        match client {
             Client::Emby(c) => c.session().map(|s| s.user_id.clone()),
             Client::Plex(c) => c.session().map(|s| s.user_id.clone()),
             Client::Fnos(c) => c.session().map(|s| s.user_id),
-        };
+        }
+    }
+
+    fn verify_owner(&self, client: &Client, server: &str, scope: &str) -> Result<(), Error> {
+        let user = Self::user_id(client);
         if user.is_none() {
-            return Err(Error::NotSignedIn(
-                "playback requires a signed-in account".into(),
-            ));
+            return Err(Error::NotSignedIn("a signed-in account is required".into()));
         }
         if crate::store::account_scope(server.into(), self.kind, self.username.clone(), user)
             != scope
         {
             return Err(Error::InvalidArgument(
-                "playback account_scope does not match the signed-in account".into(),
+                "account_scope does not match the signed-in account and server_id".into(),
             ));
         }
         Ok(())
@@ -167,13 +176,40 @@ impl ServerAccount {
         dispatch!(&*client, "report", c => c.report(event.kind, event.source, event.position_ms, event.session, event.paused).await)
     }
 
-    /// Key for kids-mode memory of series ratings (one per account object).
-    fn scope(&self) -> String {
-        format!("{:p}", self)
+    /// A server object can be reused for another login. Reads and resets
+    /// below run under the corresponding client read and write guards.
+    fn scope(&self) -> &str {
+        self.ratings_scope.get_or_init(|| crate::net::random_hex(2))
+    }
+
+    fn forget_ratings(&self) {
+        if let Some(scope) = self.ratings_scope.get() {
+            crate::parental::forget(scope);
+        }
     }
 
     fn kids(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
-        crate::parental::filter(&self.scope(), items)
+        crate::parental::filter(self.scope(), items)
+    }
+
+    /// Check ownership before taking a sync ticket. Hold one read guard across
+    /// the provider calls so restore/login cannot mix two users in a snapshot.
+    pub(crate) async fn index_client(
+        &self,
+        server: &str,
+        scope: &str,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, Client>, Error> {
+        id_arg("sync_index server_id", server)?;
+        let client = self.client.read().await;
+        self.verify_owner(&client, server, scope)
+            .map_err(|e| e.context("sync_index"))?;
+        Ok(client)
+    }
+}
+
+impl Client {
+    pub(crate) async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
+        dispatch!(self, "libraries", c => c.libraries().await)
     }
 
     /// The whole library without kids-mode filtering: the index keeps every
@@ -182,13 +218,12 @@ impl ServerAccount {
         &self,
         library: &MediaLibrary,
     ) -> Result<Vec<MediaItem>, Error> {
-        let client = self.client.read().await;
-        let result = match &*client {
+        let result = match self {
             Client::Emby(c) => c.library_items(&library.id).await,
             Client::Plex(c) => c.section_items(library).await,
             Client::Fnos(c) => c.library_items(&library.id).await,
         };
-        traced(client.name(), "library_items", result)
+        traced(self.name(), "library_items", result)
     }
 
     /// Index sync: items saved since `since_ms` across the account, or None
@@ -197,7 +232,7 @@ impl ServerAccount {
         &self,
         since_ms: i64,
     ) -> Result<Option<Vec<MediaItem>>, Error> {
-        match &*self.client.read().await {
+        match self {
             Client::Emby(c) => traced(
                 c.provider(),
                 "changed_since",
@@ -238,6 +273,7 @@ impl ServerAccount {
         };
         Ok(Arc::new(Self {
             client: RwLock::new(client),
+            ratings_scope: OnceLock::new(),
             kind,
             username,
         }))
@@ -248,6 +284,9 @@ impl ServerAccount {
         id_arg("user_id", &user_id)?;
         id_arg("token", &token)?;
         let mut client = self.client.write().await;
+        if Self::user_id(&client).as_deref() != Some(&user_id) {
+            self.forget_ratings();
+        }
         match &mut *client {
             Client::Emby(c) => c.set_session(&user_id, &token),
             Client::Plex(c) => c.set_session(&user_id, &token),
@@ -272,23 +311,32 @@ impl ServerAccount {
     // Emby/Plex lend the session, fnOS returns it owned.
     #[allow(clippy::map_clone)]
     pub async fn login(&self, password: String) -> Result<Session, Error> {
-        dispatch!(&mut *self.client.write().await, "login", c => c.login(&password).await.map(|s| s.clone()))
+        let mut client = self.client.write().await;
+        let previous = Self::user_id(&client);
+        let signed =
+            dispatch!(&mut *client, "login", c => c.login(&password).await.map(|s| s.clone()))?;
+        if previous.as_deref() != Some(&signed.user_id) {
+            self.forget_ratings();
+        }
+        Ok(signed)
     }
 
     pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
-        dispatch!(&*self.client.read().await, "libraries", c => c.libraries().await)
+        self.client.read().await.libraries().await
     }
 
     /// Complete library or an error; never a partial list.
     pub async fn library_items(&self, library_id: String) -> Result<Vec<MediaItem>, Error> {
         id_arg("library_id", &library_id)?;
-        dispatch!(&*self.client.read().await, "library_items", c => c.library_items(&library_id).await)
+        let client = self.client.read().await;
+        dispatch!(&*client, "library_items", c => c.library_items(&library_id).await)
             .map(|v| self.kids(v))
     }
 
     pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
         limit_arg(limit)?;
-        Ok(self.kids(self.client.read().await.resume(limit).await?))
+        let client = self.client.read().await;
+        Ok(self.kids(client.resume(limit).await?))
     }
 
     pub async fn latest(
@@ -300,14 +348,16 @@ impl ServerAccount {
         if let Some(id) = &library_id {
             id_arg("library_id", id)?;
         }
-        dispatch!(&*self.client.read().await, "latest", c => c.latest(library_id.as_deref(), limit).await)
+        let client = self.client.read().await;
+        dispatch!(&*client, "latest", c => c.latest(library_id.as_deref(), limit).await)
             .map(|v| self.kids(v))
     }
 
     /// 「最近看过」: watched films and episodes, last played first.
     pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
         limit_arg(limit)?;
-        Ok(self.kids(self.client.read().await.recently_played(limit).await?))
+        let client = self.client.read().await;
+        Ok(self.kids(client.recently_played(limit).await?))
     }
 
     /// Continue Watching followed by Recently Played, up to `limit` each.
@@ -348,8 +398,8 @@ impl ServerAccount {
         if term.is_empty() {
             return Ok(vec![]);
         }
-        dispatch!(&*self.client.read().await, "search", c => c.search(term, limit).await)
-            .map(|v| self.kids(v))
+        let client = self.client.read().await;
+        dispatch!(&*client, "search", c => c.search(term, limit).await).map(|v| self.kids(v))
     }
 
     pub async fn item(&self, id: String) -> Result<MediaItem, Error> {
@@ -427,8 +477,8 @@ impl ServerAccount {
 
     pub async fn seasons(&self, series_id: String) -> Result<Vec<MediaItem>, Error> {
         id_arg("series_id", &series_id)?;
-        dispatch!(&*self.client.read().await, "seasons", c => c.seasons(&series_id).await)
-            .map(|v| self.kids(v))
+        let client = self.client.read().await;
+        dispatch!(&*client, "seasons", c => c.seasons(&series_id).await).map(|v| self.kids(v))
     }
 
     pub async fn episodes(
@@ -440,14 +490,16 @@ impl ServerAccount {
         if let Some(id) = &season_id {
             id_arg("season_id", id)?;
         }
-        dispatch!(&*self.client.read().await, "episodes", c => c.episodes(&series_id, season_id.as_deref()).await)
+        let client = self.client.read().await;
+        dispatch!(&*client, "episodes", c => c.episodes(&series_id, season_id.as_deref()).await)
             .map(|v| self.kids(v))
     }
 
     pub async fn next_up(&self, series_id: String) -> Result<Option<MediaItem>, Error> {
         id_arg("series_id", &series_id)?;
-        dispatch!(&*self.client.read().await, "next_up", c => c.next_up(&series_id).await)
-            .map(|n| n.filter(|i| crate::parental::keep(&self.scope(), i)))
+        let client = self.client.read().await;
+        dispatch!(&*client, "next_up", c => c.next_up(&series_id).await)
+            .map(|n| n.filter(|i| crate::parental::keep(self.scope(), i)))
     }
 
     pub async fn playback_info(

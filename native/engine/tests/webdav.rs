@@ -277,3 +277,99 @@ async fn download_without_a_cloud_file_says_so() {
         "{result:?}"
     );
 }
+
+#[tokio::test]
+async fn a_local_edit_during_get_is_merged_instead_of_silently_deleted() {
+    let store = Store::in_memory().unwrap();
+    let host = Device::new(&["home"]);
+    let during_get = host.clone();
+    let (base, log) = serve_raw(Box::new(move |seen| {
+        if seen.method == "GET" {
+            during_get.0.lock().unwrap()["servers"] = json!(["home", "local"]);
+            respond(
+                200,
+                Some(2),
+                r#"{"viora":1,"rev":"other","servers":["remote"]}"#,
+            )
+        } else {
+            respond(201, None, "")
+        }
+    }));
+    let cfg = config(&base, "");
+    webdav_sync(store.clone(), cfg.clone(), host.clone(), SyncMode::Upload)
+        .await
+        .unwrap();
+    let outcome = webdav_sync(store, cfg, host.clone(), SyncMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(outcome.action, SyncAction::Merged);
+    assert_eq!(host.servers(), ["home", "local", "remote"]);
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.last().unwrap().header("If-Match"), Some("\"v2\""));
+}
+
+#[tokio::test]
+async fn cloud_without_etag_or_revision_must_be_compared_before_upload() {
+    let store = Store::in_memory().unwrap();
+    let host = Device::new(&["local"]);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let (base, log) = serve_raw(Box::new(move |seen| {
+        if seen.method != "GET" {
+            return respond(201, None, "");
+        }
+        let version = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let files = if version == 0 {
+            json!(["a"])
+        } else {
+            json!(["a", "b"])
+        };
+        respond(200, None, &json!({"viora":1,"servers":files}).to_string())
+    }));
+    webdav_sync(store, config(&base, ""), host.clone(), SyncMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(host.servers(), ["a", "b", "local"]);
+    let writes: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "PUT")
+        .cloned()
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].body.contains("\"b\""));
+}
+
+#[tokio::test]
+async fn a_failed_host_apply_cannot_acknowledge_or_upload_the_remote_file() {
+    struct Broken;
+    impl SyncHost for Broken {
+        fn payload(&self) -> String {
+            json!({"viora":1,"servers":["local"]}).to_string()
+        }
+        fn apply(&self, _: String, _: bool) -> String {
+            panic!("simulated foreign callback failure")
+        }
+    }
+    let (base, dav, log) = dav_server();
+    dav.lock().unwrap().file = Some((
+        json!({"viora":1,"servers":["remote"],"rev":"r1"}).to_string(),
+        1,
+    ));
+    let cfg = config(&base, "");
+    let store = Store::in_memory().unwrap();
+    for mode in [SyncMode::Download, SyncMode::Auto] {
+        let err = webdav_sync(store.clone(), cfg.clone(), Arc::new(Broken), mode)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Storage(_)));
+        assert!(err.to_string().contains("stage=apply"));
+    }
+    assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));
+    let host = Device::new(&["local"]);
+    let next = webdav_sync(store, cfg, host.clone(), SyncMode::Auto)
+        .await
+        .unwrap();
+    assert_eq!(next.action, SyncAction::Merged);
+    assert_eq!(host.servers(), ["local", "remote"]);
+}

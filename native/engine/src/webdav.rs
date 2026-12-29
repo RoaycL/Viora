@@ -120,22 +120,32 @@ pub async fn webdav_sync(
     static RUNNING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = RUNNING.lock().await;
     let dav = Dav::new(&config)?;
-    for attempt in 0..3 {
-        match sync_once(&store, &dav, &config, host.as_ref(), mode).await {
-            Err(Conflict::Changed) if attempt < 2 => {
+    let started = Instant::now();
+    for attempt in 1..=3 {
+        let result = match sync_once(&store, &dav, &config, host.as_ref(), mode).await {
+            Err(Conflict::Changed) if attempt < 3 => {
                 emit(
                     Level::Info,
-                    "webdav: cloud file changed while syncing; retrying",
+                    &format!("operation=webdav_sync mode={mode:?} attempt={attempt} outcome=conflict retry=true"),
                 );
+                continue;
             }
-            Err(Conflict::Changed) => {
-                return Err(Error::ServerError(
-                    "webdav: the cloud file kept changing on another device; sync again".into(),
-                ))
-            }
-            Err(Conflict::Failed(e)) => return Err(e.context("webdav_sync")),
-            Ok(outcome) => return Ok(outcome),
-        }
+            Err(Conflict::Changed) => Err(Error::ServerError(
+                "webdav: the cloud file kept changing on another device; sync again".into(),
+            )),
+            Err(Conflict::Failed(e)) => Err(e.context("webdav_sync")),
+            Ok(outcome) => Ok(outcome),
+        };
+        let (level, outcome) = match &result {
+            Ok(o) => (Level::Info, format!("{:?}", o.action)),
+            Err(e) => (Level::Warn, format!("failed errorCode={}", e.code())),
+        };
+        let elapsed = started.elapsed().as_millis();
+        emit(
+            level,
+            &format!("operation=webdav_sync mode={mode:?} attempt={attempt} outcome={outcome} elapsedMs={elapsed}"),
+        );
+        return result;
     }
     unreachable!("the last attempt returns")
 }
@@ -158,10 +168,21 @@ impl From<Error> for Conflict {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Deserialize)]
 struct State {
     hash: Option<String>,
     rev: Option<String>,
+}
+
+// UniFFI maps an exception from an infallible String callback to an unwind.
+// Convert only the host boundary. Never acknowledge a failed import or expose
+// the foreign exception text, which can contain settings.
+fn host_call(stage: &str, call: impl FnOnce() -> String) -> Result<String, Error> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|_| {
+        Error::Storage(format!(
+            "webdav stage={stage}: 本机配置读写失败，未确认同步"
+        ))
+    })
 }
 
 async fn sync_once(
@@ -171,9 +192,22 @@ async fn sync_once(
     host: &dyn SyncHost,
     mode: SyncMode,
 ) -> Result<SyncOutcome, Conflict> {
-    let local = parse_payload(&host.payload(), "SyncHost::payload")?;
+    // A settings edit made during a slow GET must participate in the merge.
+    // Using a stale pre-GET snapshot could classify that edit as "unchanged"
+    // and replace the user's new servers with the cloud list.
+    let remote = if mode == SyncMode::Upload {
+        None
+    } else {
+        read_remote(dav, config).await?
+    };
+    let read_local = || {
+        parse_payload(
+            &host_call("payload", || host.payload())?,
+            "SyncHost::payload",
+        )
+    };
+    let local = read_local()?;
     let local_hash = hash_of(&local);
-    let state = load_state(store, config);
     let done = |action, from: Option<String>, applied| SyncOutcome {
         action,
         from,
@@ -184,7 +218,7 @@ async fn sync_once(
         upload(store, dav, config, local, &local_hash, None, false).await?;
         return Ok(done(SyncAction::Uploaded, None, None));
     }
-    let Some((remote, etag)) = read_remote(dav, config).await? else {
+    let Some((remote, etag)) = remote else {
         if mode == SyncMode::Download {
             return Err(
                 Error::ItemUnavailable("webdav: no config file in the cloud yet".into()).into(),
@@ -200,63 +234,49 @@ async fn sync_once(
         .map(str::trim)
         .filter(|f| !f.is_empty())
         .map(str::to_owned);
+    let state = if mode == SyncMode::Auto {
+        load_state(store, config)?
+    } else {
+        State::default()
+    };
     let remote_changed = rev.is_none() || rev != state.rev;
     let local_changed = Some(&local_hash) != state.hash.as_ref();
 
     if mode == SyncMode::Download || (remote_changed && !local_changed) {
-        let applied = host.apply(Value::Object(remote).to_string(), true);
-        let now = hash_of(&parse_payload(&host.payload(), "SyncHost::payload")?);
+        let text = Value::Object(remote).to_string();
+        let applied = host_call("apply", || host.apply(text, true))?;
+        let now = hash_of(&read_local()?);
         save_state(store, config, &now, rev.as_deref())?;
         return Ok(done(SyncAction::Downloaded, from, Some(applied)));
     }
-    // A strong ETag makes the write conditional (412 if someone wrote since).
-    // Without one, re-read the rev just before writing.
+    if !local_changed {
+        return Ok(done(SyncAction::Unchanged, from, None));
+    }
     let strong = etag.filter(|e| e.len() >= 2 && e.starts_with('"') && e.ends_with('"'));
-    let check_unchanged = || async {
-        if strong.is_some() {
-            return Ok(());
-        }
-        let now = read_remote(dav, config).await?;
-        let now_rev =
-            now.and_then(|(r, _)| r.get("rev").and_then(Value::as_str).map(str::to_owned));
-        if now_rev != rev {
-            return Err(Conflict::Changed);
-        }
-        Ok(())
-    };
-    if remote_changed && local_changed {
-        let applied = host.apply(Value::Object(remote).to_string(), false);
-        let merged = parse_payload(&host.payload(), "SyncHost::payload")?;
+    let (payload, hash, outcome) = if remote_changed {
+        let text = serde_json::to_string(&remote).expect("JSON values serialize");
+        let applied = host_call("apply", || host.apply(text, false))?;
+        let merged = read_local()?;
         let merged_hash = hash_of(&merged);
-        check_unchanged().await?;
-        upload(
-            store,
-            dav,
-            config,
+        (
             merged,
-            &merged_hash,
-            strong.as_deref(),
-            false,
+            merged_hash,
+            done(SyncAction::Merged, from, Some(applied)),
         )
-        .await?;
-        return Ok(done(SyncAction::Merged, from, Some(applied)));
+    } else {
+        (local, local_hash, done(SyncAction::Uploaded, None, None))
+    };
+    // Without If-Match the GET/PUT pair cannot be atomic. Check the entire
+    // file, including legacy files with no revision, immediately before PUT.
+    if strong.is_none()
+        && read_remote(dav, config)
+            .await?
+            .is_none_or(|(current, _)| current != remote)
+    {
+        return Err(Conflict::Changed);
     }
-    if local_changed {
-        check_unchanged().await?;
-        upload(
-            store,
-            dav,
-            config,
-            local,
-            &local_hash,
-            strong.as_deref(),
-            false,
-        )
-        .await?;
-        return Ok(done(SyncAction::Uploaded, None, None));
-    }
-    save_state(store, config, &local_hash, rev.as_deref())?;
-    Ok(done(SyncAction::Unchanged, from, None))
+    upload(store, dav, config, payload, &hash, strong.as_deref(), false).await?;
+    Ok(outcome)
 }
 
 fn parse_payload(text: &str, what: &str) -> Result<Map<String, Value>, Error> {
@@ -285,16 +305,12 @@ fn state_key(config: &WebDavConfig) -> String {
     format!("{STATE_KEY}.{id}")
 }
 
-fn load_state(store: &Store, config: &WebDavConfig) -> State {
-    let raw = store.setting(state_key(config)).ok().flatten();
-    let Some(v) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
-        return State::default();
+fn load_state(store: &Store, config: &WebDavConfig) -> Result<State, Error> {
+    let Some(raw) = store.setting(state_key(config))? else {
+        return Ok(State::default());
     };
-    let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-    State {
-        hash: field("hash"),
-        rev: field("rev"),
-    }
+    serde_json::from_str(&raw)
+        .map_err(|e| Error::Storage(format!("webdav_sync stage=load_state: {e}")))
 }
 
 fn save_state(

@@ -5,8 +5,8 @@
 //! when neither has one (servers often rate only the series). Servers
 //! marked adult are hidden by the host with `parental_server_visible`.
 //! The PIN is kept only as a salted hash.
-use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 use sha2::{Digest, Sha256};
 
@@ -26,7 +26,13 @@ pub struct ParentalConfig {
 
 static ACTIVE: RwLock<Option<ParentalConfig>> = RwLock::new(None);
 /// Series ratings seen in lists, for episodes that have none.
-static SERIES: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+#[derive(Default)]
+struct SeriesRatings {
+    values: HashMap<(String, String), Option<String>>,
+    order: VecDeque<(String, String)>,
+}
+
+static SERIES: LazyLock<Mutex<SeriesRatings>> = LazyLock::new(Mutex::default);
 const SERIES_LIMIT: usize = 4000;
 
 /// Turns filtering on (`enabled`) or off for every list from now on.
@@ -67,27 +73,37 @@ fn allows(config: &ParentalConfig, rating: Option<&str>) -> bool {
     }
 }
 
-fn series_key(account: &str, series_id: &str) -> String {
-    format!("{account}/{series_id}")
+/// Release a login's history on a user change or when the account closes.
+pub(crate) fn forget(account: &str) {
+    let mut ratings = SERIES.lock().unwrap_or_else(|e| e.into_inner());
+    ratings.values.retain(|(owner, _), _| owner != account);
+    ratings.order.retain(|(owner, _)| owner != account);
 }
 
-/// Remembers the ratings of series in a list (episodes inherit them).
+/// Bound cross-page history without forgetting all servers at once.
 pub fn remember(account: &str, items: &[MediaItem]) {
-    let mut guard = SERIES.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
+    let mut ratings = SERIES.lock().unwrap_or_else(|e| e.into_inner());
     for it in items.iter().filter(|i| i.kind == ItemKind::Series) {
-        map.insert(series_key(account, &it.id), it.official_rating.clone());
-    }
-    if map.len() > SERIES_LIMIT {
-        map.clear();
+        let key = (account.to_owned(), it.id.clone());
+        if let Some(previous) = ratings.values.get_mut(&key) {
+            previous.clone_from(&it.official_rating);
+            continue;
+        }
+        if ratings.order.len() == SERIES_LIMIT {
+            if let Some(expired) = ratings.order.pop_front() {
+                ratings.values.remove(&expired);
+            }
+        }
+        ratings.order.push_back(key.clone());
+        ratings.values.insert(key, it.official_rating.clone());
     }
 }
 
 fn series_rating(account: &str, series_id: &str) -> Option<String> {
     let guard = SERIES.lock().unwrap_or_else(|e| e.into_inner());
     guard
-        .as_ref()?
-        .get(&series_key(account, series_id))
+        .values
+        .get(&(account.to_owned(), series_id.to_owned()))
         .cloned()
         .flatten()
 }
@@ -109,7 +125,7 @@ fn item_allowed(
     item: &MediaItem,
     series: Option<String>,
 ) -> bool {
-    if item.official_rating.is_none() && item.kind == ItemKind::Episode {
+    if inherits(item) {
         let inherited = series.or_else(|| {
             item.series_id
                 .as_deref()
@@ -124,16 +140,54 @@ fn item_allowed(
     allows(config, item.official_rating.as_deref())
 }
 
+fn inherits(item: &MediaItem) -> bool {
+    item.kind == ItemKind::Episode
+        && item
+            .official_rating
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty())
+}
+
 /// Applied by the engine to every list when kids mode is on.
-pub fn filter(account: &str, items: Vec<MediaItem>) -> Vec<MediaItem> {
-    remember(account, &items);
-    match active() {
-        None => items,
-        Some(c) => items
-            .into_iter()
-            .filter(|i| item_allowed(&c, account, i, None))
-            .collect(),
+pub fn filter(account: &str, mut items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let Some(c) = active() else {
+        remember(account, &items);
+        return items;
+    };
+
+    // Only track parents needed by this batch. Resolve inherited ratings
+    // before retention can evict them, regardless of parent/child ordering.
+    let mut parents = HashMap::new();
+    for child in items.iter().filter(|i| inherits(i)) {
+        if let Some(id) = &child.series_id {
+            parents
+                .entry(id.clone())
+                .or_insert_with(|| item_allowed(&c, account, child, None));
+        }
     }
+    if !parents.is_empty() {
+        for series in items.iter().filter(|i| i.kind == ItemKind::Series) {
+            if let Some(allowed) = parents.get_mut(&series.id) {
+                *allowed = series
+                    .official_rating
+                    .as_deref()
+                    .is_none_or(|r| allows(&c, Some(r)));
+            }
+        }
+    }
+    remember(account, &items);
+    items.retain(|i| {
+        if inherits(i) {
+            i.series_id
+                .as_ref()
+                .and_then(|id| parents.get(id))
+                .copied()
+                .unwrap_or(true)
+        } else {
+            allows(&c, i.official_rating.as_deref())
+        }
+    });
+    items
 }
 
 /// Whether one item passes (for single-item reads like next-up).

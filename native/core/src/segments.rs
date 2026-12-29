@@ -7,7 +7,7 @@
 //!
 //! Policy only. The host fetches each provider (bounded, concurrently), keeps
 //! the cache and settings, and seeks the player. Times are milliseconds.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SegmentKind {
@@ -168,6 +168,21 @@ pub struct Selection {
 /// is priority. Per kind, the first provider with valid data wins; its
 /// non-overlapping segments are kept, preferring higher confidence.
 pub fn select(providers: &[&str], replies: &[Option<&[Candidate]>], duration_ms: i64) -> Selection {
+    let (decided, winners) = select_candidates(providers, replies, duration_ms);
+    Selection {
+        decided,
+        segments: winners.into_iter().map(|(_, segment)| segment).collect(),
+    }
+}
+
+/// Return the settled count and each approved segment paired with the exact
+/// input it came from. Equal time ranges need not have the same confidence,
+/// reference duration or open-endedness.
+pub fn select_candidates<'a>(
+    providers: &[&str],
+    replies: &[Option<&'a [Candidate]>],
+    duration_ms: i64,
+) -> (usize, Vec<(&'a Candidate, Segment)>) {
     let mut segments = Vec::new();
     let mut decided = 0;
     for kind in SegmentKind::ALL {
@@ -186,16 +201,19 @@ pub fn select(providers: &[&str], replies: &[Option<&[Candidate]>], duration_ms:
                 continue;
             }
             valid.sort_by(|a, b| b.1.confidence.total_cmp(&a.1.confidence));
-            let mut kept: Vec<&Candidate> = Vec::new();
+            // Accepted intervals are disjoint and half open. Only the last
+            // start before this end can overlap if its end exceeds our start.
+            let mut kept = BTreeMap::new();
             for (candidate, segment) in valid {
-                let end = candidate.end_ms.unwrap_or(duration_ms);
-                if kept.iter().any(|k| {
-                    candidate.start_ms < k.end_ms.unwrap_or(duration_ms) && k.start_ms < end
-                }) {
+                if kept
+                    .range(..segment.end_ms)
+                    .next_back()
+                    .is_some_and(|(_, &end)| end > segment.start_ms)
+                {
                     continue;
                 }
-                kept.push(candidate);
-                segments.push(segment);
+                kept.insert(segment.start_ms, segment.end_ms);
+                segments.push((candidate, segment));
             }
             break;
         }
@@ -203,8 +221,8 @@ pub fn select(providers: &[&str], replies: &[Option<&[Candidate]>], duration_ms:
             decided += 1;
         }
     }
-    segments.sort_by_key(|s| s.start_ms);
-    Selection { decided, segments }
+    segments.sort_by_key(|(_, s)| s.start_ms);
+    (decided, segments)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,7 +460,10 @@ impl ManualMark {
         };
         let intro_end = self.intro_end_ms;
         if let Some(end) = intro_end.filter(|&e| e > 0 && e < duration_ms) {
-            let start = self.intro_start_ms.filter(|&s| s < end).unwrap_or(0);
+            let start = self
+                .intro_start_ms
+                .filter(|&s| (0..end).contains(&s))
+                .unwrap_or(0);
             list.push(manual(SegmentKind::Intro, start, end));
         }
         if let Some(from_end) = self
@@ -774,6 +795,20 @@ mod tests {
     }
 
     #[test]
+    fn touching_windows_survive_but_a_lower_confidence_bridge_does_not() {
+        let intro = |a, b| c("p", SegmentKind::Intro, a, Some(b));
+        let mut bridge = intro(0, 120);
+        bridge.confidence = 0.6;
+        let reply = [bridge, intro(90, 120), intro(30, 90), intro(0, 30)];
+        let (_, chosen) = select_candidates(&["p"], &[Some(&reply)], EPISODE.duration_ms);
+        assert_eq!(chosen.len(), 3);
+        for ((original, segment), expected) in chosen.iter().zip(reply[1..].iter().rev()) {
+            assert!(std::ptr::eq(*original, expected));
+            assert_eq!(segment.start_ms, expected.start_ms);
+        }
+    }
+
+    #[test]
     fn decided_segments_publish_before_a_slow_lower_priority_provider() {
         let server = [c("server", SegmentKind::Intro, 10, Some(70))];
         let partial = select(
@@ -1065,11 +1100,13 @@ mod tests {
             ..mark
         };
         assert_eq!(clash.segments_for(200_000).len(), 1);
-        let late_start = ManualMark {
-            intro_start_ms: Some(95_000),
-            ..mark
-        };
-        assert_eq!(late_start.segments_for(2_400_000)[0].start_ms, 0);
+        for start in [i64::MIN, -1, 90_000, 95_000] {
+            let invalid = ManualMark {
+                intro_start_ms: Some(start),
+                ..mark
+            };
+            assert_eq!(invalid.segments_for(2_400_000), a);
+        }
         assert!(ManualMark::default().is_empty());
         assert!(ManualMark {
             intro_end_ms: Some(10),

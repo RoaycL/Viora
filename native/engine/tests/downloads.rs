@@ -449,3 +449,72 @@ async fn simultaneous_adds_claim_one_file_and_send_one_request() {
     assert_eq!(seen.lock().unwrap().len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn download_lookup_isolates_unrelated_bad_rows_and_slash_delimited_ids() {
+    let dir = temp_dir("copies");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = format!("{dir}/store.sqlite");
+    let store = Store::open(path.clone()).unwrap();
+    let d = Downloads::new(store.clone(), dir.clone()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let file = format!("{dir}/done.mp4");
+    std::fs::write(&file, [0u8; 8]).unwrap();
+    for (i, (id, version)) in [
+        ("movie/part", "sd"),
+        ("movie", "hd"),
+        ("movie", "sd"),
+        ("unrelated", "bad"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut src = source(id);
+        src.id = version.to_string();
+        let json = if *version == "bad" {
+            "broken".into()
+        } else {
+            serde_json::to_string(&item(id)).unwrap()
+        };
+        db.execute(
+            "INSERT INTO downloads(id,server_id,account,item,source,path,state,received,total,position_ms,played,added_ms)
+             VALUES(?1,'srv','acc',?2,?3,?4,'done',8,8,0,0,?5)",
+            rusqlite::params![
+                format!("acc/{id}/{version}"),json,serde_json::to_string(&src).unwrap(),file,i as i64
+            ]
+        ).unwrap();
+    }
+    let find = |v: &str| {
+        d.find("srv".into(), "movie".into(), "acc".into(), Some(v.into()))
+            .unwrap()
+    };
+    assert_eq!(find("sd").id, "acc/movie/sd");
+    assert_eq!(find("absent").id, "acc/movie/hd");
+    assert_eq!(
+        d.playable("srv".into(), "movie".into(), "acc".into(), None)
+            .unwrap()
+            .id,
+        "acc/movie/hd"
+    );
+    assert!(d
+        .playable(
+            "srv".into(),
+            "movie".into(),
+            "acc".into(),
+            Some("missing".into())
+        )
+        .is_none());
+    d.record_progress("srv".into(), "movie".into(), "acc".into(), 123, false)
+        .unwrap();
+    assert_eq!(find("sd").position_ms, 123);
+    assert_eq!(
+        d.find("srv".into(), "movie/part".into(), "acc".into(), None)
+            .unwrap()
+            .position_ms,
+        0
+    );
+    drop(db);
+    drop(d);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1,6 +1,6 @@
 // Posters for the engine pages: the engine says which URL and headers (sized on
 // the server; fnOS needs its token header), this keeps them on disk keyed by
-// item, poster version and width — never by URL, so no token lands in a file
+// server, item, artwork type, version and width — never by URL, so no token lands in a file
 // name. Four downloads at a time. No WinUI here (tested on Linux).
 using System;
 using System.Buffers;
@@ -16,7 +16,7 @@ using uniffi.viora_engine;
 
 namespace Viora.WinUI.EngineTrial;
 
-internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<PlaybackRequest?>> request)
+internal sealed class PosterCache(string dir, Func<string, MediaItem, uint, bool, Task<PlaybackRequest?>> request)
 {
     internal const int MaxBytes = 32 * 1024 * 1024;
 
@@ -53,17 +53,17 @@ internal sealed class PosterCache(string dir, Func<MediaItem, uint, Task<Playbac
     }
     private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> _loading = new();
 
-    public static string Key(MediaItem item, uint width) =>
-        Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes($"{item.Id}|{item.PrimaryImageTag}|{width}"))).ToLowerInvariant();
-
-    /// <summary>The poster file, downloading it first if needed; null when the title has none or it can't be had.</summary>
-    public Task<string?> File(MediaItem item, uint width) =>
-        string.IsNullOrEmpty(item.PrimaryImageTag)
-            ? Task.FromResult<string?>(null)
-            : Fetch(Key(item, width), () => request(item, width));
+    public Task<string?> File(string server, MediaItem item, uint width, bool backdrop = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(server);
+        var tag = backdrop ? item.BackdropImageTag : item.PrimaryImageTag;
+        if (string.IsNullOrEmpty(tag)) return Task.FromResult<string?>(null);
+        return File($"{server}|{item.Id}|{(backdrop ? "backdrop" : "primary")}|{tag}|{width}",
+            () => request(server, item, width, backdrop));
+    }
 
     /// <summary>
-    /// Any other image (a backdrop, a TMDB picture): <paramref name="identity"/> names it
+    /// An image (including TMDB pictures): <paramref name="identity"/> names it
     /// (item, image version, size; never a URL with a token), <paramref name="source"/> says where it is.
     /// </summary>
     public Task<string?> File(string identity, Func<Task<PlaybackRequest?>> source) =>

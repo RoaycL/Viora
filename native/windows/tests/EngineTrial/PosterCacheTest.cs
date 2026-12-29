@@ -14,7 +14,7 @@ internal static class PosterCacheTest
             && PosterCache.DecodeSize(uint.MaxValue, 1, 440) is null
             && PosterCache.DecodeSize(0, 100, 440) is null,
             "narrow posters have a height limit and impossible headers never reach decode");
-        var cache = new PosterCache(Path.Combine(dir, "image-limits"), (_, _) => Task.FromResult<PlaybackRequest?>(null));
+        var cache = new PosterCache(Path.Combine(dir, "image-limits"), (_, _, _, _) => Task.FromResult<PlaybackRequest?>(null));
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var finish = new TaskCompletionSource<PlaybackRequest?>(TaskCreationOptions.RunContinuationsAsynchronously);
         int calls = 0;

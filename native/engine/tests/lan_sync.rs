@@ -1,4 +1,5 @@
 //! LAN sync between two engines over loopback: discovery, wrong codes, import.
+mod common;
 
 use std::sync::{Arc, Mutex};
 
@@ -31,30 +32,23 @@ impl LanImportHandler for Recorder {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 #[tokio::test]
 async fn a_payload_goes_across_with_the_right_code() {
     let handler = Arc::new(Recorder::default());
     let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let busy = taken.local_addr().unwrap().port();
-    let port = free_port();
-    // The first port is busy: the next one is used.
+    // Keep the first port occupied. The OS must assign the fallback atomically.
     let receiver = lan_receive(
         "客厅<TV>".into(),
         "0.2.0".into(),
         handler.clone(),
-        Some(vec![busy, port]),
+        Some(vec![busy, 0]),
     )
     .await
     .unwrap();
-    assert_eq!(receiver.port(), port);
+    let port = receiver.port();
+    assert_ne!(port, 0);
+    assert_ne!(port, busy);
     assert!(receiver.is_running());
     let code = receiver.code();
     assert_eq!(code.len(), 4);
@@ -117,11 +111,7 @@ async fn a_payload_goes_across_with_the_right_code() {
             .is_err());
     }
     assert_eq!(*handler.changes.lock().unwrap(), 1);
-    assert_ne!(
-        receiver.code(),
-        code,
-        "the code changed (1 in 9000 it repeats)"
-    );
+    assert_ne!(receiver.code(), code);
 
     // Too big, wrong path.
     let http = reqwest::Client::new();
@@ -164,4 +154,59 @@ fn addresses_people_type() {
         Some("192.168.1.20:8092")
     );
     assert_eq!(lan_parse_address("".into()), None);
+}
+
+#[tokio::test]
+async fn a_successful_http_status_without_import_confirmation_is_not_a_success() {
+    let (base, log) = common::serve(Box::new(|_| {
+        (200, r#"{"ok":false,"message":"refused"}"#.into())
+    }));
+    let result = lan_send(base.clone(), "1234".into(), r#"{"viora":1}"#.into()).await;
+    assert!(
+        matches!(result, Err(Error::InvalidResponse(_))),
+        "{result:?}"
+    );
+    assert!(matches!(
+        lan_send(base, "1234".into(), "{}".into()).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn closing_receiver_also_cancels_an_incomplete_import() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let handler = Arc::new(Recorder::default());
+    let receiver = lan_receive("test".into(), "v".into(), handler.clone(), Some(vec![0]))
+        .await
+        .unwrap();
+    let address = format!("127.0.0.1:{}", receiver.port());
+    let mut stalled = tokio::net::TcpStream::connect(&address).await.unwrap();
+    let body = serde_json::json!({"code":receiver.code(),"payload":{"viora":1}}).to_string();
+    let headers = format!(
+        "POST /viora/import HTTP/1.1\r\nHost: {address}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stalled.write_all(headers.as_bytes()).await.unwrap();
+    // A later request proves the first connection has been accepted.
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/viora/ping"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    receiver.stop();
+    let _ = stalled.write_all(body.as_bytes()).await;
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stalled.read_to_end(&mut reply),
+    )
+    .await
+    .unwrap();
+    assert!(handler.got.lock().unwrap().is_empty());
 }

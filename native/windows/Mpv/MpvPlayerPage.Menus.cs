@@ -18,8 +18,10 @@ internal sealed partial class MpvPlayerPage
 
     private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
     {
+        if (_closed || _mini || !IsLoaded) return;
         ShowOsd();
-        _menu.Open(title, items, at, keyboard);
+        // Leave space for the current HDR brightness, track label and submenu arrow.
+        _menu.Open(title, items, at, keyboard, width: 400);
     }
 
     /// <summary>Where a menu opens when no button did: a third down the middle.</summary>
@@ -510,10 +512,10 @@ internal sealed partial class MpvPlayerPage
             changed(v);
             done(v);
             Focus(FocusState.Programmatic);
-            PlaceSkip();
+            PlaceRightOverlays();
         }, _prefs.SubtitleScale);
         _design.Children.Add(_adjuster);
-        PlaceSkip();
+        PlaceRightOverlays();
     }
 
     // ---- 播放资源 / 选集, in the button row's place ----

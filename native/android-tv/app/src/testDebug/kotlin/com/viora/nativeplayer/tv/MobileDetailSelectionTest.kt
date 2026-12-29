@@ -51,6 +51,19 @@ class MobileDetailSelectionTest {
     }
 
     @Test
+    fun singleServerCanContinueToAnUnnumberedFileButMergedCopiesCannot() {
+        val first = copy("a", 1, 1).item.copy(id = "one", userData = UserData(0, true, false, 300L))
+        val extra = copy("a", 1, null).item.copy(id = "extra")
+        val later = copy("a", 2, 1).item.copy(id = "later")
+        val episodes = listOf(later, extra, first)
+        val pick = MobileDetailSelection(null)
+        pick.suggest("a", episodes, MobileEpisode(1, 1))
+        assertEquals(extra, PlayerRules.neighbour(episodes, first.id, 1))
+        assertEquals(MobileEpisode(1, null, "a" to extra.id), pick.episode)
+        assertEquals(later, PlayerRules.startEpisode(episodes))
+    }
+
+    @Test
     fun explicitVersionSurvivesLateReorderingButNeverFollowsAChangedAccount() {
         val first = copy("a", 1, 2)
         val pick = MobileDetailSelection(first)

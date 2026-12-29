@@ -16,6 +16,52 @@ use crate::Error;
 /// Latest additions considered per server before balancing.
 const LATEST_PER_SERVER: i64 = 30;
 
+// Row counts alone do not bound long descriptions, titles expanded into
+// pinyin variants, or all libraries of one account combined.
+const SNAPSHOT_LIMIT: usize = 384 * 1024 * 1024;
+const WAL_LIMIT: u64 = 512 * 1024 * 1024;
+
+impl MediaItem {
+    fn heap_bytes(&self) -> usize {
+        self.id.capacity()
+            + self.name.capacity()
+            + self.genres.capacity() * std::mem::size_of::<String>()
+            + self.genres.iter().map(String::capacity).sum::<usize>()
+            + [
+                &self.original_title,
+                &self.overview,
+                &self.tmdb_id,
+                &self.imdb_id,
+                &self.tvdb_id,
+                &self.official_rating,
+                &self.primary_image_tag,
+                &self.backdrop_image_tag,
+                &self.series_id,
+                &self.series_name,
+                &self.season_id,
+                &self.logo_image_tag,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::capacity)
+            .sum::<usize>()
+    }
+
+    pub(crate) fn charge_catalog(&self, bytes: &mut usize) -> Result<(), Error> {
+        *bytes += std::mem::size_of::<Self>() + self.heap_bytes();
+        if self.name.len() > 16 * 1024 || self.id.len() > 64 * 1024 || *bytes > SNAPSHOT_LIMIT {
+            return Err(catalog_too_large(*bytes));
+        }
+        Ok(())
+    }
+}
+
+fn catalog_too_large(bytes: usize) -> Error {
+    let reason = format!("operation=sync_index stage=prepare reason=catalog_too_large snapshotBytes={bytes} max={SNAPSHOT_LIMIT}");
+    crate::log::emit(crate::log::Level::Warn, &reason);
+    Error::InvalidResponse(reason)
+}
+
 /// Schema step added to `store::SCHEMA`.
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE index_items (
@@ -223,7 +269,7 @@ struct IndexRow {
     imdb_id: Option<String>,
     tvdb_id: Option<String>,
     added_ms: Option<i64>,
-    json: String,
+    json: Box<str>,
 }
 
 impl IndexRow {
@@ -240,7 +286,7 @@ impl IndexRow {
             imdb_id: item.imdb_id,
             tvdb_id: item.tvdb_id,
             added_ms: item.added_ms,
-            json,
+            json: json.into_boxed_str(),
         })
     }
 }
@@ -303,9 +349,16 @@ impl Store {
         while let Some(row) = previous.next()? {
             let key = row.get_ref(0)?.as_str()?;
             if let Some(json) = incoming.remove(key) {
-                // An empty string cannot represent a serialized MediaItem.
-                if row.get_ref(1)?.as_str()? == json.as_str() {
-                    *json = String::new();
+                let previous = row.get_ref(1)?.as_str()?;
+                // Older builds wrote every absent optional field as null. Don't
+                // rewrite a whole library on upgrade just to change its encoding.
+                if previous == json.as_ref()
+                    || (previous.contains("\":null")
+                        && serde_json::from_str::<MediaItem>(previous)
+                            .and_then(|v| serde_json::to_string(&v))
+                            .is_ok_and(|compact| compact == json.as_ref()))
+                {
+                    *json = Box::default();
                 }
             } else {
                 removed.push(key.to_owned());
@@ -323,11 +376,20 @@ impl Store {
         items: Vec<MediaItem>,
         now_ms: i64,
         full: bool,
+        wal_limit: u64,
     ) -> Result<Option<(usize, usize)>, Error> {
+        let mut staged_bytes = 0;
         let mut rows = items
             .into_iter()
             .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
-            .map(IndexRow::new)
+            .map(|item| {
+                let row = IndexRow::new(item)?;
+                staged_bytes += row.json.len() + std::mem::size_of::<IndexRow>();
+                if row.json.len() > 16 * 1024 * 1024 || staged_bytes > SNAPSHOT_LIMIT {
+                    return Err(catalog_too_large(staged_bytes));
+                }
+                Ok(row)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let removed = if full {
             let removed = self
@@ -340,38 +402,100 @@ impl Store {
         };
         // Transliteration is costly for polyphones. Do it outside the write
         // lock, only for new or changed titles, after releasing bulky plots.
-        let keys: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                (
-                    normalize_title(&r.name),
-                    title_initials(&r.name),
-                    title_pinyin(&r.name),
-                )
-            })
-            .collect();
+        let mut changes = Vec::with_capacity(rows.len());
+        staged_bytes = 0;
+        for row in rows {
+            let norm = normalize_title(&row.name);
+            let initials = title_initials(&row.name);
+            let pinyin = title_pinyin(&row.name);
+            staged_bytes +=
+                row.json.len() + norm.capacity() + initials.capacity() + pinyin.capacity();
+            if staged_bytes > SNAPSHOT_LIMIT {
+                return Err(catalog_too_large(staged_bytes));
+            }
+            changes.push((row, norm, initials, pinyin));
+        }
 
-        let mut db = self.conn();
-        let tx = db.transaction().map_err(storage)?;
-        let changed = tx.execute(
+        // Hold the main mutex only to obtain the file name. In WAL mode
+        // settings, history and playback reads can use the previous snapshot
+        // throughout the write, including its checkpoint.
+        let path = self
+            .conn()
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let mut main;
+        let mut writer;
+        let db = if let Some(path) = path {
+            writer = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .map_err(storage)?;
+            writer
+                .busy_timeout(std::time::Duration::from_secs(3))
+                .map_err(storage)?;
+            writer
+                .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+                .map_err(storage)?;
+            &mut writer
+        } else {
+            main = self.conn();
+            &mut *main
+        };
+        let wal = db
+            .path()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("{p}-wal"));
+        let apply = || -> Result<Option<(usize, usize)>, Error> {
+            let tx = db.transaction().map_err(storage)?;
+            let changed = tx.execute(
             "UPDATE index_accounts SET synced_ms = ?3, full_ms = CASE WHEN ?4 THEN ?3 ELSE full_ms END,
              sync_id = NULL WHERE server_id = ?1 AND sync_id = ?2",
             params![server_id, sync_id, now_ms, full],
         ).map_err(storage)?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        let (mut written, mut deleted) = (0, 0);
-        if !removed.is_empty() {
-            let mut delete = tx
-                .prepare("DELETE FROM index_items WHERE server_id = ?1 AND item_id = ?2")
-                .map_err(storage)?;
-            for key in removed {
-                deleted += delete.execute(params![server_id, key]).map_err(storage)?;
+            if changed == 0 {
+                return Ok(None);
             }
-        }
-        if !rows.is_empty() {
-            let mut stmt = tx.prepare(
+            // Auto-checkpoints only run at commit. Sample physical WAL growth
+            // inside the transaction as dirty pages spill. Returning an error
+            // drops the transaction, including its sync ticket and timestamp edit.
+            let check = |written: usize, deleted: usize| -> Result<(), Error> {
+                let Some(path) = &wal else { return Ok(()) };
+                let bytes = std::fs::metadata(path)
+                    .map_err(|e| Error::Storage(format!("sync_index stage=wal_stat: {e}")))?
+                    .len();
+                let over = bytes >= wal_limit;
+                if over || (written + deleted).is_multiple_of(4096) {
+                    let level = if over {
+                        crate::log::Level::Warn
+                    } else {
+                        crate::log::Level::Info
+                    };
+                    let outcome = if over { "rollback" } else { "progress" };
+                    crate::log::emit(level, &format!(
+                        "operation=sync_index syncId={sync_id:x} stage=write writtenRows={written} deletedRows={deleted} walBytes={bytes} max={wal_limit} outcome={outcome}"
+                    ));
+                }
+                if over {
+                    return Err(Error::Storage("sync_index reason=wal_limit".into()));
+                }
+                Ok(())
+            };
+            let (mut written, mut deleted) = (0, 0);
+            if !removed.is_empty() {
+                let mut delete = tx
+                    .prepare("DELETE FROM index_items WHERE server_id = ?1 AND item_id = ?2")
+                    .map_err(storage)?;
+                for (n, key) in removed.into_iter().enumerate() {
+                    if n % 64 == 0 {
+                        check(written, deleted)?;
+                    }
+                    deleted += delete.execute(params![server_id, key]).map_err(storage)?;
+                }
+            }
+            if !changes.is_empty() {
+                let mut stmt = tx.prepare(
                 "INSERT INTO index_items (server_id,item_id,kind,name,norm,initials,pinyin,year,tmdb,imdb,tvdb,added_ms,json)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
                  ON CONFLICT(server_id,item_id) DO UPDATE SET
@@ -381,30 +505,39 @@ impl Store {
                    added_ms=excluded.added_ms, json=excluded.json
                  WHERE index_items.json <> excluded.json",
             ).map_err(storage)?;
-            for (it, (norm, initials, pinyin)) in rows.into_iter().zip(keys) {
-                written += stmt
-                    .execute(params![
-                        server_id,
-                        it.item_id,
-                        kind_key(it.kind),
-                        it.name,
-                        norm,
-                        initials,
-                        pinyin,
-                        it.year,
-                        id(&it.tmdb_id),
-                        id(&it.imdb_id),
-                        id(&it.tvdb_id),
-                        it.added_ms,
-                        it.json,
-                    ])
-                    .map_err(storage)?;
+                let mut pending = 0;
+                for (n, (it, norm, initials, pinyin)) in changes.into_iter().enumerate() {
+                    if n % 64 == 0 || pending >= 128 * 1024 {
+                        check(written, deleted)?;
+                        pending = 0;
+                    }
+                    pending += it.json.len() + initials.len() + pinyin.len();
+                    written += stmt
+                        .execute(params![
+                            server_id,
+                            it.item_id,
+                            kind_key(it.kind),
+                            it.name,
+                            norm,
+                            initials,
+                            pinyin,
+                            it.year,
+                            id(&it.tmdb_id),
+                            id(&it.imdb_id),
+                            id(&it.tvdb_id),
+                            it.added_ms,
+                            it.json.as_ref(),
+                        ])
+                        .map_err(storage)?;
+                }
             }
-        }
-        tx.commit().map_err(storage)?;
-        drop(db);
-        self.trim_index_wal(Some(sync_id));
-        Ok(Some((written, deleted)))
+            check(written, deleted)?;
+            tx.commit().map_err(storage)?;
+            Ok(Some((written, deleted)))
+        };
+        let result = apply();
+        Self::trim_wal(db, Some(sync_id));
+        result
     }
 
     fn begin_sync(&self, server_id: &str, scope: &str) -> Result<SyncState, Error> {
@@ -512,6 +645,55 @@ impl Store {
             .optional()
             .map(Option::flatten)
             .map_err(storage)
+    }
+
+    /// Explicit, offline maintenance. The host must check free space and pause
+    /// index writers first. Never hold the foreground mutex across a rewrite.
+    /// Returns the number of legacy payloads rewritten, not bytes reclaimed.
+    pub fn compact_index(&self) -> Result<u64, Error> {
+        let path = self
+            .conn()
+            .path()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                Error::InvalidArgument("compact_index: requires a database file".into())
+            })?
+            .to_owned();
+        let db = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(storage)?;
+        db.busy_timeout(std::time::Duration::ZERO)
+            .map_err(storage)?;
+        let checkpoint = || {
+            let busy: bool = db
+                .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                .map_err(storage)?;
+            if busy {
+                return Err(Error::Storage(
+                    "compact_index: 数据库正在使用，请稍后重试".into(),
+                ));
+            }
+            Ok(())
+        };
+        checkpoint()?;
+        // JSON Merge Patch removes null keys without touching strings,
+        // arrays, IDs, image tags, or other tables. Keep the write atomic.
+        let rows = db
+            .execute(
+                r#"UPDATE index_items SET json=json_patch('{}',json)
+               WHERE instr(json, '":null') AND json <> json_patch('{}',json)"#,
+                [],
+            )
+            .map_err(|e| storage(e).context("compact_index stage=payload"))?;
+        if rows != 0 {
+            checkpoint()?;
+        }
+        db.execute_batch("VACUUM main")
+            .map_err(|e| storage(e).context("compact_index stage=vacuum"))?;
+        checkpoint()?;
+        Ok(rows as u64)
     }
 
     pub fn index_count(&self, server_id: String) -> Result<u32, Error> {
@@ -736,18 +918,26 @@ pub async fn sync_index(
     force_full: bool,
 ) -> Result<IndexSync, Error> {
     let timer = std::time::Instant::now();
-    let started = crate::net::now_ms();
-    let (synced, full_at, sync_id) = store.begin_sync(&server_id, &account_scope)?;
-    let failed = |stage: &str, e: &Error| {
+    let failure = |id: Option<i64>, stage: &str, e: &Error| {
+        let id = id.map_or_else(|| "pending".into(), |v| format!("{v:x}"));
         crate::log::emit(crate::log::Level::Warn, &format!(
-            "operation=sync_index syncId={sync_id:x} stage={stage} elapsedMs={} outcome=failed errorCode={}",
+            "operation=sync_index syncId={id} stage={stage} elapsedMs={} outcome=failed errorCode={}",
             timer.elapsed().as_millis(), e.code()
         ));
     };
+    let client = account
+        .index_client(&server_id, &account_scope)
+        .await
+        .inspect_err(|e| failure(None, "owner", e))?;
+    let started = crate::net::now_ms();
+    let (synced, full_at, sync_id) = store
+        .begin_sync(&server_id, &account_scope)
+        .inspect_err(|e| failure(None, "begin", e))?;
+    let failed = |stage: &str, e: &Error| failure(Some(sync_id), stage, e);
     let due = force_full
         || full_at.is_none_or(|t| t > started || started.saturating_sub(t) > FULL_EVERY_MS);
     let changed = match synced {
-        Some(since) if !due && (0..=started).contains(&since) => account
+        Some(since) if !due && (0..=started).contains(&since) => client
             .changed_since(since - OVERLAP_MS)
             .await
             .inspect_err(|e| failed("changes", e))?,
@@ -757,30 +947,51 @@ pub async fn sync_index(
         Some(items) => (false, items),
         None => {
             let mut items = Vec::new();
+            let mut total_bytes = 0;
             let mut seen = HashSet::new();
-            for library in account
+            let libraries = client
                 .libraries()
                 .await
-                .inspect_err(|e| failed("libraries", e))?
-            {
-                for it in account
+                .inspect_err(|e| failed("libraries", e))?;
+            // Providers already reject duplicate IDs within one library. Reuse
+            // its allocation instead of holding two full MediaItem vectors.
+            let multiple = libraries.len() > 1;
+            for library in libraries {
+                let mut batch = client
                     .library_items_unfiltered(&library)
                     .await
-                    .inspect_err(|e| failed("items", e))?
-                {
-                    if matches!(it.kind, ItemKind::Movie | ItemKind::Series)
-                        && seen.insert(it.id.clone())
-                    {
-                        items.push(it);
-                    }
+                    .inspect_err(|e| failed("items", e))?;
+                batch.retain(|it| {
+                    matches!(it.kind, ItemKind::Movie | ItemKind::Series)
+                        && (!multiple || seen.insert(it.id.clone()))
+                });
+                for item in &batch {
+                    item.charge_catalog(&mut total_bytes)
+                        .inspect_err(|e| failed("prepare", e))?;
+                }
+                if items.is_empty() {
+                    items = batch;
+                } else {
+                    items.extend(batch);
                 }
             }
             (true, items)
         }
     };
+    drop(client);
     let titles = items.len() as u32;
+    if titles >= 1000 {
+        // Capacity owned by the fetched snapshot, before serialization.
+        // Does not include allocator overhead or subsequent staging buffers.
+        let bytes = items.capacity() * std::mem::size_of::<MediaItem>()
+            + items.iter().map(MediaItem::heap_bytes).sum::<usize>();
+        crate::log::emit(crate::log::Level::Info, &format!(
+            "operation=sync_index syncId={sync_id:x} stage=prepared titles={titles} snapshotBytes={bytes} elapsedMs={}",
+            timer.elapsed().as_millis()
+        ));
+    }
     let result = store
-        .write_index(&server_id, sync_id, items, started, full)
+        .write_index(&server_id, sync_id, items, started, full, WAL_LIMIT)
         .inspect_err(|e| failed("commit", e))?;
     let written = result.is_some();
     let (updates, deleted) = result.unwrap_or_default();
@@ -810,8 +1021,64 @@ pub fn replace_for_test(
         .begin_sync(server_id, account)
         .and_then(|(_, _, sync_id)| {
             store
-                .write_index(server_id, sync_id, items.to_vec(), 1, true)
+                .write_index(server_id, sync_id, items.to_vec(), 1, true, WAL_LIMIT)
                 .map(|r| r.is_some())
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn movie(id: &str) -> MediaItem {
+        serde_json::from_value(serde_json::json!({
+            "id":id, "name":"Movie", "kind": ItemKind::Movie, "genres":[]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn over_budget_rolls_back_deletes_and_timestamp_then_allows_a_retry() {
+        let path = std::env::temp_dir().join(format!("catalog-{}.db", crate::net::random_hex(8)));
+        let store = Store::open(path.to_string_lossy().into()).unwrap();
+        store
+            .bind_index_accounts([("s".into(), "a".into())].into())
+            .unwrap();
+        let ticket = || store.begin_sync("s", "a").unwrap().2;
+        store
+            .write_index("s", ticket(), vec![movie("kept")], 1, true, WAL_LIMIT)
+            .unwrap();
+        let mut large = movie("failed");
+        large.overview = Some("x".repeat(10 * 1024 * 1024));
+        let result = store.write_index("s", ticket(), vec![large], 2, true, 4 * 1024 * 1024);
+        assert!(matches!(result, Err(Error::Storage(s)) if s.contains("wal_limit")));
+        assert_eq!(store.index_synced_at("s".into()).unwrap(), Some(1));
+        assert_eq!(
+            store
+                .conn()
+                .query_row("SELECT item_id FROM index_items", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "kept"
+        );
+        assert_eq!(
+            store
+                .write_index("s", ticket(), vec![movie("new")], 3, true, WAL_LIMIT)
+                .unwrap(),
+            Some((1, 1))
+        );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn catalog_byte_limit_counts_descriptions_and_rejects_long_titles_before_expansion() {
+        let mut item = movie("k");
+        item.overview = Some("x".repeat(2048));
+        let mut bytes = SNAPSHOT_LIMIT - 1024;
+        assert!(item.charge_catalog(&mut bytes).is_err());
+        item.name = "长".repeat(16 * 1024);
+        assert!(item.charge_catalog(&mut 0).is_err());
+    }
 }

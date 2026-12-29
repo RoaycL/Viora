@@ -85,6 +85,44 @@ async fn kids_mode_filters_lists_episodes_and_index_but_not_the_sync() {
         .unwrap()
         .is_empty());
 
+    // Token rotation alone must not discard the known rating.
+    account
+        .restore("u".into(), "new-token".into())
+        .await
+        .unwrap();
+    assert!(account
+        .episodes("s1".into(), None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Same object and server, different user: s1 has no known rating for them.
+    account
+        .restore("other".into(), "other-session".into())
+        .await
+        .unwrap();
+    assert_eq!(account.episodes("s1".into(), None).await.unwrap().len(), 1);
+
+    // A large page must filter its own episodes before bounding cross-page
+    // memory. Both series precede the cut in different response orders.
+    let mut batch = vec![all[3].clone(); 4_001];
+    for (n, series) in batch.iter_mut().enumerate() {
+        series.id = format!("s{n}");
+    }
+    let mut episode = all[3].clone();
+    episode.kind = viora_engine::models::ItemKind::Episode;
+    episode.official_rating = None;
+    episode.series_id = Some("s0".into());
+    batch.push(episode.clone());
+    episode.series_id = Some("s4000".into());
+    episode.official_rating = Some(" ".into());
+    batch.insert(0, episode.clone());
+    assert!(viora_engine::parental::filter("batch", batch).is_empty());
+    // The retention boundary must not erase the complete history.
+    assert!(!viora_engine::parental::keep("batch", &episode));
+    episode.official_rating = Some("G".into());
+    assert!(viora_engine::parental::keep("batch", &episode));
+
     let store = Store::in_memory().unwrap();
     store
         .bind_index_accounts(std::collections::HashMap::from([(

@@ -304,6 +304,13 @@ try
     AppLogTest.Run(Check, dir.FullName);
     var logDir = Path.Combine(dir.FullName, "runtime-logs");
     AppLog.Start(logDir);
+    using (var maintenance = new EngineTrialSession(Path.Combine(dir.FullName, "compact.sqlite"), "0.2.0", "CI", new MemoryVault()))
+    {
+        maintenance.SetLocalText("unchanged", "keep");
+        var sizes = await maintenance.CompactIndex();
+        Check(sizes.Before > 0 && sizes.After > 0 && maintenance.LocalText("unchanged") == "keep",
+            "explicit database compaction returns on-disk sizes and preserves settings");
+    }
     // Reopen an indexed single-server home. Hold the saved-session probe until
     // both rows are waiting. An incremental sync does not request /Views.
     var homeDb = Path.Combine(dir.FullName, "home.sqlite");
@@ -320,6 +327,15 @@ try
             logged.Contains("deletedRows") && logged.Contains("sync_begin") && logged.Contains("sync_end") &&
             !logged.Contains("secret-pw") && !logged.Contains("tok-1") && !logged.Contains(address),
             "engine sync metadata survives on disk without the login or server URL");
+        var samples = logged.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonSerializer.Deserialize<JsonElement>(line))
+            .Where(e => e.GetProperty("kind").GetString() == "resources").Select(e => e.GetProperty("data")).ToArray();
+        Check(samples.Any(d => d.GetProperty("stage").GetString() == "sync_begin" && d.GetProperty("activeSyncs").GetInt32() >= 1)
+            && samples.Any(d => d.GetProperty("stage").GetString() == "sync_end" && d.GetProperty("activeSyncs").GetInt32() == 0
+                && d.GetProperty("sqlite") is { ValueKind: JsonValueKind.Object } mem
+                && mem.GetProperty("cacheBytes").GetInt64() > 0 && mem.GetProperty("usedBytes").GetInt64() > 0
+                && mem.GetProperty("peakBytes").GetInt64() >= mem.GetProperty("usedBytes").GetInt64()),
+            "sync start and completion record active work, global SQLite and connection memory on disk");
         home.Settings.Tmdb = new TmdbSettings("loopback-key", false, address);
         lock (seen) seen.Clear();
         IReadOnlyList<AggregatedTitle>? shown = null;
@@ -390,6 +406,10 @@ try
         lock (seen) Check(seen.Count(r => r == "GET /emby/Users/u1/Views") == 1,
             "both home rows, picture, detail and search share one in-flight restore");
         lock (seen) Check(seen.Contains("GET /search/multi"), "a signed-in search still checks aliases");
+        await Task.WhenAll(home.RecentlyAdded(), home.SearchEverywhere("movie"));
+        Check(Volatile.Read(ref incrementalRequests) == 1, "automatic refreshes after publication must reuse the completed sync");
+        await home.SyncAgain(coldId, full: false);
+        Check(Volatile.Read(ref incrementalRequests) == 2, "a manual incremental refresh still reads the server after that sync");
         delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
         finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -434,14 +454,16 @@ try
         var items = await trial.Items("lib");
         Check(items.Length == 1 && EngineTrialSession.Caption(items[0]) == "Movie (2020)", "library items");
         var posterDir = Path.Combine(dir.FullName, "posters");
-        var posters = new PosterCache(posterDir, trial.PosterRequest);
-        var poster = await posters.File(items[0], 320);
-        Check(poster is not null && File.ReadAllBytes(poster)[0] == 0xFF && Path.GetFileName(poster) == PosterCache.Key(items[0], 320),
+        var posters = new PosterCache(posterDir, trial.Picture);
+        var poster = await posters.File(trial.ServerId!, items[0], 320);
+        Check(poster is not null && File.ReadAllBytes(poster)[0] == 0xFF && Path.GetFileName(poster) is { Length: 40 } name && name.All(char.IsAsciiHexDigit),
             "poster downloaded to the disk cache, named without its URL");
         lock (seen) seen.Clear();
-        Check(await posters.File(items[0], 320) == poster, "a cached poster needs no request");
+        Check(await posters.File(trial.ServerId!, items[0], 320) == poster, "a cached poster needs no request");
         lock (seen) Check(!seen.Any(x => x.Contains("/Images/")), "no second poster request");
-        Check(await posters.File(items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
+        Check(await posters.File(trial.ServerId!, items[0] with { PrimaryImageTag = null }, 320) is null, "no poster tag: nothing to load");
+        Check(await posters.File("another-server", items[0], 320) is null,
+            "a matching episode ID and tag on an unavailable server cannot reuse the first server's poster");
         var early = 0;
         var watching = await trial.ContinueWatching(p => early = p.Count);
         Check(watching.Count == 1 && early == 0 && watching.All(o => o.ServerId == trial.ServerId), "home: 继续观看 knows its server; one server has no partial answer");
@@ -453,7 +475,7 @@ try
         var titled = heroItem! with { LogoImageTag = "l1", PremiereMs = 86_400_000, Year = 2020 };
         Check(await trial.Logo(trial.ServerId!, heroItem, 640) is null && (await trial.Logo(trial.ServerId!, titled, 640))?.Url.Contains("/Images/Logo?tag=l1") == true, "a title's own picture");
         Check(PlayerRules.Released(titled) == 86_400_000 && PlayerRules.Released(titled with { PremiereMs = null }) == 1_577_836_800_000 && PlayerRules.Released(titled with { PremiereMs = null, Year = null }) == long.MinValue, "the day it came out, else the year's first");
-        var backdrop = await posters.File($"m1|backdrop|b1|1920", () => trial.BackdropRequest(heroItem, 1920));
+        var backdrop = await posters.File(trial.ServerId!, heroItem, 1920, backdrop: true);
         lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
             "backdrop fetched from the server, cached by identity");
         Check(Path.GetFileName(backdrop!) != Path.GetFileName(poster) && !backdrop!.Contains("tag="), "backdrop file is its own, no URL in the name");
@@ -601,6 +623,19 @@ try
             "danmaku servers kept once, in the vault");
         Check(vault.Get("danmaku.servers")?.StartsWith("[") == true, "danmaku servers saved as the sync's JSON array");
         Check(!trial.Settings.Read(SettingsSection.Danmaku).ToJsonString().Contains("secret-token"), "no danmaku token in the database");
+        var originalSources = trial.Settings.Danmaku;
+        var pair = originalSources.EditSource(1, "https://second.example.com/token");
+        trial.Settings.Danmaku = pair.SetActive(0, false).SetActive(1, false);
+        Check(!trial.DanmakuReady && trial.Settings.Danmaku.Servers.Length == 2,
+            "all custom sources can be off while the vault retains their addresses");
+        trial.Settings.Danmaku = trial.Settings.Danmaku.EditSource(0, "");
+        Check(!trial.DanmakuReady && trial.Settings.Danmaku.DisabledServers.SequenceEqual([0]),
+            "deleting the first source shifts the second toggle without enabling it");
+        trial.Settings.Danmaku = trial.Settings.Danmaku.SetActive(0, true);
+        Check(trial.DanmakuReady && trial.Settings.Danmaku.ActiveServers.SequenceEqual([pair.Servers[1]]),
+            "re-enabling the remaining source uses the same address");
+        trial.Settings.Danmaku = originalSources;
+
         var stable = Path.Combine(dir.FullName, "shared_preferences.json");
         var oldConfig = JsonSerializer.Serialize(new
         {
@@ -647,6 +682,10 @@ try
     {
         Check((await trial.Resume())?.Length == 1, "expired session falls back to the password");
         lock (seen) Check(seen.Contains("POST /emby/Users/AuthenticateByName"), "password sign-in after expiry");
+        vault.Put("session." + trial.ServerId, """{"userId":[],"token":"do-not-log"}""");
+        trial.SignOut();
+        Check(await trial.Resume() is { Length: 1 } && AppLog.Text("").Contains("stage=readSession") &&
+            !AppLog.Text("").Contains("do-not-log"), "a malformed saved session recovers without logging its contents");
         trial.ForgetCurrent();
         Check(await trial.Resume() is null, "forgotten: nothing to resume");
     }
@@ -697,6 +736,21 @@ try
     using (var upgraded = new EngineTrialSession(retryDb, "0.17.9", "CI", new MemoryVault(), retryPrefs))
         Check(upgraded.MigrationNotice is null && upgraded.Record("a") is null && upgraded.Servers().Length == 2,
             "after migration, a stable upgrade cannot resurrect a deleted server");
+    var interruptedDb = Path.Combine(dir.FullName, "vault-retry.sqlite");
+    var interruptedVault = new InterruptedVault();
+    using (var partial = new EngineTrialSession(interruptedDb, "0.18", "CI", interruptedVault))
+        Check(partial.ImportStableOnce(besides, held)?.Contains("失败") == true && partial.Record("a") != null,
+            "a silent vault write failure leaves the first migration pending after SQLite commits");
+    interruptedVault.Put("pw.a", "new-local-value");
+    using (var retry = new EngineTrialSession(interruptedDb, "0.18", "CI", interruptedVault))
+    {
+        retry.ImportStableOnce(besides, held);
+        using var confirmed = Store.Open(interruptedDb);
+        Check(confirmed.Setting("stable.imported") == "1" && retry.Servers().Length == 3 &&
+            interruptedVault.Get("pw.a") == "new-local-value" && interruptedVault.Get("session.a")?.Contains("sealed-tok") == true,
+            "restart retries missing vault entries and keeps newer local values");
+        Check(retry.ImportStableOnce(besides, held) is null, "the recovered migration finishes exactly once");
+    }
     var firstDb = Path.Combine(dir.FullName, "initial-native.sqlite");
     var firstPrefs = Path.Combine(dir.FullName, "initial-native.json");
     File.WriteAllText(firstPrefs, JsonSerializer.Serialize(new Dictionary<string, string>
@@ -740,9 +794,9 @@ try
         await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
         var first = trial.ServerId!;
         var found = await trial.Search("planet");
-        Check(found is [{ Id: "b1" }] && trial.ServerOf(found[0]) == second && trial.SearchMissed.Count == 0,
+        Check(found is [{ Item.Id: "b1" }] && found[0].ServerId == second && trial.SearchMissed.Count == 0,
             "search finds a title on the other saved server");
-        Check((await trial.Search("movie")) is [{ Id: "m1" } own] && trial.ServerOf(own) is null, "the current server's titles need no switch");
+        Check((await trial.Search("movie")) is [{ Item.Id: "m1" } own] && own.ServerId == first && found[0].ServerId == second, "the current server's titles need no switch");
         await trial.Search("planet");
         var movie = (await trial.Items("lib")).Single();
         using var versions = await trial.Versions(new ServerItem(first, movie));
@@ -751,7 +805,7 @@ try
         using var recorder = trial.BeginPlayback(stream);
         using var stale = await trial.Versions(new ServerItem(first, movie));
         using var replaced = trial.BeginPlayback(await trial.Open(stale));
-        using var side = await trial.Versions(new ServerItem(second, found.Single()), allowSide: true);
+        using var side = await trial.Versions(found.Single(), allowSide: true);
         var sideStream = await trial.Open(side);
         using var candidate = trial.BeginPlayback(sideStream);
         Check(trial.ServerId == first && trial.LastServer()?.Address == address && sideStream.Url.StartsWith(address2) &&
@@ -786,7 +840,7 @@ try
         Check(trial.DownloadsShown(multiDir).Single().Account == VioraEngineMethods.AccountScope(first, ServerKind.Emby, "alice", "u1"),
             "a download on the other server is visible to its owner");
         trial.CloseDownloads();
-        Check((await trial.Search("movie")) is [{ Id: "m1" } back] && trial.ServerOf(back) == first, "the first server's index is kept");
+        Check((await trial.Search("movie")) is [{ Item.Id: "m1" } back] && back.ServerId == first, "the first server's index is kept");
         using (var accepted = await trial.Versions(new ServerItem(first, movie), allowSide: true))
         {
             trial.ActivatePlayback(accepted);
@@ -884,6 +938,8 @@ try
         }
         var blank = trial.Draft(null);
         await Refused(blank, "a form without an address is not saved");
+        await Refused(blank with { Lines = [("A", address), ("B", address + "/")], Username = "alice", Password = "secret-pw" },
+            "the same canonical line cannot occupy two slots");
         await Refused(blank with { Lines = [("", "127.0.0.1:1")], Username = "alice" }, "an address nobody answers is not saved");
         await Refused(blank with { Lines = [("", "emby.example.com")], Username = "alice", Proxied = true }, "a proxied line needs the proxy's address");
         try { await trial.SaveServer(blank with { Lines = [("", $"127.0.0.1:{port}")], Username = "alice", Password = "nope" }); Check(false, "wrong password in the form"); }
@@ -894,6 +950,8 @@ try
         Check(ServerDraft.SchemeIn("https://a.example.com") == true && ServerDraft.SchemeIn("内网 | http://nas") == false && ServerDraft.SchemeIn("a.example.com") is null, "a pasted protocol sets the switch");
         var a = await trial.SaveServer(blank with { Lines = [("内网", $"127.0.0.1:{port}"), ("", "127.0.0.1:1")], Username = "alice", Password = "secret-pw" });
         Check(a is { Name: "loopback", Lines: [{ Name: "内网", LatencyMs: not null }, { Name: "线路 2", LatencyMs: null }] } && trial.ServerId == a.Id, "the form saves, names the server and signs in");
+        try { await trial.UseLine(a.Id, "removed"); Check(false, "selected a stale line"); }
+        catch (FormException) { Check(trial.Record(a.Id)?.ActiveLineId is null, "stale selection cannot disable automatic line selection"); }
         var b = await trial.SaveServer(blank with { Name = "第二台", Lines = [("", $"http://127.0.0.1:{port2}/")], Username = "bob", Password = "other-pw", Adult = true });
         Check(trial.ServerId == a.Id && (await trial.LibrariesOf(b.Id)) is [{ Name: "纪录片" }], "a second server opens beside the current one");
         var originalScope = trial.HomeScope;
@@ -1188,17 +1246,79 @@ try
         finally { stop.Cancel(); http.Stop(); await serving; }
     }
 
+    // Two accept loops let the newer login finish before the earlier one.
+    {
+        var (http, loginPort) = Listen();
+        using var server = http;
+        using var stop = new CancellationTokenSource();
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int logins = 0;
+        async Task Reply(HttpListenerContext ctx)
+        {
+            var path = ctx.Request.Url!.AbsolutePath;
+            var line = path.StartsWith("/a/") ? "a" : "b";
+            object data;
+            if (path.EndsWith("/AuthenticateByName"))
+            {
+                using var login = await JsonDocument.ParseAsync(ctx.Request.InputStream);
+                var number = Interlocked.Increment(ref logins);
+                if (number == 2) await WaitForRelease();
+                data = new { AccessToken = $"token-{number}", User = new { Id = "u" } };
+            }
+            else if (path.EndsWith("/Views"))
+            {
+                if (line == "a") await WaitForRelease();
+                data = new { Items = new[] { new { Id = line, Name = ctx.Request.Headers["X-Emby-Token"], CollectionType = "movies" } } };
+            }
+            else data = new { ServerName = "Routes", Version = "4.8.0", Id = "srv" };
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(data));
+        }
+        Task WaitForRelease()
+        {
+            waiting.TrySetResult();
+            return release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        var serving = Task.WhenAll(Serve(http, stop.Token, Reply), Serve(http, stop.Token, Reply));
+        try
+        {
+            var credentials = new MemoryVault();
+            using var session = new EngineTrialSession(Path.Combine(dir.FullName, "routes.sqlite"), "0.2.0", "CI", credentials);
+            var url = $"http://127.0.0.1:{loginPort}";
+            var record = await session.SaveServer(session.Draft(null) with {
+                Name = "Routes", Username = "viewer", Password = "pw", Lines = [("A", url + "/a"), ("B", url + "/b")] });
+            session.ChooseLine(record.Lines[0].Id);
+            session.SignOut();
+            var restoring = session.HomeReady();
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await session.UseLine(record.Id, record.Lines[1].Id);
+            Check(await session.Ready().WaitAsync(TimeSpan.FromSeconds(5)), "the selected line opens before the previous line answers");
+            release.TrySetResult();
+            await restoring;
+            Check((await session.LibrariesOf(record.Id)) is [{ Id: "b" }], "a cold restore cannot undo the selected line");
+
+            waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var earlier = session.SignInAgain(record.Id);
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await session.SignInAgain(record.Id).WaitAsync(TimeSpan.FromSeconds(5));
+            release.TrySetResult();
+            try { await earlier; Check(false, "superseded login reported success"); } catch (FormException) { }
+            Check(credentials.Get("session." + record.Id)?.Contains("token-3") == true &&
+                (await session.LibrariesOf(record.Id)) is [{ Name: "token-3" }],
+                "a late login cannot overwrite the newer token on disk or in memory");
+        }
+        finally { release.TrySetResult(); stop.Cancel(); http.Stop(); await serving; }
+    }
+
     // 局域网: one device sends its servers to another that has 接收配置 open.
     using (var sender = new EngineTrialSession(Path.Combine(dir.FullName, "lan-a.sqlite"), "0.2.0", "A", new MemoryVault()))
     using (var box = new EngineTrialSession(Path.Combine(dir.FullName, "lan-b.sqlite"), "0.2.0", "B", new MemoryVault()))
     {
         await sender.SignIn(ServerKind.Emby, address2, "bob", "other-pw");
-        var free = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
-        free.Start();
-        var lanPort = (ushort)((IPEndPoint)free.LocalEndpoint).Port;
-        free.Stop();
         var imported = new List<string>();
-        var receiver = await box.LanReceive(() => { }, m => { lock (imported) imported.Add(m); }, [lanPort]);
+        var receiver = await box.LanReceive(() => { }, m => { lock (imported) imported.Add(m); }, [0]);
         try
         {
             var where = $"127.0.0.1:{receiver.Port()}";
@@ -1261,8 +1381,28 @@ try
         string First(SourceOrder order, string? home = null, string? pinned = null, string? used = null) => PlayerRules.Rank(copies, home, order, pinned, used, Late)[0].ServerId;
         Check(First(SourceOrder.Quality) == "mid" && First(SourceOrder.Quality, home: "near") == "near" && First(SourceOrder.Speed, home: "far") == "mid"
             && First(SourceOrder.Server, pinned: "near") == "near" && First(SourceOrder.Speed, used: "far") == "far", "资源排序");
+        // native/fixtures/playback-contract-v1.json: A~B and B~C, but A is much faster than C.
+        PlayerSource[] options = [Copy("A", 1280, 1_800_000), Copy("B", 1920, 4_200_000), Copy("C", 3840, 9_000_000)];
+        int? Delay(string id) => id switch { "A" => 30, "B" => 110, _ => 190 };
+        foreach (var permutation in new[] { "012", "021", "102", "120", "201", "210" })
+        {
+            var arrival = permutation.Select(c => options[c - '0']).ToArray();
+            string Ranked(SourceOrder policy, string? pinned = null, string? used = null) =>
+                string.Concat(PlayerRules.Rank(arrival, null, policy, pinned, used, Delay).Select(o => o.ServerId));
+            Check(Ranked(SourceOrder.Speed) == "BAC" && Ranked(SourceOrder.Quality) == "CBA" &&
+                Ranked(SourceOrder.Server, "A", "B") == "BAC", $"source order is stable for arrival {permutation}");
+        }
+        var same = Copy("a", 3840, 1);
+        var second = same with { ServerId = "b" };
+        var slow = Copy("slow", 1280, 1);
+        Check(PlayerRules.Rank([second, slow, same, second], null, SourceOrder.Speed,
+            latency: id => id switch { "slow" => int.MaxValue, "b" => int.MinValue, _ => null })
+            .SequenceEqual([slow, same, second]), "unknown or invalid delays rank after all measured lines with stable identity ties");
         a.RememberServer(film, "far");
         Check(a.Ranked(copies, "near")[0].ServerId == "far", "the server a title was last watched on comes first");
+        var translated = copies[0] with { Item = film with { Name = "Another localized title" } };
+        Check(a.Ranked([translated, copies[1]], "near")[0].ServerId == "far" &&
+            a.Ranked([copies[1], translated], "near")[0].ServerId == "far", "translated titles use the same remembered server in either arrival order");
         Check(VioraEngineMethods.QrMatrix("http://192.168.1.2:8090/").Size >= 21, "a QR code");
         a.Settings.Tmdb = new TmdbSettings(" tmdb-key ", true);
         a.Settings.SaveRatings(new Dictionary<string, string> { ["omdb"] = "https://www.omdbapi.com/?apikey=abcd1234" }, false);
@@ -1300,6 +1440,34 @@ try
         Check(b.Settings.Tmdb == new TmdbSettings("tmdb-key", true), "TMDB key and switch arrive");
         Check(b.LastServer() is null && vaultB.Keys().Any(k => k.StartsWith("pw.") && vaultB.Get(k) == "secret-pw"), "server password arrives in the vault");
         Check((await b.Sync(dav)).Action == SyncAction.Unchanged, "nothing left to sync");
+    }
+    // Hold the first dispatcher callback. The Rust future must be able to
+    // finish the network read and SQLite commit before the UI pumps it.
+    var uiDb = Path.Combine(dir.FullName, "ui-sync.sqlite");
+    using (var trial = new EngineTrialSession(uiDb, "0.2.0", "CI", new MemoryVault()))
+    {
+        await trial.SignIn(ServerKind.Emby, address, "alice", "secret-pw");
+        var id = trial.ServerId!;
+        using var observer = Store.Open(uiDb);
+        var dispatcher = new PausedDispatcher();
+        var previous = SynchronizationContext.Current;
+        Task sync;
+        delayedViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        finishViews = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Volatile.Write(ref holdViews, true);
+        SynchronizationContext.SetSynchronizationContext(dispatcher);
+        try { sync = trial.SyncAgain(id); }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+            Volatile.Write(ref holdViews, false);
+            finishViews.TrySetResult();
+        }
+        var dispatch = await dispatcher.Pending.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var committed = observer.IndexSyncedAt(id) is not null && observer.IndexCount(id) > 0;
+        dispatch();
+        await sync.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(committed, "index fetch and commit finish without a WinUI dispatcher tick");
     }
     // Two snapshots can already be in Rust. Removing the account must
     // invalidate both tickets and keep the waiting third one out of FFI.
@@ -1347,3 +1515,26 @@ finally
     try { dir.Delete(true); } catch (IOException) { }
 }
 Console.WriteLine("Windows engine trial test passed");
+
+internal sealed class PausedDispatcher : SynchronizationContext
+{
+    internal readonly TaskCompletionSource<Action> Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public override void Post(SendOrPostCallback callback, object? state)
+    {
+        if (!Pending.TrySetResult(() => callback(state))) base.Post(callback, state);
+    }
+}
+
+internal sealed class InterruptedVault : ISecretVault
+{
+    private readonly MemoryVault saved = new();
+    private bool dropped;
+    public string? Get(string key) => saved.Get(key);
+    public IReadOnlyCollection<string> Keys() => saved.Keys();
+    public void Put(string key, string? value)
+    {
+        if (!dropped && key == "session.a") { dropped = true; return; }
+        saved.Put(key, value);
+    }
+}
