@@ -631,7 +631,8 @@ internal sealed partial class EngineTrialSession : IDisposable
         VioraEngineMethods.SettingsSet(_store, SettingsSection.Webdav, o.ToJsonString());
         _secrets.Put("webdav.password", config.Password);
         _secrets.Put("webdav.passphrase", config.Passphrase);
-        return await VioraEngineMethods.WebdavSync(_store, config, new Host(this), mode);
+        // Move the UniFFI future poll and SyncHost.Apply callbacks off the UI context.
+        return await Task.Run(() => VioraEngineMethods.WebdavSync(_store, config, new Host(this), mode));
     }
 
     /// <summary>The vault as the sync sees it: server.&lt;id&gt; passwords and the shared keys.</summary>

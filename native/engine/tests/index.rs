@@ -250,6 +250,19 @@ fn counts_movies_and_series_apart() {
 }
 
 #[test]
+fn a_later_polyphone_must_not_hide_changan() {
+    let store = seeded();
+    let rows = [
+        item("lychee", "长安的荔枝", ItemKind::Series, 2025, None, 2),
+        item("tale", "长安诡事传", ItemKind::Movie, 2023, None, 1),
+    ];
+    assert!(replace_for_test(&store, "a", &emby_scope("a"), &rows));
+    let find = |q: &str| ids(&store.search_index(q.into(), 10).unwrap());
+    assert_eq!(find("changan"), [["a/lychee"], ["a/tale"]]);
+    assert_eq!(find("cagsz"), [["a/tale"]]);
+}
+
+#[test]
 fn search_by_chinese_pinyin_and_initials() {
     let store = seeded();
     assert_eq!(
