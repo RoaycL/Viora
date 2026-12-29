@@ -631,7 +631,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Check D3D11 playback, paused seeks, filters and resizing on local frames
+      - name: Check installed model and offline person masks
+        if: inputs.platform == 'windows'
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          foreach ($asset in 'pphumanseg.onnx', 'PPHumanSeg-LICENSE.txt') {
+            $source = (Get-FileHash "native/windows/Mpv/Models/$asset").Hash
+            $packaged = (Get-FileHash "$env:RUNNER_TEMP/viora-windows-release/Assets/Models/$asset").Hash
+            if ($packaged -ne $source) { throw "Incorrect packaged asset: $asset" }
+          }
+          dotnet run --project native/windows/tests/PersonMask/PersonMask.csproj -c Release
+
+      - name: Check D3D11, HDR, RTX capability, interpolation and resizing on local frames
         if: inputs.platform == 'windows'
         timeout-minutes: 4
         shell: pwsh

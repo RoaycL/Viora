@@ -334,8 +334,20 @@ dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64
 dotnet run --project native/windows/tests/MpvRender/MpvRender.csproj -c Release -p:VioraMpvDir="C:\Viora\mpv"
 ```
 
-「更多 → 画面增强」提供高质量放大和 HDR 到 SDR 的色调映射。两项默认关闭，按设备保存，下次打开播放器生效。交换链仍输出 8 位 SDR。
-仅在 Microsoft Basic Render Driver 或 WARP 上，两项都关闭时自动使用双线性缩放和简化渲染，以减少 CPU 开销。开启任一增强选项会恢复完整渲染路径。
+「更多 → 画面增强」中的选项默认关闭，在本机保存，下次打开播放器生效。可以在「更多 → 媒体信息」查看当前设备、输出状态和回退原因。
+
+| 选项 | 生效条件与限制 |
+| --- | --- |
+| 自动切换 Windows HDR | 播放实际解码为 PQ 或 HLG 的视频时，检测窗口所在屏幕。系统确认开启 HDR 后，切换到 10 位 PQ / BT.2020。转到 SDR、跨屏或正常退出时恢复由当前进程开启的 HDR，保留用户原先开启的 HDR。系统拒绝切换、复制屏幕无法区分目标、软件渲染或 10 位输出失败时，保留 SDR 输出。进程被强杀时可能需要手动恢复。 |
+| RTX 视频超分 | 仅放大 SDR 视频。需要用 NVIDIA RTX 适配器渲染，并在 NVIDIA 应用中启用视频超分。双显卡电脑可在 Windows 的图形设置里为 Viora 指定高性能显卡。界面显示驱动是否接受请求，实际工作状态以 NVIDIA 指示器为准。 |
+| 时域插帧 | 使用显示器刷新率和 mpv 显示同步，对相邻帧按时间插值。未获取到刷新率时保持普通播放。快速运动可能出现重影。没有使用光流或 AI 生成新帧。 |
+| 高质量放大、HDR 转 SDR | 高质量放大使用 EWA Lanczos Sharp。Möbius 色调映射用于 SDR 输出时压缩高光。 |
+
+在 Microsoft Basic Render Driver 或 WARP 上，默认使用双线性缩放和简化渲染，以减少 CPU 开销。
+
+「弹幕 → AI 弹幕防遮挡」即时生效，默认关闭。有可见弹幕时每秒最多采样四次，GPU 将画面缩到 192×192，再由 Windows ML 在本机运行 PP-HumanSeg。无需账号或联网。优先选择空闲轨道，遮挡时保留最长的可见文字片段。切源、跳转和关闭弹幕都会清除旧结果，超过 750 毫秒的识别结果会失效。快速运动或人物过小时仍可能发生遮挡。
+
+模型、来源与许可在 `Mpv/Models`。可用 `dotnet run --project native/windows/tests/PersonMask/PersonMask.csproj -c Release` 验证本地推理。物理显卡测试时，可将环境变量 `VIORA_MPV_REQUIRE_RTX` 设为 `1`，要求上面的 MpvRender 测试实际通过 NVIDIA 驱动扩展。HDR 测试使用模拟显示器和真实的离屏交换链，不改变运行测试的电脑的显示设置。
 
 「设置 → 播放 → 首页静音预告片」默认关闭。开启后，在首页停留于 Emby 或 Jellyfin 电影时，只查该账号媒体库里的本地预告。
 服务端需提供明确的本地视频信息及 HTTP 分段读取。单次预览最多 15 秒或 24 MiB，不上报观看进度。

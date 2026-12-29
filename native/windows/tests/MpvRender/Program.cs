@@ -7,10 +7,15 @@ var clip = Path.Combine(folder.FullName, "bands.yuv");
 MpvTrace.Sink = Console.WriteLine;
 try
 {
+    await WindowsHdrTest.Run();
+    RtxTest.Run();
+    await PictureTest.Run(clip);
     WriteClip(clip);
     foreach (var mode in new[] { "finish", "copy", "direct" })
         await Check(mode, clip, false);
     await Check("direct", clip, true);
+    // Exercise a new EGL context after the intentional device failure.
+    await PictureTest.Run(clip);
 }
 finally
 {
@@ -44,7 +49,7 @@ static async Task Check(string mode, string clip, bool enhanced)
     Environment.SetEnvironmentVariable("VIORA_MPV_PRESENT", mode);
     Console.WriteLine($"Testing requested={mode}");
     using var player = new MpvPlayer("Viora-MpvRender", highQuality: enhanced, mapHdr: enhanced);
-    if (player.FiltersRejected || player.Get("scale") != (enhanced ? "ewa_lanczossharp" : "lanczos") ||
+    if (player.FiltersRejected || player.Get("scale") != (enhanced ? "ewa_lanczossharp" : "ewa_lanczos") ||
         player.Get("tone-mapping") != (enhanced ? "mobius" : "auto"))
         throw new InvalidOperationException($"mpv did not apply the expected filters, enhanced={enhanced}");
     Console.WriteLine($"scale={player.Get("scale")} tone-mapping={player.Get("tone-mapping")}");
@@ -61,7 +66,7 @@ static async Task Check(string mode, string clip, bool enhanced)
     Console.WriteLine($"requested={mode} actual={renderer.PathName} device={renderer.Device}");
     bool simple = renderer.Device.StartsWith("D3D11 WARP") && !enhanced;
     if (simple != (player.Get("gpu-dumb-mode") == "yes") ||
-        player.Get("scale") != (simple ? "bilinear" : enhanced ? "ewa_lanczossharp" : "lanczos"))
+        player.Get("scale") != (simple ? "bilinear" : enhanced ? "ewa_lanczossharp" : "ewa_lanczos"))
         throw new InvalidOperationException($"Unexpected scaling mode on {renderer.Device}, enhanced={enhanced}");
     // A probe forces a redraw. Wait for the decoder to actually start before
     // requesting the paused picture, just like the real player's handover.

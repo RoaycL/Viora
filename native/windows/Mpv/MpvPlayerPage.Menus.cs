@@ -75,8 +75,11 @@ internal sealed partial class MpvPlayerPage
 
     private IReadOnlyList<PlayerMenuItem> PictureItems() =>
     [
+        Setting(AutoHdr, "自动切换 Windows HDR", "播放 HDR 时开启，结束后恢复原状态"),
+        Setting(SuperResolution, "RTX 视频超分", "需 RTX 显卡及驱动支持，仅放大 SDR"),
+        Setting(Interpolation, "时域插帧", "按屏幕刷新率补帧，运动时可能有重影"),
         Setting(SharpScale, "高质量放大", "放大时锐化细节，可能增加显卡负载"),
-        Setting(MapHdr, "HDR 转 SDR · Möbius", "保留中间亮度的对比度，压缩高光"),
+        Setting(MapHdr, "HDR 转 SDR · Möbius", "仅在 SDR 输出时压缩高光"),
     ];
 
     private PlayerMenuItem Setting(string key, string label, string detail)
@@ -90,7 +93,13 @@ internal sealed partial class MpvPlayerPage
                 Toast("画面设置未保存：" + EngineTrialSession.Describe(e));
                 return;
             }
-            Toast($"{label}已{(on ? "关闭" : "开启")}，下次打开播放器生效", 4);
+            if (key == AvoidPeople)
+            {
+                _avoidPeople = !on;
+                UpdateMask();
+                Toast("AI 弹幕防遮挡" + (_avoidPeople ? "已开启" : "已关闭"));
+            }
+            else Toast($"{label}已{(on ? "关闭" : "开启")}，下次打开播放器生效", 4);
         }) { Detail = detail };
     }
 
@@ -104,6 +113,7 @@ internal sealed partial class MpvPlayerPage
         {
             _engine.SetLocal(SharpScale, false);
             _engine.SetLocal(MapHdr, false);
+            if (_interpolate) _engine.SetLocal(Interpolation, false);
             AppLog.Write("operation=playback stage=shader outcome=disabled");
             Toast("显卡未能应用画面增强，重新打开播放器将使用默认画面", 4);
         }
@@ -402,6 +412,7 @@ internal sealed partial class MpvPlayerPage
         var items = new List<PlayerMenuItem>();
         if (_danmakuTrack is not null)
             items.Add(new(DanmakuOn ? "隐藏弹幕" : "显示弹幕", DanmakuOn ? PlayerIcons.SpeakerNotesOffOutlined : PlayerIcons.SpeakerNotesOutlined, ToggleDanmaku));
+        items.Add(Setting(AvoidPeople, "AI 弹幕防遮挡", "本机识别画面中的人物，不上传画面"));
         PlayerMenuItem Style(string name, string icon, (double, string)[] options, Func<double> read, Action<double> write) =>
             Choice(name, icon, options, read, v => { write(v); ApplyDanmakuStyle(); ShowDanmaku(true); }, "弹幕" + name, PlayerIcons.ChatOutlined);
         items.Add(Style("显示区域", PlayerIcons.Height, PlayerPreferences.DanmakuAreas, () => _prefs.DanmakuArea, v => _prefs.DanmakuArea = v));

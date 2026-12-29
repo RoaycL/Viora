@@ -5,12 +5,14 @@
 // engine already filtered them.
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using uniffi.viora_engine;
+using Viora.WinUI.Mpv;
 
 namespace Viora.WinUI.EngineTrial;
 
@@ -19,7 +21,10 @@ internal sealed class DanmakuLayer : Canvas
     private const long FixedMs = 4_000;
     private const long ShowLateMs = 1_000;
 
-    private sealed record Live(DanmakuComment Comment, FrameworkElement View, double Width, int Lane, long ShownAt);
+    private sealed record Live(FrameworkElement View, double Width, int Lane, long ShownAt)
+    {
+        public RectangleGeometry? Clip;
+    }
 
     private readonly List<Live> _scrolling = [];
     private readonly List<Live> _top = [];
@@ -40,6 +45,7 @@ internal sealed class DanmakuLayer : Canvas
     /// <summary>How much of the height scrolling comments may use, from the top.</summary>
     public double Area { get; set; } = 0.5;
     public double AvailableHeight { get; set; } = 1;
+    public PersonMask? PersonMask { get; set; }
     /// <summary>How long one comment takes to cross the picture.</summary>
     public long CrossingMs { get; set; } = 9_000;
 
@@ -97,13 +103,17 @@ internal sealed class DanmakuLayer : Canvas
         var raw = Clock?.Invoke();
         var width = ActualWidth;
         var height = ActualHeight;
-        if (raw is null || _comments.Length == 0 || width <= 0)
+        if (raw is null || _comments.Length == 0 || width <= 0 || height <= 0)
         {
             if (Children.Count > 0) Reset(long.MinValue);
             return;
         }
         var now = raw.Value - ShiftMs;
-        if (_last == long.MinValue || now < _last - 500 || now > _last + 2_000) Reset(now);
+        if (_last == long.MinValue || now < _last - 500 || now > _last + 2_000)
+        {
+            if (_last != long.MinValue) PersonMask?.Clear();
+            Reset(now);
+        }
         _last = now;
 
         var size = FontSize * width / DesignWidth;
@@ -117,6 +127,10 @@ internal sealed class DanmakuLayer : Canvas
             return;
         }
 
+        // Use one immutable detection for the whole composition pass. Its
+        // coordinates include the bars and use the full video panel height.
+        var mask = PersonMask?.Current is { Occupied: true } frame ? frame : null;
+        ulong Blocked(double y) => mask?.Blocked(y, lineHeight, height) ?? 0;
         var admitted = 0;
         while (_next < _comments.Length && _comments[_next].TimeMs <= now && admitted < scrollLanes * 2)
         {
@@ -126,23 +140,59 @@ internal sealed class DanmakuLayer : Canvas
             var view = Text(c, size);
             view.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
             var w = view.DesiredSize.Width;
-            Live? live = c.Mode switch
-            {
-                DanmakuMode.Scroll => FreeScrollLane(scrollLanes, now, width) is { } lane ? new Live(c, view, w, lane, now) : null,
-                DanmakuMode.Top => FreeFixedLane(_top, fixedLanes, now) is { } lane ? new Live(c, view, w, lane, now) : null,
-                _ => FreeFixedLane(_bottom, fixedLanes, now) is { } lane ? new Live(c, view, w, lane, now) : null,
-            };
-            if (live is null) continue;
-            (c.Mode switch { DanmakuMode.Scroll => _scrolling, DanmakuMode.Top => _top, _ => _bottom }).Add(live);
+            var list = c.Mode switch { DanmakuMode.Scroll => _scrolling, DanmakuMode.Top => _top, _ => _bottom };
+            if (FreeLane(list, w) is not { } lane) continue;
+            list.Add(new(view, w, lane, now));
             Children.Add(view);
         }
 
         RemoveExpired(_scrolling, l => l.Lane >= scrollLanes || X(l, now, width) + l.Width < 0);
         RemoveExpired(_top, l => l.Lane >= fixedLanes || now - l.ShownAt > FixedMs);
         RemoveExpired(_bottom, l => l.Lane >= fixedLanes || now - l.ShownAt > FixedMs);
-        foreach (var l in _scrolling) Place(l.View, X(l, now, width), l.Lane * lineHeight);
-        foreach (var l in _top) Place(l.View, (width - l.Width) / 2, l.Lane * lineHeight);
-        foreach (var l in _bottom) Place(l.View, (width - l.Width) / 2, usable - (l.Lane + 1) * lineHeight);
+        foreach (var l in _scrolling) Place(l, X(l, now, width), l.Lane * lineHeight);
+        foreach (var l in _top) Place(l, (width - l.Width) / 2, l.Lane * lineHeight);
+        foreach (var l in _bottom) Place(l, (width - l.Width) / 2, usable - (l.Lane + 1) * lineHeight);
+
+        int? FreeLane(List<Live> list, double textWidth)
+        {
+            bool scroll = list == _scrolling;
+            int? best = null;
+            int fewest = 64;
+            for (var lane = 0; lane < (scroll ? scrollLanes : fixedLanes); lane++)
+            {
+                Live? tail = null;
+                foreach (var l in list) if (l.Lane == lane) tail = l;
+                if (tail != null && (scroll
+                        ? X(tail, now, width) + tail.Width >= width * 0.97
+                        : now - tail.ShownAt <= FixedMs)) continue;
+                var blocked = Blocked(list == _bottom ? usable - (lane + 1) * lineHeight : lane * lineHeight);
+                if (blocked == 0) return lane;
+                if (!scroll)
+                {
+                    if (PersonMaskGrid.Clip(blocked, (width - textWidth) / 2, textWidth, width).Width == textWidth)
+                        return lane;
+                    continue;
+                }
+                int count = BitOperations.PopCount(blocked);
+                if (count < fewest) (best, fewest) = (lane, count);
+            }
+            return best;
+        }
+
+        void Place(Live live, double x, double y)
+        {
+            SetLeft(live.View, x);
+            SetTop(live.View, y);
+            var (left, span) = PersonMaskGrid.Clip(Blocked(y), x, live.Width, width);
+            if (span >= live.Width)
+            {
+                if (live.Clip != null) live.View.Clip = live.Clip = null;
+                return;
+            }
+            var rect = new Windows.Foundation.Rect(left, -4, span, lineHeight + 8);
+            if (live.Clip == null) live.View.Clip = live.Clip = new RectangleGeometry { Rect = rect };
+            else if (live.Clip.Rect != rect) live.Clip.Rect = rect;
+        }
     }
 
     private void RemoveExpired(List<Live> list, Predicate<Live> gone)
@@ -155,34 +205,9 @@ internal sealed class DanmakuLayer : Canvas
         }
     }
 
-    private static void Place(UIElement view, double x, double y)
-    {
-        SetLeft(view, x);
-        SetTop(view, y);
-    }
-
     /// <summary>Right edge at ShownAt, fully gone after CrossingMs.</summary>
     private double X(Live live, long now, double width) =>
         width - (double)(now - live.ShownAt) / CrossingMs * (width + live.Width);
-
-    private int? FreeScrollLane(int lanes, long now, double width)
-    {
-        var gap = width * 0.03;
-        for (var lane = 0; lane < lanes; lane++)
-        {
-            Live? tail = null;
-            foreach (var l in _scrolling) if (l.Lane == lane) tail = l;
-            if (tail is null || X(tail, now, width) + tail.Width < width - gap) return lane;
-        }
-        return null;
-    }
-
-    private static int? FreeFixedLane(List<Live> list, int lanes, long now)
-    {
-        for (var lane = 0; lane < lanes; lane++)
-            if (!list.Exists(l => l.Lane == lane && now - l.ShownAt <= FixedMs)) return lane;
-        return null;
-    }
 
     /// <summary>The words over a thin dark edge (a light one for dark words), so that they read on any picture.</summary>
     private static Grid Text(DanmakuComment c, double size)

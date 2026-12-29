@@ -17,7 +17,7 @@ namespace Viora.WinUI.Mpv;
 /// </summary>
 internal sealed unsafe class MpvRenderer : IDisposable
 {
-    private readonly IntPtr _mpv;
+    private readonly MpvPlayer _player;
     private readonly ID3D11Device _device;
     private readonly ID3D11DeviceContext _context;
     private readonly AutoResetEvent _wake = new(false);
@@ -25,14 +25,80 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private GCHandle _self;
     private volatile bool _stop, _terminated;
-    private sealed record PanelSize(int Width, int Height, float ScaleX, float ScaleY);
+    private sealed record PanelSize(int Width, int Height, float ScaleX, float ScaleY,
+        bool Hdr = false, int VideoWidth = 0, int VideoHeight = 0);
+    private readonly bool _rtxAdapter;
+    private RtxSuperResolution? _rtx;
+    private volatile string? _rtxStatus;
+    private volatile bool _rtxFailed, _hdrRejected, _changingColor, _hdrActive;
+    private bool _wasHdr;
+    public event Action? HdrFailed;
+    public bool HdrRejected => _hdrRejected;
+    public bool HdrActive => _hdrActive;
+    public bool HdrRequested => Volatile.Read(ref _wanted).Hdr;
+    public string? RtxStatus => _rtxStatus;
+    public bool IsSoftware { get; }
+    private bool _redraw;
+    private MpvFrameSampler? _sampler;
+    internal sealed record Analysis(Func<bool> CanAccept, Action<byte[], int, int> Submit, Action Clear);
+    private Analysis? _analysis, _sampling;
+    private volatile string? _sampleError;
+    public string? SampleError => _sampleError;
+
+    internal void Analyze(Analysis? analysis)
+    {
+        lock (_wake)
+        {
+            if (_stop || _terminated) return;
+            _analysis?.Clear();
+            Volatile.Write(ref _analysis, analysis);
+            _sampleError = null;
+            _wake.Set();
+        }
+    }
+
+    private void DropSampler()
+    {
+        _sampler?.Dispose();
+        _sampler = null;
+        _sampling?.Clear();
+        _sampling = null;
+    }
+
+    private void Sample()
+    {
+        var job = _sampling;
+        if (job is null || _sampleError != null || !job.CanAccept()) return;
+        try
+        {
+            _sampler ??= new MpvFrameSampler(_device, _context, _back!);
+            _sampler.Capture(_backView != null, SubmitSample);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _sampleError = $"无法采样画面（0x{e.HResult:X8}）";
+            TraceOutput("danmaku_sample", _sampleError);
+            DropSampler();
+        }
+    }
+    private void SubmitSample(byte[] bgra, int width, int height)
+    {
+        lock (_wake)
+        {
+            if (!_stop && ReferenceEquals(_sampling, _analysis)) _sampling?.Submit(bgra, width, height);
+        }
+    }
+#if VIORA_MPV_TEST
+    internal Action<uint>? TestPixel;
+#endif
+
     private PanelSize _wanted;
     private PanelSize? _applied;
     private ID3D11Texture2D? _target, _back;
     private ID3D11RenderTargetView? _backView;
     public event Action<int>? RenderFailed;
     private volatile string _path = "copy";
-    internal string PathName => _path;
+    internal string PathName => Volatile.Read(ref _rtx) is null ? _path : "rtx";
     private long _renderTicks, _submitTicks, _presentTicks, _sampleStart;
     private int _frames;
     private string? _timing;
@@ -57,7 +123,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
 
     public MpvRenderer(MpvPlayer player, int width, int height, bool enhanced)
     {
-        _mpv = player.Handle;
+        _player = player;
         _wanted = new(Math.Clamp(width, 16, 8192), Math.Clamp(height, 16, 8192), 1, 1);
         FeatureLevel[] levels = [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_1, FeatureLevel.Level_10_0];
         var flags = DeviceCreationFlags.BgraSupport;
@@ -72,15 +138,19 @@ internal sealed unsafe class MpvRenderer : IDisposable
         using (var multithread = _device.QueryInterfaceOrNull<ID3D11Multithread>()) multithread?.SetMultithreadProtected(true);
         using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
         using var adapter = dxgiDevice.GetAdapter();
+        var info = adapter.Description;
+        _rtxAdapter = RtxSuperResolution.IsSupportedAdapter((int)info.VendorId, info.Description);
         // D3D11CreateDevice(Hardware) may still return Microsoft's software adapter.
         // Keep real GPUs and explicit picture settings on the full shader path.
-        if (warp || adapter.Description is { VendorId: 0x1414, DeviceId: 0x008C })
+        if (warp || info is { VendorId: 0x1414, DeviceId: 0x008C })
         {
+            IsSoftware = true;
             Device = "D3D11 WARP";
-            if (!enhanced)
+            if (!enhanced && player.InterpolationHz == 0)
             {
                 bool simple = player.Set("scale", "bilinear") && player.Set("dscale", "bilinear") &&
-                              player.Set("cscale", "bilinear") && player.Set("gpu-dumb-mode", "yes");
+                              player.Set("cscale", "bilinear") && player.Set("correct-downscaling", "no") &&
+                              player.Set("gpu-dumb-mode", "yes");
                 Device += simple ? " · 简化渲染" : " · 简化渲染未完全启用";
             }
         }
@@ -107,14 +177,47 @@ internal sealed unsafe class MpvRenderer : IDisposable
     /// <summary>The panel's size in physical pixels; applied before the next frame.</summary>
     public void Resize(int width, int height, float scaleX = 1, float scaleY = 1)
     {
-        var size = new PanelSize(Math.Clamp(width, 16, 8192), Math.Clamp(height, 16, 8192),
-            scaleX > 0 ? scaleX : 1, scaleY > 0 ? scaleY : 1);
         lock (_wake)
         {
-            if (_stop || _terminated || size == _wanted) return;
-            Volatile.Write(ref _wanted, size);
-            _wake.Set();
+            Request(_wanted with { Width = Math.Clamp(width, 16, 8192), Height = Math.Clamp(height, 16, 8192),
+                ScaleX = scaleX > 0 ? scaleX : 1, ScaleY = scaleY > 0 ? scaleY : 1 });
         }
+    }
+
+    // The owner serializes these calls on the UI thread. Keep the render
+    // callback running while mpv changes its target, but never present mixed
+    // primaries or PQ samples in the SDR swap chain.
+    public void SetOutput(bool hdr, bool rtx, int width, int height)
+    {
+        hdr &= !_hdrRejected;
+        bool scale = rtx && _rtxAdapter && !hdr && width > 0 && height > 0;
+        if (rtx && !_rtxAdapter) _rtxStatus = "当前渲染设备不支持 RTX";
+        bool changing = _wanted.Hdr != hdr;
+        _changingColor = changing;
+        try
+        {
+            if (_changingColor && !_player.TargetHdr(hdr))
+            {
+                _hdrRejected = true;
+                hdr = false;
+            }
+            lock (_wake)
+            {
+                Request(_wanted with { Hdr = hdr, VideoWidth = scale ? width : 0, VideoHeight = scale ? height : 0 });
+            }
+        }
+        finally
+        {
+            _changingColor = false;
+            if (changing) _wake.Set();
+        }
+    }
+
+    private void Request(PanelSize size)
+    {
+        if (_stop || _terminated || size == _wanted) return;
+        Volatile.Write(ref _wanted, size);
+        _wake.Set();
     }
 
     /// <summary>Read before Present rotates the buffers. A newer request supersedes a pending one.</summary>
@@ -161,16 +264,31 @@ internal sealed unsafe class MpvRenderer : IDisposable
             try
             {
                 bool resized = EnsureSize();
+                var analysis = Volatile.Read(ref _analysis);
+                if (!ReferenceEquals(analysis, _sampling))
+                {
+                    DropSampler();
+                    _sampling = analysis;
+                }
                 var flags = MpvNative.RenderContextUpdate(_render);
                 bool updated = (flags & MpvNative.RenderUpdateFrame) != 0;
                 hasFrame |= updated;
                 if (!hasFrame) probe?.TrySetResult(null);
-                else if (updated || resized || probe != null) Draw(probe);
+                else if (updated || resized || probe != null ||
+                         (_redraw && !_changingColor && _applied!.Hdr == Volatile.Read(ref _wanted).Hdr))
+                    Draw(probe);
             }
             catch (Exception e)
             {
                 probe?.TrySetResult(null);
                 MpvTrace.Write($"render path={_path}: {e.GetType().Name} 0x{e.HResult:X8}");
+                if (_rtx is not null && !_rtxFailed)
+                {
+                    RejectRtx($"视频处理失败（0x{e.HResult:X8}）");
+                    _applied = null;
+                    _wake.Set();
+                    continue;
+                }
                 if (_path == "direct")
                 {
                     // Retry this frame once on a private surface, including while paused.
@@ -260,7 +378,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
                 new() { Type = MpvNative.RenderParamAdvancedControl, Data = (IntPtr)(&advanced) },
                 new() { Type = MpvNative.RenderParamInvalid },
             };
-            var error = MpvNative.RenderContextCreate(out _render, _mpv, parameters);
+            var error = MpvNative.RenderContextCreate(out _render, _player.Handle, parameters);
             MpvTrace.Write($"render context {error}");
             if (error < 0) throw new InvalidOperationException("mpv_render_context_create: " + MpvNative.Error(error));
         }
@@ -274,6 +392,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
 
     private void ReleaseSurface()
     {
+        DropSampler();
         if (_surface != IntPtr.Zero)
         {
             // Detach the context entirely. Simply switching the EGL surface
@@ -284,6 +403,8 @@ internal sealed unsafe class MpvRenderer : IDisposable
             _surface = IntPtr.Zero;
         }
         if (_backView != null) _context.OMSetRenderTargets(0, [], null);
+        _rtx?.Dispose();
+        _rtx = null;
         _backView?.Dispose();
         _backView = null;
         _back?.Dispose();
@@ -303,43 +424,102 @@ internal sealed unsafe class MpvRenderer : IDisposable
         return false;
     }
 
+    private void RejectRtx(string reason)
+    {
+        _rtxStatus = reason;
+        _rtxFailed = true;
+        TraceOutput("rtx", reason);
+    }
+
+    private static void TraceOutput(string feature, string result)
+    {
+        var line = $"operation=playback stage={feature} result={result}";
+        MpvTrace.Write(line);
+#if VIORA_ENGINE
+        EngineTrial.AppLog.Write(line);
+#endif
+    }
+
+    private void ConfigureSurface(PanelSize size)
+    {
+        int w = size.Width, h = size.Height;
+        ReleaseSurface();
+        var format = size.Hdr ? Format.R10G10B10A2_UNorm : Format.B8G8R8A8_UNorm;
+        SwapChain.ResizeBuffers(2, (uint)w, (uint)h, format, SwapChainFlags.None).CheckError();
+        if (size.Hdr || _wasHdr)
+        {
+            using var chain = SwapChain.QueryInterface<IDXGISwapChain3>();
+            var color = size.Hdr ? ColorSpaceType.RgbFullG2084NoneP2020 : ColorSpaceType.RgbFullG22NoneP709;
+            if ((chain.CheckColorSpaceSupport(color) & SwapChainColorSpaceSupportFlags.Present) == 0)
+                throw new NotSupportedException("DXGI color space unavailable");
+            chain.SetColorSpace1(color);
+            _wasHdr = size.Hdr;
+        }
+        _back = SwapChain.GetBuffer<ID3D11Texture2D>(0);
+        if (size.VideoWidth > 0 && !_rtxFailed)
+        {
+            _rtxStatus = "等待画面放大";
+            if (RtxSuperResolution.IsCandidate(size.VideoWidth, size.VideoHeight, w, h))
+            {
+                _rtx = RtxSuperResolution.TryCreate(_device, _context, _back, size.VideoWidth, size.VideoHeight, out var status);
+                if (_rtx != null && Attach(_rtx.Input, _rtx.Width, _rtx.Height))
+                {
+                    _rtxStatus = status;
+                    TraceOutput("rtx", status);
+                    return;
+                }
+                RejectRtx(_rtx is null ? status : "无法绑定超分输入纹理");
+                _rtx?.Dispose();
+                _rtx = null;
+            }
+        }
+        if (_path == "direct")
+        {
+            try { _backView = _device.CreateRenderTargetView(_back); }
+            catch (SharpGen.Runtime.SharpGenException e) { Fallback(e.HResult); }
+            if (_backView != null && !Attach(_back, w, h))
+            {
+                _backView.Dispose();
+                _backView = null;
+                Fallback(AngleNative.GetError());
+            }
+        }
+        if (_path != "direct")
+        {
+            _target = _device.CreateTexture2D(new Texture2DDescription
+            {
+                Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
+                Format = format, SampleDescription = new SampleDescription(1, 0),
+                Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
+            });
+            if (!Attach(_target, w, h)) throw new InvalidOperationException($"egl texture 0x{AngleNative.GetError():X}");
+        }
+    }
+
     private bool EnsureSize()
     {
         var size = Volatile.Read(ref _wanted);
+        if (_hdrRejected && size.Hdr) size = size with { Hdr = false };
         if (size == _applied) return false;
-        var (w, h, sx, sy) = size;
-        if (_applied?.Width != w || _applied.Height != h)
+        if (_applied is not { } old || old.Width != size.Width || old.Height != size.Height ||
+            old.Hdr != size.Hdr || old.VideoWidth != size.VideoWidth || old.VideoHeight != size.VideoHeight)
         {
             _applied = null;
-            ReleaseSurface();
-            SwapChain.ResizeBuffers(2, (uint)w, (uint)h, Format.B8G8R8A8_UNorm, SwapChainFlags.None).CheckError();
-            _back = SwapChain.GetBuffer<ID3D11Texture2D>(0);
-            if (_path == "direct")
+            try { ConfigureSurface(size); }
+            catch (Exception e) when (size.Hdr && e is not OutOfMemoryException)
             {
-                try { _backView = _device.CreateRenderTargetView(_back); }
-                catch (SharpGen.Runtime.SharpGenException e) { Fallback(e.HResult); }
-                if (_backView != null && !Attach(_back, w, h))
-                {
-                    _backView.Dispose();
-                    _backView = null;
-                    Fallback(AngleNative.GetError());
-                }
+                TraceOutput("hdr", $"fallback 0x{e.HResult:X8}");
+                _hdrRejected = true;
+                HdrFailed?.Invoke();
+                size = size with { Hdr = false };
+                ConfigureSurface(size);
             }
-            if (_path != "direct")
-            {
-                _target = _device.CreateTexture2D(new Texture2DDescription
-                {
-                    Width = (uint)w, Height = (uint)h, MipLevels = 1, ArraySize = 1,
-                    Format = Format.B8G8R8A8_UNorm, SampleDescription = new SampleDescription(1, 0),
-                    Usage = ResourceUsage.Default, BindFlags = BindFlags.RenderTarget | BindFlags.ShaderResource,
-                });
-                if (!Attach(_target, w, h)) throw new InvalidOperationException($"egl texture 0x{AngleNative.GetError():X}");
-            }
+            _hdrActive = size.Hdr;
         }
         using (var scaled = SwapChain.QueryInterfaceOrNull<IDXGISwapChain2>())
         {
             if (scaled is not null)
-                scaled.MatrixTransform = System.Numerics.Matrix3x2.CreateScale(1 / sx, 1 / sy);
+                scaled.MatrixTransform = System.Numerics.Matrix3x2.CreateScale(1 / size.ScaleX, 1 / size.ScaleY);
         }
         _applied = size;
         _sampleStart = Stopwatch.GetTimestamp();
@@ -351,7 +531,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
 
     private void Draw(FrameProbe? probe)
     {
-        var fbo = new MpvNative.OpenGlFbo { Fbo = 0, W = _applied!.Width, H = _applied.Height };
+        var fbo = new MpvNative.OpenGlFbo { Fbo = 0, W = _rtx?.Width ?? _applied!.Width, H = _rtx?.Height ?? _applied!.Height };
         int flip = FlipY ? 1 : 0;
         var parameters = stackalloc MpvNative.RenderParam[]
         {
@@ -364,12 +544,34 @@ internal sealed unsafe class MpvRenderer : IDisposable
         if (result < 0) throw new InvalidOperationException(MpvNative.Error(result));
         var rendered = Stopwatch.GetTimestamp();
         _submit();
+        if (_rtx != null && !_rtx.TryBlit(out var reason))
+        {
+            RejectRtx(reason ?? "驱动处理失败");
+            _applied = null;
+            _wake.Set();
+            MpvNative.RenderContextReportSwap(_render);
+            probe?.TrySetResult(null);
+            return;
+        }
         if (_target is not null) _context.CopyResource(_back!, _target);
+        if (_changingColor || _applied!.Hdr != Volatile.Read(ref _wanted).Hdr)
+        {
+            _redraw = true;
+            MpvNative.RenderContextReportSwap(_render);
+            probe?.TrySetResult(null);
+            return;
+        }
+        _redraw = false;
+        if (_sampling is not null) Sample();
+#if VIORA_MPV_TEST
+        if (TestPixel is { } check && ReadBack(null, _applied.Width, _applied.Height) is { } sampled)
+            check(sampled.Item1);
+#endif
         var submitted = Stopwatch.GetTimestamp();
         (uint, uint)? sample = null;
         if (probe != null)
         {
-            try { sample = ReadBack(probe.File, fbo.W, fbo.H); }
+            try { sample = ReadBack(probe.File, _applied.Width, _applied.Height); }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 MpvTrace.Write($"readback failed: {e.GetType().Name} 0x{e.HResult:X8}");
@@ -413,7 +615,8 @@ internal sealed unsafe class MpvRenderer : IDisposable
         try
         {
             uint At(int y) => *(uint*)((byte*)map.DataPointer + (long)y * map.RowPitch + (w / 2) * 4);
-            if (file != null) SaveBmp(file, (byte*)map.DataPointer, (int)map.RowPitch, w, h);
+            if (file != null && desc.Format == Format.B8G8R8A8_UNorm)
+                SaveBmp(file, (byte*)map.DataPointer, (int)map.RowPitch, w, h);
             return (At(h / 8), At(h - 1 - h / 8));
         }
         finally
@@ -436,6 +639,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
 
     private void StopGl()
     {
+        DropSampler();
         if (_render != IntPtr.Zero)
         {
             // ResizeBuffers can fail after the original pbuffer was released.
@@ -459,6 +663,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             AngleNative.Terminate(_display);
         }
         if (_eglDevice != IntPtr.Zero) AngleNative.ReleaseDeviceANGLE(_eglDevice);
+        _rtx?.Dispose();
         _backView?.Dispose();
         _back?.Dispose();
         _target?.Dispose();

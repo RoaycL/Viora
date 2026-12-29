@@ -58,6 +58,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public event Action? TracksChanged;
     public event Action? FileLoaded;
     public event Action? PlaybackRestarted;
+    public event Action? VideoChanged;
     /// <summary>The last frame is shown (the file stays open and paused).</summary>
     public event Action? Finished;
     /// <summary>reason (MpvNative.EndFile*) and mpv's error code.</summary>
@@ -83,7 +84,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
         {
             MpvNative.SetOptionString(_ctx, name, value);
         }
-        if (highQuality && MpvNative.SetOptionString(_ctx, "scale", "ewa_lanczossharp") < 0) FiltersRejected = true;
+        // ANGLE's separable Lanczos passes intermittently produce black frames
+        // when players are recreated on WARP. Keep both profiles on the EWA path.
+        if (MpvNative.SetOptionString(_ctx, "scale", highQuality ? "ewa_lanczossharp" : "ewa_lanczos") < 0)
+            FiltersRejected = true;
         if (mapHdr && MpvNative.SetOptionString(_ctx, "tone-mapping", "mobius") < 0) FiltersRejected = true;
         MpvTrace.Write("created");
         var error = MpvNative.Initialize(_ctx);
@@ -151,6 +155,37 @@ internal sealed unsafe class MpvPlayer : IDisposable
 
     public bool Set(string name, string value) =>
         _ctx != IntPtr.Zero && MpvNative.SetPropertyString(_ctx, name, value) >= 0;
+
+    // Keep the full display cadence (including 59.94 Hz). With the libmpv
+    // render API the host, not mpv, knows which monitor owns the window.
+    public double InterpolationHz { get; private set; }
+    public bool Interpolate(double hz)
+    {
+        if (hz == InterpolationHz) return true;
+        if (hz is >= 20 and <= 1000 && Set("display-fps-override", hz.ToString("0.######", CultureInfo.InvariantCulture)) &&
+            Set("video-sync", "display-resample") && Set("tscale", "linear") && Set("interpolation", "yes"))
+        {
+            InterpolationHz = hz;
+            return true;
+        }
+        // Never leave display sync forced on an unknown monitor or after partial setup.
+        InterpolationHz = 0;
+        bool reset = Set("interpolation", "no") & Set("video-sync", "audio") & Set("display-fps-override", "0");
+        return reset && hz == 0;
+    }
+
+    public static bool IsHdrTransfer(string? transfer) => transfer is "pq" or "hlg" or "smpte2084" or "arib-std-b67";
+
+    // Color conversion and the DXGI transfer function must agree. Run on the
+    // control thread only. mpv forbids synchronous property access in Draw.
+    internal bool TargetHdr(bool enable)
+    {
+        if (enable && Set("target-prim", "bt.2020") && Set("target-trc", "pq") &&
+            Set("dither-depth", "10")) return true;
+        bool reset = Set("target-prim", "auto") & Set("target-trc", "auto") & Set("dither-depth", "auto");
+        if (!reset) throw new InvalidOperationException("播放器未能恢复 SDR 色彩输出");
+        return !enable;
+    }
 
     public string? Get(string name)
     {
@@ -243,6 +278,9 @@ internal sealed unsafe class MpvPlayer : IDisposable
                     foreach (var sub in _pendingSubtitles) AddSubtitle(sub, false);
                     _pendingSubtitles = [];
                     FileLoaded?.Invoke();
+                    break;
+                case MpvNative.EventVideoReconfig:
+                    VideoChanged?.Invoke();
                     break;
                 case MpvNative.EventPlaybackRestart:
                     PlaybackRestarted?.Invoke();

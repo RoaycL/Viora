@@ -56,6 +56,8 @@
        d3dcompiler_47.dll and libc++.dll ships them next to the app; without them server titles
        fall back to the Windows system player. -->
   <ItemGroup Condition="'$(VioraEngine)' == 'true'">
+    <Content Include="Mpv/Models/*" Link="Assets/Models/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
   </ItemGroup>
   <ItemGroup Condition="'$(VioraEngine)' == 'true' and '$(VioraMpvDir)' != ''">

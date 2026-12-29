@@ -412,6 +412,8 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void LoadMedia(MpvPlayer mpv, ServerStream stream, bool paused)
     {
+        _displayEpoch++;
+        DisableMask();
         MpvTrace.Write("loading");
         Buffer(mpv);
         if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
@@ -581,15 +583,34 @@ internal sealed partial class MpvPlayerPage : Grid
             await ready.Task;
             Loaded -= OnLoaded;
         }
-        if (_closed || _mpv is not null) return;
+        if (_closed) return;
+        if (_renderer is { } loaded) { await loaded.Ready; return; }
         var sharp = _engine.Local(SharpScale);
         var hdr = _engine.Local(MapHdr);
-        _enhanced = sharp || hdr;
+        _autoHdr = _engine.Local(AutoHdr);
+        _superResolution = _engine.Local(SuperResolution);
+        _interpolate = _engine.Local(Interpolation);
+        _avoidPeople = _engine.Local(AvoidPeople);
+        _refreshFailed = false;
+        var hwnd = _host.Handle;
+        double hz = _interpolate ? await Task.Run(() => WindowsHdr.RefreshRate(hwnd)) : 0;
+        if (_closed) return;
+        // Another open may have started a renderer during refresh-rate detection.
+        if (_renderer is { } pending) { await pending.Ready; return; }
+        _enhanced = sharp || hdr || _interpolate;
         var mpv = _mpv = new MpvPlayer("Viora", sharp, hdr);
         try
         {
+            if (hz > 0) _refreshFailed = !mpv.Interpolate(hz);
             var renderer = _renderer = new MpvRenderer(mpv, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
                 Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)), _enhanced);
+            renderer.HdrFailed += () => DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_closed || !ReferenceEquals(renderer, _renderer)) return;
+                SetOutput(renderer, false, false);
+                _ = _display.UpdateAsync(0, false);
+                Toast("当前设备无法输出 HDR10，已恢复 SDR", 4);
+            });
             renderer.RenderFailed += hr => DispatcherQueue.TryEnqueue(() =>
             {
                 if (_closed || !ReferenceEquals(renderer, _renderer)) return;
@@ -643,6 +664,7 @@ internal sealed partial class MpvPlayerPage : Grid
                 return;
             }
             _clockReady = true;
+            UpdateMask();
             Report();
         });
         mpv.BufferingChanged += b => Ui(() =>
@@ -656,12 +678,14 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_openingMedia is null) LoadedMedia(mpv);
             else _candidateLoaded = true;
         });
+        mpv.VideoChanged += () => Ui(VideoChanged);
         mpv.TracksChanged += () => Ui(() => { PickSubtitle(); PlaceSubtitles(); });
         mpv.EndFile += (reason, error) => Ui(() => OnEnd(reason, error));
         mpv.Finished += () => Ui(() =>
         {
             if (!_loaded || _finished || mpv.Get("eof-reached") != "yes") return;
             _finished = true;
+            StopOutput();
             _ = OnFinished();
         });
         mpv.Log += message =>
@@ -678,6 +702,9 @@ internal sealed partial class MpvPlayerPage : Grid
     private void LoadedMedia(MpvPlayer mpv)
     {
         _loaded = true;
+        VideoChanged();
+        if (!ReferenceEquals(_mpv, mpv)) return;
+        UpdateMask();
         _paused = mpv.Paused;
         ShowPlaying();
         StyleSubtitles();
@@ -729,6 +756,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_openingMedia is { } opening) { opening.TrySetResult(false); return; }
         if (_switching) { _deferredError = error; return; }
         var early = !_loaded;
+        StopOutput();
         if (TryTranscode()) return;
         var message = "这个片源播放失败：" + MpvNative.Error(error);
         if (early) _ = Another(message);
@@ -739,6 +767,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         // The mini overlay owns the whole hit area, including the retry and back buttons.
         LeaveMini();
+        StopOutput();
         _errorText.Text = message;
         _error.Visibility = Visibility.Visible;
         ShowOsd();
@@ -890,6 +919,7 @@ internal sealed partial class MpvPlayerPage : Grid
             _durationText.Text = PlayerRules.Clock(_durationS);
             LoadedMedia(mpv);
             _clockReady = true;
+            UpdateMask();
             Report();
             AppLog.Write($"operation=playback stage=switch outcome=ok elapsedMs={Environment.TickCount64 - started} restart={restart}");
             if (sameTitle && active.Context is { } context)
@@ -1010,6 +1040,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_osdShown || _mini) ShowTimes();
         if (now >= _slowTick)
         {
+            CheckDisplay();
             PreloadNext();
             _slowTick = now.AddSeconds(1);
             _clock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
@@ -1270,6 +1301,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void ShowDanmakuState()
     {
+        UpdateMask();
         _danmakuButton.Set("", DanmakuOn ? "弹幕设置（弹幕：开）" : "弹幕设置（弹幕：关）");
         _danmakuButton.Draw();
     }
@@ -1349,6 +1381,7 @@ internal sealed partial class MpvPlayerPage : Grid
             return;
         }
         _clockReady = false;
+        PauseMask();
         _mpv.Seek(seconds);
         ShowTimes();
     }
@@ -1476,8 +1509,12 @@ internal sealed partial class MpvPlayerPage : Grid
         {
             ("播放内核", "mpv"),
             ("解码器", DecoderStatus()),
-            ("渲染设备", _renderer is { } r ? $"{r.Device} · {r.PathName switch { "direct" => "直绘", "finish" => "兼容复制", _ => "纹理复制" }}" : null),
+            ("渲染设备", _renderer is { } r ? $"{r.Device} · {r.PathName switch { "direct" => "直绘", "rtx" => "视频处理器", "finish" => "兼容复制", _ => "纹理复制" }}" : null),
             ("绘制/提交/呈现", _renderer?.Timing),
+            ("自动 HDR", HdrStatus),
+            ("RTX 超分", RtxStatus),
+            ("插帧", InterpolationStatus(mpv)),
+            ("AI 弹幕防遮挡", _avoidPeople ? _renderer?.SampleError ?? _danmaku.PersonMask?.Status ?? "等待弹幕" : null),
             ("丢帧", mpv.Get("frame-drop-count") is { } dropped ? $"{dropped} 帧" : null),
             ("分辨率", mpv.Get("video-params/w") is { } w && mpv.Get("video-params/h") is { } h ? $"{w} × {h}" : null),
             ("片源帧率", mpv.GetDouble("container-fps") is { } fps ? $"{fps:0.000} fps" : null),
@@ -1579,12 +1616,16 @@ internal sealed partial class MpvPlayerPage : Grid
         ShowPointer(true);
         foreach (var timer in new[] { _tick, _report, _toastTimer, _seekTimer, _countdownTimer, _volumeTimer }) timer.Stop();
         _danmaku.Clock = null;
+        _display.Dispose();
         DropPreview();
         ReleasePlayer(_engine.Options.ClearCacheOnExit);
     }
 
     private void ReleasePlayer(bool clear)
     {
+        _displayEpoch++;
+        _ = _display.UpdateAsync(0, false);
+        DisableMask();
         var renderer = _renderer;
         var mpv = _mpv;
         _renderer = null;
