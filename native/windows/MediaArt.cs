@@ -75,10 +75,11 @@ internal sealed record MediaArt(string Path, int Width)
             cancel.ThrowIfCancellationRequested();
             source = new SoftwareBitmapSource();
             var art = new DecodedArt(source, pixels.PixelWidth, pixels.PixelHeight);
-            // SetBitmapAsync copies pixels into the composition surface without taking
-            // ownership of the caller's SoftwareBitmap; keep pixels alive until upload
-            // completes, then dispose it in finally so WIC memory is released promptly.
-            await source.SetBitmapAsync(pixels);
+            // WinUI can read these pixels again after reattachment or device loss.
+            // SetBitmapAsync transfers them to the source, which closes them on Dispose.
+            var upload = source.SetBitmapAsync(pixels);
+            pixels = null;
+            await upload;
             cancel.ThrowIfCancellationRequested();
             Interlocked.Add(ref _decodedTotal, art.Bytes);
             source = null;

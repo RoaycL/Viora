@@ -435,8 +435,17 @@ impl Store {
             writer
                 .busy_timeout(std::time::Duration::from_secs(3))
                 .map_err(storage)?;
+            // Only this WAL writer updates a rebuildable catalog. Keep FULL on
+            // the main connection (playback, settings) and on rollback journals.
+            let mode: String = writer
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(storage)?;
             writer
-                .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
+                .execute_batch(if mode == "wal" {
+                    "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
+                } else {
+                    "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"
+                })
                 .map_err(storage)?;
             &mut writer
         } else {
