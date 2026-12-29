@@ -74,7 +74,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/native-engine.yml
     with:
-      release_version: ${{ needs.prepare.outputs.display }}
+      release_version: ${{ needs.prepare.outputs.exists == 'false' && github.ref == 'refs/heads/main' && needs.prepare.outputs.display || '' }}
       sign_windows: ${{ needs.prepare.outputs.exists == 'false' && github.ref == 'refs/heads/main' }}
     secrets: inherit
 

@@ -8,7 +8,7 @@ plugins {
 val releaseBuild = when (providers.gradleProperty("viora.release").orNull) {
     "true" -> true
     null, "false" -> false
-    else -> error("Use -Pviora.release=true for a signed production build.")
+    else -> error("Use -Pviora.release=true for a production build.")
 }
 val stableIdentity = releaseBuild || providers.gradleProperty("viora.stableIdentity").isPresent
 val stableTakeoverBase = 100_000 // Above the legacy per-ABI version codes and offsets.
@@ -56,18 +56,8 @@ android {
         buildConfigField("boolean", "GITHUB_UPDATES", releaseBuild.toString())
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
-    if (stableIdentity) {
-        signingConfigs {
-            create("stable") {
-                val envStore = System.getenv("VIORA_KEYSTORE_PATH")
-                storeFile = if (envStore.isNullOrBlank()) rootProject.file("keystore/viora-test.jks") else File(envStore)
-                storePassword = System.getenv("VIORA_KEYSTORE_PASSWORD") ?: "viora-test"
-                keyAlias = System.getenv("VIORA_KEY_ALIAS") ?: "viora"
-                keyPassword = System.getenv("VIORA_KEY_PASSWORD") ?: "viora-test"
-            }
-        }
-        buildTypes.getByName("release").signingConfig = signingConfigs.getByName("stable")
-    }
+    // Gradle never holds a distribution key. The release job signs the finished
+    // APKs with the old and new signers and a pinned API 33 rotation proof.
 
     // `-Pviora.abiSplits`: one APK per processor type (about a third of the size each) next to
     // nothing else; the default build stays the single three-ABI APK the guard and CI expect.

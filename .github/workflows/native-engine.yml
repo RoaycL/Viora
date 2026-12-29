@@ -211,7 +211,7 @@ jobs:
           name: viora-tv-android-test-apk
           path: native/android-tv/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           retention-days: 3
-      - name: Build the actual upgrade candidate and verify its installed identity
+      - name: Build unsigned upgrade packages
         working-directory: native/android-tv
         env:
           VIORA_MAVEN_CENTRAL_MIRROR: google-cloud
@@ -219,41 +219,77 @@ jobs:
           VERSION: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/36.0.0"
-          check() { python3 -B ../../scripts/native/verify_tv_release.py "$@" --production --build-tools "$tools"; }
           out=app/build/outputs/apk/release
-          takeover="$RUNNER_TEMP/takeover"
-          mkdir -p "$takeover"
-          # Pin the last Flutter stable. 'latest' will eventually be a native build without the old vault.
-          gh release download v0.17.8 --repo "$GITHUB_REPOSITORY" --pattern 'Viora-0.17.8-android.apk' --output "$takeover/stable.apk"
-          echo "246cad551bfde7883de9677dcb62d59e24eccd547aa03c629cffd0f0e66339ba  $takeover/stable.apk" | sha256sum -c -
+          input="$RUNNER_TEMP/android-input"
+          mkdir -p "$input"
+          # Pin the last Flutter stable. Its hash is checked before signing or testing.
+          gh release download v0.17.8 --repo "$GITHUB_REPOSITORY" --pattern 'Viora-0.17.8-android.apk' --output "$input/stable.apk"
           mode=-Pviora.stableIdentity
           if [[ -n "$VERSION" ]]; then mode=-Pviora.release=true; fi
           gradle --no-daemon :app:assembleRelease "$mode"
-          check "$out/app-release.apk"
-          cp "$out/app-release.apk" "$takeover/viora-tv-takeover.apk"
+          cp "$out/app-release-unsigned.apk" "$input/"
           if [[ -n "$VERSION" ]]; then
-            dist="$RUNNER_TEMP/distribution"
-            mkdir -p "$dist"
-            cp "$out/app-release.apk" "$dist/Viora-$VERSION-android.apk"
             gradle --no-daemon :app:assembleRelease "$mode" -Pviora.abiSplits
             for abi in arm64-v8a armeabi-v7a x86_64; do
-              check "$out/app-$abi-release.apk" --abi "$abi"
-              cp "$out/app-$abi-release.apk" "$dist/Viora-$VERSION-android.split-$abi.apk"
+              cp "$out/app-$abi-release-unsigned.apk" "$input/"
             done
           fi
+      - name: Sign an isolated upgrade rehearsal with a one-use key
+        if: inputs.release_version == ''
+        run: scripts/native/sign-android.sh rehearsal
       - uses: actions/upload-artifact@v4
-        if: inputs.release_version != ''
-        with:
-          name: release-android
-          path: ${{ runner.temp }}/distribution/*.apk
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@v4
+        if: inputs.release_version == ''
         with:
           name: viora-tv-takeover-apk
           path: ${{ runner.temp }}/takeover/*.apk
           retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_version != ''
+        with:
+          name: unsigned-android-input
+          path: ${{ runner.temp }}/android-input/*.apk
+          retention-days: 3
+          if-no-files-found: error
+
+  sign-android:
+    needs: android-tv
+    if: inputs.release_version != '' && github.ref == 'refs/heads/main'
+    environment: android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/download-artifact@v7
+        with:
+          name: unsigned-android-input
+          path: ${{ runner.temp }}/android-input
+      - name: Sign and verify the API 33 rotation on every APK
+        env:
+          VERSION: ${{ inputs.release_version }}
+          ANDROID_SIGNING_P12: ${{ secrets.ANDROID_SIGNING_P12 }}
+          ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: scripts/native/sign-android.sh production
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: ${{ runner.temp }}/distribution/*.apk
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viora-tv-takeover-apk
+          path: ${{ runner.temp }}/takeover/*.apk
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: error
 
   tv-scroll:
     # Poster wall smoothness on an x86_64 Android TV emulator. A report, not a gate:
@@ -311,8 +347,11 @@ jobs:
     # Upgrade from the pinned legacy release, with a server and its password in it, to the takeover
     # package. Failing here means users could not upgrade, or would have to type passwords again.
     # Not the Android TV image: that one has no root, which putting a server in place needs.
-    needs: android-tv
-    if: ${{ !cancelled() && (needs.android-tv.result == 'success' || inputs.upgrade_run_id != '') }}
+    needs: [android-tv, sign-android]
+    if: >-
+      ${{ !cancelled() && (inputs.upgrade_run_id != '' ||
+      (needs.android-tv.result == 'success' &&
+      (inputs.release_version == '' || needs.sign-android.result == 'success'))) }}
     permissions:
       contents: read
       actions: read

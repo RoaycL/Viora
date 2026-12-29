@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the unsigned preview or an explicitly selected signed production APK."""
+"""Check an unsigned preview, isolated upgrade rehearsal or rotated production APK."""
 from __future__ import annotations
 
 import argparse
@@ -13,9 +13,11 @@ from zlib import error as ZipDataError
 from verify_artifact import DEX_NAME, TV_RUST_ABIS, check_artifact
 from verify_tv_apks import (PREVIEW_APPLICATION_ID, STABLE_APPLICATION_ID, inspect_manifest,
                             sdk, verify_cores, verify_signature)
+from verify_tv_upgrade import SHA256
 
 # Public certificate fingerprint of Viora 0.17.8, shared by its split and universal packages.
 RELEASE_CERTIFICATE = "03faaa3df4ea3819a42a1fad4c9f27343c38fa973a75f020ab81a84d1b450815"
+SIGNING = Path(__file__).resolve().parents[2] / "native/android-tv/signing"
 
 MIB = 1024 * 1024
 MAX_APK_BYTES = 96 * MIB
@@ -165,15 +167,68 @@ def check_engine(apk: Path, abis: tuple[str, ...] = TV_RUST_ABIS) -> None:
                     raise ValueError(f"{name} is not an ELF library.")
 
 
+def verify_production_signature(apk: Path, tools: Path) -> None:
+    """Pin each Android generation's signer and the proof embedded in the APK."""
+    new = (SIGNING / "rotation.sha256").read_text(encoding="ascii").removesuffix("\n")
+    old = RELEASE_CERTIFICATE
+    if not re.fullmatch(r"[0-9a-f]{64}", new) or new == old:
+        raise ValueError("Expected a distinct SHA-256 certificate fingerprint in rotation.sha256.")
+    signer = ("java", "-jar", tools / "lib/apksigner.jar")
+
+    def verify(stage: str, schemes: list[str], certificates: dict[str, str], *options: str) -> None:
+        report = sdk(f"apksigner verify {stage}", *signer, "verify", "--verbose", "--print-certs",
+                     *options, apk)
+        actual = re.findall(r"^Signer (.+) certificate SHA-256 digest: (\S+)$", report, re.M)
+        if ("Verifies" not in report.splitlines()
+                or re.findall(r"^Number of signers: (.*)$", report, re.M) != ["1"]
+                or re.findall(r"^Verified using (\S+) scheme .*: true$", report, re.M) != schemes
+                or sorted(actual) != sorted(certificates.items())
+                or re.search(r"^Signer .* certificate DN: .*CN=Android Debug(?:,|$)", report, re.M)):
+            raise ValueError(f"Unexpected APK signer, SDK range or signature scheme for {stage}.")
+
+    # Build Tools 36 prints one signer with two SDK ranges for v3.1. Verify
+    # the fallback blocks separately so the v2 signer cannot go unchecked.
+    verify("API 33 rotation", ["v2", "v3", "v3.1"], {
+        "(minSdkVersion=24, maxSdkVersion=32)": old,
+        "(minSdkVersion=33, maxSdkVersion=2147483647)": new,
+    }, "--Werr")
+    # When capped at 27 the SDK warns about v2 referencing the newer v3 block.
+    # The full-range check above already treats all warnings as errors.
+    verify("API 24-27", ["v2"], {"#1": old}, "--min-sdk-version", "24", "--max-sdk-version", "27")
+    verify("API 28-32", ["v3"], {"#1": old}, "--min-sdk-version", "28", "--max-sdk-version", "32", "--Werr")
+
+    def lineage(path: Path) -> str:
+        return sdk(f"apksigner lineage {path.name}", *signer, "lineage", "--in", path, "--print-certs")
+
+    proof = lineage(apk)
+    chain = re.findall(r"^Signer #(\d+) in lineage certificate SHA-256 digest: (\S+)$", proof, re.M)
+    if chain != [("1", old), ("2", new)] or proof != lineage(SIGNING / "viora.lineage"):
+        raise ValueError("APK signing history must match the pinned old-to-new certificate lineage.")
+    # Android rejects an upgrade with DUPLICATE_PERMISSION when the new app
+    # redeclares AndroidX's signature permission without the permission flag.
+    previous = proof.partition("Signer #2 in lineage")[0]
+    capabilities = re.findall(r"^Has (.+?) capability\s*: (\S+)$", previous, re.M)
+    expected = {"installed data": "true", "permission": "true", "rollback": "false",
+                "shared UID": "false", "auth": "false"}
+    if sorted(capabilities) != sorted(expected.items()):
+        raise ValueError("Old signing certificate must retain only installed data and permission capabilities.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("apk", type=Path)
-    parser.add_argument("--production", action="store_true",
-                        help="require the production ID, release version and original signing certificate")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--production", action="store_true",
+                      help="require the production ID, release version and API 33 signing key rotation")
+    mode.add_argument("--rehearsal", metavar="SHA256", type=str.lower,
+                      help="pin a one-off certificate for a non-published upgrade rehearsal")
     parser.add_argument("--build-tools", type=Path, required=True, help="trusted Android SDK build-tools directory")
     parser.add_argument("--abi", choices=TV_RUST_ABIS,
                         help="a per-ABI split: exactly this ABI instead of all three")
     options = parser.parse_args()
+    if options.rehearsal is not None and not SHA256.fullmatch(options.rehearsal):
+        parser.error("--rehearsal requires a 64-digit SHA-256 certificate fingerprint.")
+    signed = options.production or options.rehearsal is not None
     abis = (options.abi,) if options.abi else TV_RUST_ABIS
     apk = options.apk.resolve()
     tools = options.build_tools.resolve()
@@ -184,21 +239,25 @@ def main() -> int:
             raise ValueError(errors[0])
         verify_cores(apk, abis)
         check_engine(apk, abis)
-        check_zip(apk, signed=options.production)
+        check_zip(apk, signed=signed)
+        kind = "Unsigned preview"
         if options.production:
-            _, debug_cert = verify_signature(apk, tools, frozenset({RELEASE_CERTIFICATE}))
+            kind = "Signed production"
+            verify_production_signature(apk, tools)
+        elif options.rehearsal:
+            kind = "Signed rehearsal"
+            _, debug_cert = verify_signature(apk, tools, frozenset({options.rehearsal}))
             if debug_cert:
-                raise ValueError("Production must not use a debug certificate.")
-        version, debuggable = inspect_manifest(apk, tools, production=options.production)
+                raise ValueError("Upgrade rehearsals must not use a debug certificate.")
+        version, debuggable = inspect_manifest(apk, tools, production=signed)
         if debuggable:
             raise ValueError("TV Release cannot be debuggable.")
         aapt2 = tools / ("aapt2.exe" if os.name == "nt" else "aapt2")
         check_manifest(sdk("aapt2 dump xmltree", aapt2, "dump", "xmltree", apk, "--file", "AndroidManifest.xml"),
-                       STABLE_APPLICATION_ID if options.production else PREVIEW_APPLICATION_ID)
+                       STABLE_APPLICATION_ID if signed else PREVIEW_APPLICATION_ID)
     except (OSError, BadZipFile, ZipDataError, RuntimeError, ValueError) as error:
         print(f"TV Release guard failed: {error}", file=sys.stderr)
         return 1
-    kind = "Signed production" if options.production else "Unsigned preview"
     print(f"{kind} native Android Release verified (versionCode {version}; {', '.join(abis)}).")
     print("Static package check only. Installation and upgrade require a separate device test.")
     return 0

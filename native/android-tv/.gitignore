@@ -8,4 +8,3 @@ local.properties
 key.properties
 *.keystore
 *.jks
-!keystore/viora-test.jks

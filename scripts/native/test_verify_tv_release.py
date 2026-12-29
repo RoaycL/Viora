@@ -1,11 +1,93 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
+import verify_tv_release as release
 from verify_artifact import check_artifact
 from verify_tv_apks import ELF_ABIS, verify_cores
 from verify_tv_release import ANDROID, DEBUG_JNI, check_engine, check_manifest, check_zip
+
+
+class RotationTests(unittest.TestCase):
+    # Build Tools 36 reports a single active signer and two mutually exclusive
+    # certificate ranges. Neither the count nor the newest certificate suffices.
+    old, new = "a" * 64, "b" * 64
+    header = "Verifies\nNumber of signers: 1\n"
+    v2 = "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+    v3 = "Verified using v3 scheme (APK Signature Scheme v3): true\n"
+    v31 = "Verified using v3.1 scheme (APK Signature Scheme v3.1): true\n"
+    full = (header + v2 + v3 + v31 +
+            f"Signer (minSdkVersion=33, maxSdkVersion=2147483647) certificate SHA-256 digest: {new}\n"
+            f"Signer (minSdkVersion=24, maxSdkVersion=32) certificate SHA-256 digest: {old}\n")
+    proof = (f"Signer #1 in lineage certificate SHA-256 digest: {old}\n"
+             "Has installed data capability: true\nHas shared UID capability    : false\n"
+             "Has permission capability    : true\nHas rollback capability      : false\n"
+             "Has auth capability          : false\n"
+             f"Signer #2 in lineage certificate SHA-256 digest: {new}\n")
+
+    def verify(self, *, pin=new, report=full, v2_cert=old, v3_cert=old, embedded=proof, pinned=proof):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            (path / "rotation.sha256").write_text(pin + "\n")
+            apk = path / "app.apk"
+
+            def sdk(name, *args):
+                if "lineage" in args:
+                    return {apk: embedded, path / "viora.lineage": pinned}[args[args.index("--in") + 1]]
+                self.assertEqual(args[-1], apk)
+                if "--min-sdk-version" not in args:
+                    self.assertIn("--Werr", args)
+                    return report
+                limits = args[args.index("--min-sdk-version") + 1], args[args.index("--max-sdk-version") + 1]
+                scheme, cert = {("24", "27"): (self.v2, v2_cert), ("28", "32"): (self.v3, v3_cert)}[limits]
+                return self.header + scheme + f"Signer #1 certificate SHA-256 digest: {cert}\n"
+
+            with (patch.object(release, "SIGNING", path), patch.object(release, "RELEASE_CERTIFICATE", self.old),
+                  patch.object(release, "sdk", sdk)):
+                release.verify_production_signature(apk, path)
+
+    def test_rotated_apk_requires_exactly_the_two_pinned_sdk_ranges(self):
+        self.verify()
+        for report in (self.full.replace("=33,", "=32,"), self.full.replace("=32)", "=31)"),
+                       self.full.replace(self.v31, ""), self.full.replace(self.new, self.old),
+                       self.full.replace("signers: 1", "signers: 2"),
+                       self.full + f"Signer #1 certificate SHA-256 digest: {self.new}\n"):
+            with self.subTest(report=report), self.assertRaisesRegex(ValueError, "API 33"):
+                self.verify(report=report)
+        for pin in (self.old, "", self.new + "\n" + self.old):
+            with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, "rotation.sha256"):
+                self.verify(pin=pin)
+
+    def test_old_devices_must_see_the_legacy_signer_in_both_fallback_blocks(self):
+        with self.assertRaisesRegex(ValueError, "API 24-27"):
+            self.verify(v2_cert=self.new)
+        with self.assertRaisesRegex(ValueError, "API 28-32"):
+            self.verify(v3_cert=self.new)
+
+    def test_history_must_match_and_preserve_installed_data_without_rollback(self):
+        with self.assertRaisesRegex(ValueError, "lineage"):
+            self.verify(embedded=self.proof + "Has permission capability: false\n")
+        for bad in (self.proof.replace(self.new, self.old), self.proof.replace("true", "false"),
+                    self.proof.replace("false", "true")):
+            with self.subTest(proof=bad), self.assertRaises(ValueError):
+                self.verify(embedded=bad, pinned=bad)
+
+    def test_rotation_cannot_break_androidx_permission_on_in_place_upgrade(self):
+        broken = self.proof.replace("permission capability    : true", "permission capability    : false")
+        with self.assertRaisesRegex(ValueError, "permission"):
+            self.verify(embedded=broken, pinned=broken)
+
+    def test_rehearsal_cannot_override_production_or_omit_its_fingerprint(self):
+        for flags in (["--production", "--rehearsal", self.old], ["--rehearsal"], ["--rehearsal", "ab"]):
+            args = ["verify", "app.apk", "--build-tools", "sdk", *flags]
+            with self.subTest(flags=flags), patch("sys.argv", args), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    release.main()
+                self.assertEqual(failure.exception.code, 2)
 
 
 def attr(name, value):
@@ -113,6 +195,22 @@ class AbiSplitTests(unittest.TestCase):
             path = self.apk(temp, ["arm64-v8a", "x86_64"])
             with self.assertRaisesRegex(ValueError, "Unexpected ABI"):
                 verify_cores(path, ("arm64-v8a",))
+
+    def test_rehearsal_pins_the_ephemeral_certificate_and_preserves_the_production_identity(self):
+        certificate = "d" * 64
+        report = f"Verifies\nNumber of signers: 1\nSigner #1 certificate SHA-256 digest: {certificate}\n"
+        tree = MANIFEST.replace(release.PREVIEW_APPLICATION_ID, release.STABLE_APPLICATION_ID)
+        tree = tree.replace('=".', f'="{release.PREVIEW_APPLICATION_ID}.')
+        with tempfile.TemporaryDirectory() as temp:
+            apk = self.apk(temp, ["arm64-v8a"])
+            for pin, status in ((certificate.upper(), 0), ("e" * 64, 1)):
+                args = ["verify", str(apk), "--abi", "arm64-v8a", "--build-tools", "sdk", "--rehearsal", pin]
+                with (self.subTest(pin=pin), patch("sys.argv", args), patch("verify_tv_apks.sdk", return_value=report),
+                      patch.object(release, "inspect_manifest", return_value=(100088, False)) as manifest,
+                      patch.object(release, "sdk", return_value=tree), redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                    self.assertEqual(release.main(), status)
+                    if status == 0:
+                        manifest.assert_called_once_with(apk.resolve(), Path("sdk").resolve(), production=True)
 
 
 if __name__ == "__main__":

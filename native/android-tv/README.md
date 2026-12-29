@@ -29,7 +29,7 @@ adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 
 ## 发布与升级
 
-在 `native/android-tv` 目录运行下列命令。两种签名构建都使用 `com.viora.viora`。仅使用预览包时不需要设置这些参数。
+在 `native/android-tv` 目录运行下列命令。Gradle 生成未签名 APK。覆盖安装演练和正式发布都使用 `com.viora.viora`，由各自的工作流签名。
 
 | 用途 | Gradle 命令 | 未指定自定义更新源时 |
 |---|---|---|
@@ -39,7 +39,9 @@ adb shell am start -n com.viora.nativeplayer.tv/.MainActivity
 
 - 覆盖演练和发布读取根目录的 `VERSION` 和 `release-channel`。例如 `0.17.9+84` 配合 `beta3` 生成 `0.17.9-beta3`，`versionCode` 为 100084。每次发布都要递增 `+` 后面的构建号。上线前核对旧包和新包签名，确认新包的 `versionCode` 更高。
 - 按架构拆分时增加 `-Pviora.abiSplits`，三个 ABI 的 `versionCode` 与通用包一致。两次构建使用同一个输出目录，应先复制通用包再构建拆分包。
-- 通过 `VIORA_KEYSTORE_PATH`、`VIORA_KEYSTORE_PASSWORD`、`VIORA_KEY_ALIAS`、`VIORA_KEY_PASSWORD` 指定签名。未指定密钥库时沿用仓库测试证书 `keystore/viora-test.jks`，切换证书会破坏原位升级。
+- 从 `0.18.0-beta3` 开始，手机与电视共用 [APK v3.1 签名轮换](https://source.android.com/docs/security/features/apksigning/v3-1)。Android 13 及以上识别新证书，Android 7 至 12L 仍识别原有的公开测试证书。旧证书无法证明安装包来自项目，请从应用内或官方 GitHub Releases 更新。已轮换的设备不允许旧签名回退。
+- 新版本由 `main` 的 `android-release` 环境单独签名。加密的 PKCS#12 存在环境密钥 `ANDROID_SIGNING_P12`（Base64），口令使用 `ANDROID_SIGNING_PASSWORD`。兼容签名与新签名分别使用别名 `viora-legacy` 和 `viora-android`。仓库只保存公开的 `signing/viora.lineage` 与新证书指纹 `signing/rotation.sha256`。签名缺失、指纹或轮换证明不匹配都会中止发布。
+- 发布时，`scripts/native/sign-android.sh production` 对四份 APK 签名并逐一验签，再用原版 0.17.8 验证覆盖升级。普通 CI 用 `rehearsal` 给旧版副本和候选包签同一把一次性密钥，只验证迁移逻辑，演练包不能用于线上更新。
 - 手机和平板在「设置 → 关于与更新」、电视在「设置 → 接口与网络 → 应用更新」可填写自定义 `latest.json`，清空后恢复上表的默认行为。首次迁入旧版偏好时，保留自定义更新清单、自动检查、代理和测试版选择，已有原生设置优先。
 - FFmpeg 的 Java 解码器与三种 ABI 的 `libffmpegJNI.so` 位于 `app/src/main`。升级音频扩展时，在 Linux 上运行 `ffmpeg/build.sh <NDK 路径>`，或使用 GitHub Actions 的「FFmpeg 音频扩展」工作流。
 
