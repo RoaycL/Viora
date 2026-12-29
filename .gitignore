@@ -26,3 +26,7 @@ migrate_working_dir/
 /build/
 /coverage/
 /native/android-tv/ffmpeg/build/
+
+# Local code-signing credentials
+*.pfx
+*.p12

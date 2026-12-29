@@ -39,6 +39,10 @@ on:
         required: false
   workflow_call:
     inputs:
+      sign_windows:
+        description: Package on a dedicated release runner instead of building unsigned installers
+        type: boolean
+        default: false
       release_version:
         type: string
         required: true
@@ -577,33 +581,11 @@ jobs:
           retention-days: 14
 
       - name: Build and test native setup and portable ZIP
-        if: inputs.release_version != '' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        if: "!inputs.sign_windows && (inputs.release_version != '' || github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')"
         shell: pwsh
-        env:
-          VERSION: ${{ inputs.release_version }}
-        run: |
-          $version = $env:VERSION
-          if (!$version) {
-            $version = ((python -B scripts/native/release_version.py) -match '^display=') -replace '^display=', ''
-            if ($LASTEXITCODE -or !$version) { throw "Missing version" }
-          }
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          $source = "$env:RUNNER_TEMP/viora-windows-release"
-          $dist = "$env:RUNNER_TEMP/distribution"
-          New-Item -ItemType Directory -Force $dist | Out-Null
-          & $iscc "/DAppVersion=$version" "/DSourceDir=$source" "/DOutputDir=$dist" native/windows/installer/viora.iss
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & ./native/windows/installer/Test-Upgrade.ps1 -Installer "$dist/Viora-$version-windows-setup.exe" -Version "$version"
-          $zip = "$dist/Viora-$version-windows-portable.zip"
-          [IO.Compression.ZipFile]::CreateFromDirectory($source, $zip)
-          python -B scripts/native/verify_artifact.py windows $zip --require-rust
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        run: ./native/windows/installer/Build-Package.ps1
       - uses: actions/upload-artifact@v4
-        if: inputs.release_version != '' || inputs.platform == 'windows'
+        if: "!inputs.sign_windows && (inputs.release_version != '' || inputs.platform == 'windows')"
         with:
           name: release-windows
           path: ${{ runner.temp }}/distribution/*

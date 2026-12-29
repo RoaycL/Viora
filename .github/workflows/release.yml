@@ -75,10 +75,41 @@ jobs:
     uses: ./.github/workflows/native-engine.yml
     with:
       release_version: ${{ needs.prepare.outputs.display }}
+      sign_windows: ${{ needs.prepare.outputs.exists == 'false' && github.ref == 'refs/heads/main' }}
     secrets: inherit
 
-  release:
+  sign-windows:
     needs: [prepare, native]
+    if: needs.prepare.outputs.exists == 'false' && github.ref == 'refs/heads/main'
+    environment: windows-release
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: viora-windows-release-with-engine
+          path: ${{ runner.temp }}/viora-windows-release
+      - name: Sign Windows binaries and setup, verify signatures and in-place upgrade
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_PFX: ${{ secrets.WINDOWS_SIGNING_PFX }}
+          WINDOWS_SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+        run: ./native/windows/installer/Build-Package.ps1 -Sign
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-windows
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/distribution/*-windows-setup.exe
+            ${{ runner.temp }}/distribution/*-windows-portable.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: [prepare, native, sign-windows]
     permissions:
       contents: write
     if: needs.prepare.outputs.exists == 'false' && github.ref == 'refs/heads/main'
@@ -89,9 +120,12 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v7
         with:
-          pattern: release-*
+          name: release-android
           path: dist
-          merge-multiple: true
+      - uses: actions/download-artifact@v7
+        with:
+          name: signed-windows
+          path: dist
       - name: 生成更新说明与 latest.json
         env:
           VERSION: ${{ needs.prepare.outputs.display }}
@@ -109,7 +143,8 @@ jobs:
           {
             if [ "$BETA" = true ]; then echo "这是测试版。请在「设置 → 关于与更新」中开启「检查测试版」（新版安卓手机为「接收测试版」），再点「检查更新」。"; else echo "正式版。"; fi
             echo
-            echo "### 更新内容"
+            echo "更新内容"
+            echo
             # 这次发布改过仓库根目录的 release-notes.md 就用里面写好的说明，否则列出提交标题
             if [ -n "$(git diff --name-only $range -- release-notes.md 2>/dev/null)" ] && [ -s release-notes.md ]; then
               cat release-notes.md

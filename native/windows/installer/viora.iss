@@ -41,6 +41,11 @@ OutputBaseFilename=Viora-{#AppVersion}-windows-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+#ifdef VioraSign
+SignTool=viora
+SignToolRetryCount=2
+SignedUninstaller=yes
+#endif
 SetupIconFile={#SourceDir}\Assets\Images\app_icon.ico
 ; Request a clean session end so the player can record its final position.
 CloseApplications=yes
