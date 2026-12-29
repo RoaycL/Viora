@@ -345,7 +345,7 @@ internal sealed partial class EngineTrialSession
     public async Task SaveWebDav(WebDavConfig next, bool auto)
     {
         next = next with { Url = next.Url.Trim(), Username = next.Username.Trim(), Path = next.Path.Trim() is { Length: > 0 } p ? p : "Viora/viora-config.json" };
-        if (next.Url.Length > 0) await VioraEngineMethods.WebdavTest(next);
+        if (next.Url.Length > 0) await Task.Run(() => VioraEngineMethods.WebdavTest(next));
         var before = WebDav();
         if (before.Url != next.Url || before.Username != next.Username || before.Path != next.Path || before.Passphrase != next.Passphrase)
             VioraEngineMethods.WebdavReset(_store, next);
@@ -367,7 +367,8 @@ internal sealed partial class EngineTrialSession
         Say(WebDavNow with { Running = true });
         try
         {
-            var outcome = await VioraEngineMethods.WebdavSync(_store, WebDav(), new Host(this), mode);
+            var webdav = WebDav();
+            var outcome = await Task.Run(() => VioraEngineMethods.WebdavSync(_store, webdav, new Host(this), mode));
             var text = mode switch
             {
                 SyncMode.Upload => "已用本机配置覆盖云端",

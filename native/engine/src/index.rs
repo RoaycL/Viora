@@ -436,7 +436,7 @@ impl Store {
                 .busy_timeout(std::time::Duration::from_secs(3))
                 .map_err(storage)?;
             writer
-                .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+                .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
                 .map_err(storage)?;
             &mut writer
         } else {

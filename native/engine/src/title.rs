@@ -96,7 +96,9 @@ fn season_en(chars: &[char], i: usize) -> Option<usize> {
 }
 
 /// Readings kept per title: polyphones (长 cháng / zhǎng) give more than one.
-const MAX_VARIANTS: usize = 16;
+/// Capped at 4 (2 branching polyphones) to keep pinyin/initials columns and the
+/// covering search B-Tree compact across large libraries.
+const MAX_VARIANTS: usize = 4;
 
 /// Every reading of the title (most common first), space separated, so
 /// `漫长的季节` is found by both `mcdjj` and `mzdjj`.
@@ -106,8 +108,8 @@ fn spelled(title: &str, initials_only: bool) -> String {
     } else {
         pinyin::Pinyin::plain
     };
-    // In lexicographic product order four branching characters already fill
-    // all 16 slots. Everything before those uses only its first reading.
+    // In lexicographic product order two branching characters already fill
+    // all 4 slots. Everything before those uses only its first reading.
     // Count distinct spellings (different tones can have the same initials).
     let split = title
         .char_indices()
@@ -192,8 +194,8 @@ mod tests {
     }
 
     #[test]
-    fn capped_readings_preserve_the_first_sixteen_in_product_order() {
-        // The early branches cannot displace combinations of the last four.
+    fn capped_readings_preserve_the_first_four_in_product_order() {
+        // The early branches cannot displace combinations of the last two.
         // Tone-only variants and ASCII must not move that boundary.
         let title = "A长长-长长长长长Z";
         for convert in [title_pinyin, title_initials] {
@@ -204,7 +206,7 @@ mod tests {
                 rows = rows
                     .iter()
                     .flat_map(|r| choices.iter().map(move |s| format!("{r}{s}")))
-                    .take(16)
+                    .take(MAX_VARIANTS)
                     .collect();
             }
             let expected = rows
@@ -227,6 +229,6 @@ mod tests {
             long.split(' ').any(|v| v == "mcdjj") && long.contains("mzdjj"),
             "{long}"
         );
-        assert!(title_initials("行行行行行行行行").split(' ').count() <= 16);
+        assert!(title_initials("行行行行行行行行").split(' ').count() <= MAX_VARIANTS);
     }
 }

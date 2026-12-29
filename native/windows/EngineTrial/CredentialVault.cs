@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using uniffi.viora_engine;
@@ -11,27 +12,41 @@ internal sealed class CredentialVault : ISecretVault
 {
     private const string Resource = "Viora engine trial";
     private readonly PasswordVault _vault = new();
+    // Cache both present secrets and missing keys (null) so UI-thread reads do not
+    // issue repeated synchronous WinRT RPCs or throw 0x80070490 on every navigation.
+    private readonly ConcurrentDictionary<string, string?> _cache = new(StringComparer.Ordinal);
 
     public string? Get(string key)
     {
+        if (_cache.TryGetValue(key, out var cached)) return cached;
+        string? value;
         try
         {
             var credential = _vault.Retrieve(Resource, key);
             credential.RetrievePassword();
-            return credential.Password;
+            value = credential.Password;
         }
         catch (Exception)
         {
-            return null; // not saved (Retrieve throws for a missing entry)
+            value = null; // not saved (Retrieve throws for a missing entry)
         }
+        _cache[key] = value;
+        return value;
     }
 
     public void Put(string key, string? value)
     {
+        var normalized = string.IsNullOrEmpty(value) ? null : value;
+        if (normalized is null && _cache.TryGetValue(key, out var existing) && existing is null)
+            return;
         try
         {
-            try { _vault.Remove(_vault.Retrieve(Resource, key)); } catch (Exception) { }
-            if (!string.IsNullOrEmpty(value)) _vault.Add(new PasswordCredential(Resource, key, value));
+            if (!_cache.TryGetValue(key, out var prior) || prior is not null)
+            {
+                try { _vault.Remove(_vault.Retrieve(Resource, key)); } catch (Exception) { }
+            }
+            if (normalized is not null) _vault.Add(new PasswordCredential(Resource, key, normalized));
+            _cache[key] = normalized;
         }
         catch (Exception e)
         {

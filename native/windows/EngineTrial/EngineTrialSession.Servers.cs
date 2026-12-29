@@ -498,8 +498,8 @@ internal sealed partial class EngineTrialSession
         }
         var record = run.Server;
         var saved = SavedSession(id);
-        Task<ServerLine[]> Measure(string? user, string? token) => VioraEngineMethods.ProbeLines(
-            new LineProbe(record.Kind, record.Username, record.Lines, run.Proxy, user, token, timeout), run.Identity);
+        Task<ServerLine[]> Measure(string? user, string? token) => Task.Run(() => VioraEngineMethods.ProbeLines(
+            new LineProbe(record.Kind, record.Username, record.Lines, run.Proxy, user, token, timeout), run.Identity));
         var lines = await Measure(saved?.UserId, saved?.Token);
         // A saved sign-in that ran out reads as "no line works": only the addresses then.
         if (saved is not null && lines.All(l => l.LatencyMs is null)) lines = await Measure(null, null);
@@ -725,8 +725,9 @@ internal sealed partial class EngineTrialSession
             UserAgent = draft.UserAgent.Trim() is { Length: > 0 } ua ? ua : null, LastAccessMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
         if (record.ActiveLineId is { } active && lines.All(l => l.Id != active)) record = record with { ActiveLineId = null };
-        var probed = await VioraEngineMethods.ProbeLines(
-            new LineProbe(record.Kind, user, lines, Settings.ProxyBase, null, null, 8000), IdentityFor(record));
+        var probe = new LineProbe(record.Kind, user, lines, Settings.ProxyBase, null, null, 8000);
+        var identity = IdentityFor(record);
+        var probed = await Task.Run(() => VioraEngineMethods.ProbeLines(probe, identity));
         if (probed.All(l => l.LatencyMs is null)) throw new FormException("所有线路都连不上，请检查地址、端口或代理设置");
         record = record with { Lines = probed };
 

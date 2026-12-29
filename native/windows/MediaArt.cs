@@ -1,5 +1,6 @@
 #if VIORA_ENGINE
 using System;
+using System.Buffers;
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
@@ -74,11 +75,10 @@ internal sealed record MediaArt(string Path, int Width)
             cancel.ThrowIfCancellationRequested();
             source = new SoftwareBitmapSource();
             var art = new DecodedArt(source, pixels.PixelWidth, pixels.PixelHeight);
-            // WinUI can read these pixels again after reattachment or device loss.
-            // SetBitmapAsync transfers them to the source, which closes them on Dispose.
-            var upload = source.SetBitmapAsync(pixels);
-            pixels = null;
-            await upload;
+            // SetBitmapAsync copies pixels into the composition surface without taking
+            // ownership of the caller's SoftwareBitmap; keep pixels alive until upload
+            // completes, then dispose it in finally so WIC memory is released promptly.
+            await source.SetBitmapAsync(pixels);
             cancel.ThrowIfCancellationRequested();
             Interlocked.Add(ref _decodedTotal, art.Bytes);
             source = null;
@@ -107,11 +107,19 @@ internal sealed record MediaArt(string Path, int Width)
         using (var file = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                    bufferSize: 1, useAsync: true))
         {
-            var length = file.Length;
-            if (length is 0 or > PosterCache.MaxBytes) return null;
-            var data = GC.AllocateUninitializedArray<byte>((int)length);
-            await file.ReadExactlyAsync(data, cancel).ConfigureAwait(false);
-            if (await input.WriteAsync(data.AsBuffer()) != length) throw new EndOfStreamException();
+            var fileLength = file.Length;
+            if (fileLength is <= 0 or > PosterCache.MaxBytes) return null;
+            var length = (int)fileLength;
+            var data = ArrayPool<byte>.Shared.Rent(length);
+            try
+            {
+                await file.ReadExactlyAsync(data.AsMemory(0, length), cancel).ConfigureAwait(false);
+                if (await input.WriteAsync(data.AsBuffer(0, length)) != (uint)length) throw new EndOfStreamException();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(data);
+            }
         }
         cancel.ThrowIfCancellationRequested();
         input.Seek(0);
