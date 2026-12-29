@@ -314,3 +314,28 @@ dotnet build native/windows/Viora.Native.Windows.csproj -c Debug -p:Platform=x64
 ```
 
 不需要 WinUI 的逻辑部分由 `tests/EngineTrial` 对本机假服务器测试，任何系统都能跑：`native/windows/tests/EngineTrial/run.sh`。CI 的 `windows-trial` 任务编译上面的 Debug 程序、启动确认不崩、逐页截图（`viora-windows-shots`），并上传为 `viora-windows-engine-trial`。
+
+### Windows 播放画面和首页预告
+
+播放器的「更多 → 媒体信息」显示解码方式、D3D11 呈现路径、丢帧和最近两秒的单帧平均耗时。
+「绘制」包含 mpv 的定时等待，「提交」包括 GL 提交及必要的纹理复制，「呈现」包含垂直同步。
+这些值来自渲染线程的时钟。评估显卡时还要对照分辨率、实际解码器、丢帧数和 GPU 利用率。
+
+| `VIORA_MPV_PRESENT` | 路径 |
+| --- | --- |
+| 未设置或 `direct` | ANGLE 直接画到交换链后缓冲，绑定失败时转为复制 |
+| `copy` | 在同一设备上先画到独立纹理，再提交复制 |
+| `finish` | 先等待 GL 完成，再复制。用于与旧路径对比 |
+
+更改变量后重新打开播放器。日志中查找 `stage=render` 可确认路径、回退和失败码。
+在 Windows 上运行下面的命令可用打包时同一组 DLL 测试动态色块、暂停跳转、滤镜初始化、缩放和缓冲区释放。
+
+```powershell
+dotnet run --project native/windows/tests/MpvRender/MpvRender.csproj -c Release -p:VioraMpvDir="C:\Viora\mpv"
+```
+
+「更多 → 画面增强」提供高质量放大和 HDR 到 SDR 的色调映射。两项默认关闭，按设备保存，下次打开播放器生效。交换链仍输出 8 位 SDR。
+
+「设置 → 播放 → 首页静音预告片」默认关闭。开启后，在首页停留于 Emby 或 Jellyfin 电影时，只查该账号媒体库里的本地预告。
+服务端需提供明确的本地视频信息及 HTTP 分段读取。单次预览最多 15 秒或 24 MiB，不上报观看进度。
+滚动、失焦、切换影片或打开播放器会停止预告。服务端缺少文件信息或 Windows 无法解码时，首页保留原海报。

@@ -35,6 +35,8 @@ internal static unsafe partial class AngleNative
     [LibraryImport(Egl, EntryPoint = "eglDestroyContext")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool DestroyContext(IntPtr display, IntPtr context);
+    [LibraryImport(Egl, EntryPoint = "eglCreatePbufferSurface")]
+    public static partial IntPtr CreatePbufferSurface(IntPtr display, IntPtr config, int* attribs);
     [LibraryImport(Egl, EntryPoint = "eglCreatePbufferFromClientBuffer")]
     public static partial IntPtr CreatePbufferFromClientBuffer(IntPtr display, int bufferType, IntPtr buffer, IntPtr config, int* attribs);
     [LibraryImport(Egl, EntryPoint = "eglDestroySurface")]

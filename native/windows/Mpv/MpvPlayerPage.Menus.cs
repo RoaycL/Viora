@@ -57,7 +57,7 @@ internal sealed partial class MpvPlayerPage
         items.Add(PlayerMenuItem.Sub($"睡眠定时 · {PlayerSleep.Label}", PlayerIcons.BedtimeOutlined, "睡眠定时", SleepItems));
         items.Add(PlayerMenuItem.Sub($"画面比例 · {Fits[_fit]}", PlayerIcons.AspectRatio, "画面比例",
             () => Fits.Select((label, i) => new PlayerMenuItem(label + Mark(i == _fit), PlayerIcons.AspectRatio, () => SetFit(i))).ToList()));
-        items.Add(PlayerMenuItem.Sub("画面增强", PlayerIcons.AutoAwesome, "画面增强", PictureItems));
+        items.Add(PlayerMenuItem.Sub("画面增强", PlayerIcons.AutoAwesome, "画面增强 · 下次打开生效", PictureItems));
         if (IsEpisode) items.Add(new("上一集", PlayerIcons.SkipPrevious, () => PlayNeighbour(-1)) { ClosesAll = true });
         if (_context is { } title && _durationS > 0)
             items.Add(PlayerMenuItem.Sub("片头片尾标记" + (_mark.IsEmpty ? "" : " · 已标记"), PlayerIcons.BookmarkAddOutlined,
@@ -71,49 +71,46 @@ internal sealed partial class MpvPlayerPage
     private static readonly string[] Fits = ["适应", "填满", "拉伸"];
     private int _fit;
 
-    // Keep GPU-intensive filters opt-in on this device. Restore the bundled
-    // player's own defaults instead of assuming which profile it was built with.
-    private readonly (string Option, string Filter, string Title, string Detail)[] _filters =
+    private const string SharpScale = "mpv_scale", MapHdr = "mpv_tone-mapping";
+
+    private IReadOnlyList<PlayerMenuItem> PictureItems() =>
     [
-        ("scale", "ewa_lanczossharp", "高质量放大", "放大时锐化细节，可能增加显卡负载"),
-        ("tone-mapping", "mobius", "HDR 转 SDR · Möbius", "保留中间亮度的对比度，压缩高光"),
+        Setting(SharpScale, "高质量放大", "放大时锐化细节，可能增加显卡负载"),
+        Setting(MapHdr, "HDR 转 SDR · Möbius", "保留中间亮度的对比度，压缩高光"),
     ];
-    private readonly Dictionary<string, string> _originalFilters = [];
 
-    private void RestorePicture(MpvPlayer mpv)
+    private PlayerMenuItem Setting(string key, string label, string detail)
     {
-        _originalFilters.Clear();
-        foreach (var (option, filter, _, _) in _filters)
+        var on = _engine.Local(key);
+        return new(label + Mark(on), PlayerIcons.Tune, () =>
         {
-            if (mpv.Get(option) is not { Length: > 0 } original) continue;
-            _originalFilters[option] = original;
-            if (_engine.Local("mpv_" + option) && !mpv.Set(option, filter))
-                MpvTrace.Write($"operation=picture option={option} outcome=rejected");
-        }
-    }
-
-    private IReadOnlyList<PlayerMenuItem> PictureItems()
-    {
-        var items = new List<PlayerMenuItem>();
-        foreach (var (option, filter, title, detail) in _filters)
-        {
-            if (!_originalFilters.TryGetValue(option, out var original) || _mpv is not { } mpv) continue;
-            var on = mpv.Get(option) == filter;
-            items.Add(new(title + Mark(on), PlayerIcons.Tune, () =>
+            try { _engine.SetLocal(key, !on); }
+            catch (EngineException e)
             {
-                if (!ReferenceEquals(mpv, _mpv)) return;
-                if (!mpv.Set(option, on ? original : filter))
-                {
-                    Toast($"播放器不支持切换「{title}」");
-                    return;
-                }
-                try { _engine.SetLocal("mpv_" + option, !on); }
-                catch (EngineException e) { Toast("本次已切换，保存失败：" + EngineTrialSession.Describe(e)); }
-            }) { Detail = detail });
-        }
-        if (items.Count == 0) items.Add(new("当前播放器不支持画面增强", PlayerIcons.InfoOutlined));
-        return items;
+                Toast("画面设置未保存：" + EngineTrialSession.Describe(e));
+                return;
+            }
+            Toast($"{label}已{(on ? "关闭" : "开启")}，下次打开播放器生效", 4);
+        }) { Detail = detail };
     }
+
+    // The driver compiles the shader after accepting the option. Do not
+    // keep retrying a failed profile when the viewer reopens the player.
+    private void ResetPicture(MpvPlayer mpv)
+    {
+        if (!ReferenceEquals(_mpv, mpv) || !_enhanced) return;
+        _enhanced = false;
+        try
+        {
+            _engine.SetLocal(SharpScale, false);
+            _engine.SetLocal(MapHdr, false);
+            AppLog.Write("operation=playback stage=shader outcome=disabled");
+            Toast("显卡未能应用画面增强，重新打开播放器将使用默认画面", 4);
+        }
+        catch (EngineException e) { Toast("画面增强无法使用，未能保存设置：" + EngineTrialSession.Describe(e)); }
+    }
+
+    private bool _enhanced;
 
     /// <summary>Whole picture with bars; filled and cropped; stretched.</summary>
     private void SetFit(int fit)

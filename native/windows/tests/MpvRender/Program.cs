@@ -9,7 +9,8 @@ try
 {
     WriteClip(clip);
     foreach (var mode in new[] { "finish", "copy", "direct" })
-        await Check(mode, clip);
+        await Check(mode, clip, false);
+    await Check("direct", clip, true);
 }
 finally
 {
@@ -38,11 +39,15 @@ static void WriteClip(string path)
     }
 }
 
-static async Task Check(string mode, string clip)
+static async Task Check(string mode, string clip, bool enhanced)
 {
     Environment.SetEnvironmentVariable("VIORA_MPV_PRESENT", mode);
     Console.WriteLine($"Testing requested={mode}");
-    using var player = new MpvPlayer("Viora-MpvRender");
+    using var player = new MpvPlayer("Viora-MpvRender", highQuality: enhanced, mapHdr: enhanced);
+    if (player.FiltersRejected || player.Get("scale") != (enhanced ? "ewa_lanczossharp" : "lanczos") ||
+        player.Get("tone-mapping") != (enhanced ? "mobius" : "auto"))
+        throw new InvalidOperationException($"mpv did not apply the expected filters, enhanced={enhanced}");
+    Console.WriteLine($"scale={player.Get("scale")} tone-mapping={player.Get("tone-mapping")}");
     player.Log += Console.WriteLine;
     // The packaged libmpv omits the Y4M demuxer. Use its native raw I420 reader.
     foreach (var (key, value) in new[]
@@ -86,17 +91,6 @@ static async Task Check(string mode, string clip)
     await WaitForFrame(4.25, true);
     player.Seek(5.25);
     await WaitForFrame(5.25, false);
-    // A property that only works on a different mpv build must not be offered.
-    foreach (var (name, value) in new[] { ("scale", "ewa_lanczossharp"), ("tone-mapping", "mobius") })
-    {
-        var original = player.Get(name);
-        if (string.IsNullOrEmpty(original) || !player.Set(name, value) || player.Get(name) != value)
-            throw new InvalidOperationException($"Unavailable mpv filter: {name}={value}, previous={original}");
-        await WaitForFrame(5.25, false);
-        if (!player.Set(name, original) || player.Get(name) != original)
-            throw new InvalidOperationException($"Could not restore {name}={original}");
-        Console.WriteLine($"Checked {name}={value}, restored {original}");
-    }
     var bmp = Path.ChangeExtension(clip, ".bmp");
     foreach (var (w, h) in new[] { (320, 180), (1920, 1080), (640, 360) })
     {
@@ -117,15 +111,32 @@ static async Task Check(string mode, string clip)
     Console.WriteLine($"PASS requested={mode} actual={renderer.PathName} fallback={mode != renderer.PathName} " +
                       $"seeks=2 resizes=3 probes={frames.Length} readbacks={frames.Count(f => f.HasValue)}");
 
+    if (mode == "direct" && enhanced)
+    {
+        // A retained DXGI reference makes ResizeBuffers fail on both paths.
+        // Check teardown and outstanding work instead of relying on a mock HRESULT.
+        var failed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        renderer.RenderFailed += code => failed.TrySetResult(code);
+        using var held = renderer.SwapChain.GetBuffer<Vortice.Direct3D11.ID3D11Texture2D>(0);
+        renderer.Resize(800, 450);
+        var pending = renderer.Probe();
+        var hr = await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (await pending.WaitAsync(TimeSpan.FromSeconds(2)) != null || await renderer.Probe() != null)
+            throw new InvalidOperationException("Failed resize published old pixels");
+        Console.WriteLine($"PASS retained buffer resize failed explicitly hr=0x{hr:X8}");
+    }
+
     async Task WaitForFrame(double seconds, bool red)
     {
         var wait = Stopwatch.StartNew();
+        int stable = 0;
         while (true)
         {
             await Task.Delay(60);
             var position = player.GetDouble("time-pos");
             var frame = await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
-            if (player.Paused && position is { } t && Math.Abs(t - seconds) < 0.2 && IsFrame(frame, red)) return;
+            stable = player.Paused && position is { } t && Math.Abs(t - seconds) < 0.2 && IsFrame(frame, red) ? stable + 1 : 0;
+            if (stable >= 3) return;
             if (wait.Elapsed > TimeSpan.FromSeconds(10))
                 throw new TimeoutException($"Expected paused at {seconds}s redTop={red}, got {position}s {Describe(frame)}");
         }

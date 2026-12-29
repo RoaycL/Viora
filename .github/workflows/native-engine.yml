@@ -498,11 +498,6 @@ jobs:
             Copy-Item "$dir/angle.7z.d/$dll" "$env:RUNNER_TEMP/mpv/"
           }
           Get-ChildItem "$env:RUNNER_TEMP/mpv"
-      - name: Check D3D11 playback, paused seeks, filters and resizing on local frames
-        if: inputs.platform == 'windows'
-        timeout-minutes: 4
-        shell: pwsh
-        run: dotnet run --project native/windows/tests/MpvRender/MpvRender.csproj -c Release -p:VioraMpvDir="$env:RUNNER_TEMP/mpv"
       - name: Build the Debug WinUI app with the engine trial
         shell: pwsh
         run: |
@@ -635,6 +630,12 @@ jobs:
           path: ${{ runner.temp }}/distribution/*
           if-no-files-found: error
           retention-days: 14
+
+      - name: Check D3D11 playback, paused seeks, filters and resizing on local frames
+        if: inputs.platform == 'windows'
+        timeout-minutes: 4
+        shell: pwsh
+        run: dotnet run --project native/windows/tests/MpvRender/MpvRender.csproj -c Release -p:VioraMpvDir="$env:RUNNER_TEMP/mpv"
 
       - name: Check the WinUI walkthrough on the verification branch
         if: inputs.platform == 'windows'

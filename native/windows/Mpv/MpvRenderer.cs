@@ -24,7 +24,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private readonly Thread _thread;
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private GCHandle _self;
-    private volatile bool _stop;
+    private volatile bool _stop, _terminated;
     private sealed record PanelSize(int Width, int Height, float ScaleX, float ScaleY);
     private PanelSize _wanted;
     private PanelSize? _applied;
@@ -99,7 +99,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             scaleX > 0 ? scaleX : 1, scaleY > 0 ? scaleY : 1);
         lock (_wake)
         {
-            if (_stop || size == _wanted) return;
+            if (_stop || _terminated || size == _wanted) return;
             Volatile.Write(ref _wanted, size);
             _wake.Set();
         }
@@ -110,7 +110,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
     {
         lock (_wake)
         {
-            if (_stop || Ready.IsFaulted) return Task.FromResult<(uint, uint)?>(null);
+            if (_stop || _terminated || Ready.IsFaulted) return Task.FromResult<(uint, uint)?>(null);
             var probe = new FrameProbe(saveBmp);
             Interlocked.Exchange(ref _probe, probe)?.TrySetResult(null);
             _wake.Set();
@@ -140,7 +140,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
             return;
         }
-        bool first = true, reported = false;
+        bool first = true;
         while (!_stop)
         {
             _wake.WaitOne(500);
@@ -153,32 +153,41 @@ internal sealed unsafe class MpvRenderer : IDisposable
                 if ((flags & MpvNative.RenderUpdateFrame) != 0 || resized || first || probe != null)
                 {
                     Draw(probe);
-                    first = reported = false;
+                    first = false;
                 }
             }
             catch (Exception e)
             {
                 probe?.TrySetResult(null);
-                if (probe != null)
-                {
-                    MpvTrace.Write($"readback failed: {e.GetType().Name} 0x{e.HResult:X8}");
-                    continue;
-                }
-                if (reported) continue;
                 MpvTrace.Write($"render path={_path}: {e.GetType().Name} 0x{e.HResult:X8}");
                 if (_path == "direct")
                 {
                     // Retry this frame once on a private surface, including while paused.
-                    _path = "copy";
+                    Fallback(e.HResult);
                     _applied = null;
                     _wake.Set();
                     continue;
                 }
-                reported = true;
+                // Advanced control requires the render loop to keep responding
+                // or free the context. Never leave mpv waiting on a dead renderer.
+                _terminated = true;
+                Interlocked.Exchange(ref _probe, null)?.TrySetResult(null);
+                StopGl();
                 RenderFailed?.Invoke(e.HResult);
+                return;
             }
         }
         StopGl();
+    }
+
+    private void Fallback(int error)
+    {
+        _path = "copy";
+        var line = $"operation=playback stage=render outcome=fallback path=copy code=0x{error:X8}";
+        MpvTrace.Write(line);
+#if VIORA_ENGINE
+        EngineTrial.AppLog.Write(line);
+#endif
     }
 
     private void StartGl()
@@ -256,6 +265,8 @@ internal sealed unsafe class MpvRenderer : IDisposable
     {
         if (_surface != IntPtr.Zero)
         {
+            // Detach the context entirely. Simply switching the EGL surface
+            // can leave ANGLE drawing to the previous framebuffer after resize.
             if (!AngleNative.MakeCurrent(_display, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) ||
                 !AngleNative.DestroySurface(_display, _surface))
                 throw new InvalidOperationException($"egl release surface 0x{AngleNative.GetError():X}");
@@ -294,11 +305,13 @@ internal sealed unsafe class MpvRenderer : IDisposable
             _back = SwapChain.GetBuffer<ID3D11Texture2D>(0);
             if (_path == "direct")
             {
-                if (Attach(_back, w, h)) _backView = _device.CreateRenderTargetView(_back);
-                else
+                try { _backView = _device.CreateRenderTargetView(_back); }
+                catch (SharpGen.Runtime.SharpGenException e) { Fallback(e.HResult); }
+                if (_backView != null && !Attach(_back, w, h))
                 {
-                    MpvTrace.Write($"ANGLE rejected swap buffer 0x{AngleNative.GetError():X}; using texture copy");
-                    _path = "copy";
+                    _backView.Dispose();
+                    _backView = null;
+                    Fallback(AngleNative.GetError());
                 }
             }
             if (_path != "direct")
@@ -342,7 +355,15 @@ internal sealed unsafe class MpvRenderer : IDisposable
         _submit();
         if (_target is not null) _context.CopyResource(_back!, _target);
         var submitted = Stopwatch.GetTimestamp();
-        var sample = probe != null ? ReadBack(probe.File, fbo.W, fbo.H) : null;
+        (uint, uint)? sample = null;
+        if (probe != null)
+        {
+            try { sample = ReadBack(probe.File, fbo.W, fbo.H); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                MpvTrace.Write($"readback failed: {e.GetType().Name} 0x{e.HResult:X8}");
+            }
+        }
         SwapChain.Present(1, PresentFlags.None).CheckError();
         // DXGI unbinds buffer 0 after a flip. Restore the view expected by
         // ANGLE's cached framebuffer state, including on paused redraws.
@@ -406,6 +427,15 @@ internal sealed unsafe class MpvRenderer : IDisposable
     {
         if (_render != IntPtr.Zero)
         {
+            // ResizeBuffers can fail after the original pbuffer was released.
+            // mpv must still have a current context when it frees GL objects.
+            if (_surface == IntPtr.Zero)
+            {
+                int* tiny = stackalloc int[] { AngleNative.Width, 1, AngleNative.Height, 1, AngleNative.None };
+                _surface = AngleNative.CreatePbufferSurface(_display, _config, tiny);
+                if (!AngleNative.MakeCurrent(_display, _surface, _surface, _glContext))
+                    MpvTrace.Write($"egl cleanup context 0x{AngleNative.GetError():X}");
+            }
             MpvNative.RenderContextSetUpdateCallback(_render, IntPtr.Zero, IntPtr.Zero);
             MpvNative.RenderContextFree(_render);
             _render = IntPtr.Zero;

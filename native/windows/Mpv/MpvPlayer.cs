@@ -64,7 +64,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public event Action<int, int>? EndFile;
     public event Action<string>? Log;
 
-    public MpvPlayer(string userAgent)
+    // ANGLE can lose the paused frame if mpv rebuilds its shader chain in
+    // place. Install picture options before the renderer sees the first frame.
+    public bool FiltersRejected { get; }
+    public MpvPlayer(string userAgent, bool highQuality = false, bool mapHdr = false)
     {
         _ctx = MpvNative.Create();
         if (_ctx == IntPtr.Zero) throw new InvalidOperationException("mpv_create failed");
@@ -80,6 +83,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
         {
             MpvNative.SetOptionString(_ctx, name, value);
         }
+        if (highQuality && MpvNative.SetOptionString(_ctx, "scale", "ewa_lanczossharp") < 0) FiltersRejected = true;
+        if (mapHdr && MpvNative.SetOptionString(_ctx, "tone-mapping", "mobius") < 0) FiltersRejected = true;
         MpvTrace.Write("created");
         var error = MpvNative.Initialize(_ctx);
         MpvTrace.Write($"initialized {error}");

@@ -582,7 +582,10 @@ internal sealed partial class MpvPlayerPage : Grid
             Loaded -= OnLoaded;
         }
         if (_closed || _mpv is not null) return;
-        var mpv = _mpv = new MpvPlayer("Viora");
+        var sharp = _engine.Local(SharpScale);
+        var hdr = _engine.Local(MapHdr);
+        _enhanced = sharp || hdr;
+        var mpv = _mpv = new MpvPlayer("Viora", sharp, hdr);
         try
         {
             var renderer = _renderer = new MpvRenderer(mpv.Handle, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
@@ -591,13 +594,15 @@ internal sealed partial class MpvPlayerPage : Grid
             {
                 if (_closed || !ReferenceEquals(renderer, _renderer)) return;
                 AppLog.Write($"operation=playback stage=render path={renderer.PathName} outcome=failed hresult=0x{hr:X8}");
-                mpv.Paused = true;
-                Fail($"视频画面输出失败（0x{hr:X8}），请重新打开播放器。");
+                _openingMedia?.TrySetResult(false);
+                _loaded = _clockReady = false;
+                ReleasePlayer(clear: false);
+                Fail($"视频画面输出失败（0x{hr:X8}），请重试以重新初始化显卡。");
             });
             SetSwapChain(_video, renderer.SwapChain.NativePointer);
             ResizeVideo();
             Hook(mpv);
-            RestorePicture(mpv);
+            if (mpv.FiltersRejected) ResetPicture(mpv);
             mpv.Set("hwdec", _prefs.HardwareDecoding ? "auto-safe" : "no");
             mpv.Set("audio-delay", Number(_prefs.AudioDelayMs / 1000.0));
             ApplyVolume();
@@ -626,9 +631,9 @@ internal sealed partial class MpvPlayerPage : Grid
                     ReferenceEquals(opening, _openingMedia)) a();
             });
         }
-        mpv.PositionChanged += s => _positionS = s; // read by the danmaku clock and the 250 ms tick
+        mpv.PositionChanged += s => { if (ReferenceEquals(_mpv, mpv)) _positionS = s; }; // read by the danmaku clock and the 250 ms tick
         mpv.DurationChanged += s => Ui(() => { _durationS = s; _durationText.Text = PlayerRules.Clock(s); });
-        mpv.CacheChanged += s => _cacheS = s;
+        mpv.CacheChanged += s => { if (ReferenceEquals(_mpv, mpv)) _cacheS = s; };
         mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); Report(); });
         mpv.PlaybackRestarted += () => Ui(() =>
         {
@@ -659,7 +664,13 @@ internal sealed partial class MpvPlayerPage : Grid
             _finished = true;
             _ = OnFinished();
         });
-        mpv.Log += MpvTrace.Write;
+        mpv.Log += message =>
+        {
+            MpvTrace.Write(message);
+            if (message.StartsWith("libmpv_render", StringComparison.Ordinal) &&
+                (message.Contains("shader compile log (status=0)") || message.Contains("shader link log (status=0)")))
+                Ui(() => ResetPicture(mpv));
+        };
         mpv.FileLoaded += () => MpvTrace.Write("file loaded");
         mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
     }
@@ -1578,6 +1589,13 @@ internal sealed partial class MpvPlayerPage : Grid
         var mpv = _mpv;
         _renderer = null;
         _mpv = null;
+        // The panel owns a separate COM reference, even if it has already
+        // left the visual tree. Release it on its dispatcher before teardown.
+        if (renderer != null)
+        {
+            try { SetSwapChain(_video, IntPtr.Zero); }
+            catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Fault("Player.Detach", e); }
+        }
         // The renderer goes first (it holds mpv's render context), then mpv.
         _ = Task.Run(() =>
         {
@@ -1602,7 +1620,7 @@ internal sealed partial class MpvPlayerPage : Grid
         switch (what)
         {
             case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
-            case "picture": OpenMenu("画面增强", PictureItems, RectOf(_moreButton.View), keyboard: true); break;
+            case "picture": OpenMenu("画面增强 · 下次打开生效", PictureItems, RectOf(_moreButton.View), keyboard: true); break;
             case "subtitles": OpenSubtitleMenu(); break;
             case "sources": OpenSources(); break;
             case "info": ToggleInfo(); _seekBar.ShotHover(0.4); break;
