@@ -69,6 +69,7 @@ internal sealed partial class ShellWindow
             e.Cancel = true;
             _mpvPage?.PauseHidden();
             AppWindow.Hide();
+            ClearCaptionHover();
         };
         Closed += (_, _) =>
         {
@@ -76,6 +77,7 @@ internal sealed partial class ShellWindow
             _desktop?.Dispose();
             _desktop = null;
         };
+        ClearCaptionHover();
         if (Watched) return;
         if (Engine.Local(FullscreenOnLaunch)) AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         Engine.StartAutoSync();
@@ -97,7 +99,36 @@ internal sealed partial class ShellWindow
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } p) p.Restore();
         Activate();
         SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        ClearCaptionHover();
     }
+
+    /// <summary>
+    /// The close button keeps its red hover look when the window is hidden under the pointer (close to tray) or shown
+    /// while Windows still thinks the pointer is on it: no mouse-leave ever arrives. Tell the window and its input
+    /// children that the pointer has left, once the show has been processed.
+    /// </summary>
+    private void ClearCaptionHover()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (_exiting) return;
+            PostLeave(hwnd, IntPtr.Zero);
+            EnumChildWindows(hwnd, PostLeave, IntPtr.Zero);
+        });
+    }
+
+    private static bool PostLeave(IntPtr window, IntPtr _)
+    {
+        PostMessage(window, NcMouseLeave, IntPtr.Zero, IntPtr.Zero);
+        PostMessage(window, MouseLeave, IntPtr.Zero, IntPtr.Zero);
+        return true;
+    }
+
+    private const uint NcMouseLeave = 0x02A2, MouseLeave = 0x02A3;
+    private delegate bool ChildProc(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, ChildProc proc, IntPtr data);
 
     internal void Quit(string source = "updater")
     {
