@@ -183,7 +183,10 @@ internal static partial class EngineForm
         button.PointerExited += (_, _) => { over = false; Draw(); };
         button.GotFocus += (_, _) => Draw();
         button.LostFocus += (_, _) => Draw();
+        if (button.Content is Border face) Motion.Soften(face);
         Draw();
+        // A whole row only gives a little.
+        Motion.Press(button, depth: button.HorizontalAlignment == HorizontalAlignment.Stretch ? 0.985 : 0.95);
         return Draw;
     }
 
@@ -195,7 +198,7 @@ internal static partial class EngineForm
         private readonly bool _compact;
         private readonly Border _track, _knob;
         private readonly string _label;
-        private bool _on;
+        private bool _on, _drawn;
 
         public Button View { get; }
 
@@ -204,9 +207,14 @@ internal static partial class EngineForm
             get => _on;
             set
             {
+                var first = !_drawn;
+                _drawn = true;
                 _on = value;
                 _track.Background = PlayerUi.Brush(value ? 0xFF5B8CFF : 0x33FFFFFF);
-                _knob.HorizontalAlignment = value ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+                // The knob slides over instead of jumping to the other end.
+                var x = value ? _track.Width - 8 - _knob.Width : 0;
+                if (first) _knob.RenderTransform = new CompositeTransform { TranslateX = x };
+                else Motion.Slide(_knob, x);
                 AutomationProperties.SetName(View, $"{_label}，{(value ? "开" : "关")}");
             }
         }
@@ -236,7 +244,9 @@ internal static partial class EngineForm
             _note.TextWrapping = TextWrapping.Wrap;
             double knob = compact ? 22 : 28;
             _knob = new Border { Width = knob, Height = knob, CornerRadius = new CornerRadius(knob / 2), Background = PlayerUi.Brush(0xFFFFFFFF) };
+            _knob.HorizontalAlignment = HorizontalAlignment.Left;
             _track = new Border { Width = compact ? 52 : 64, Height = compact ? 30 : 36, CornerRadius = new CornerRadius(14), Padding = new Thickness(4), Child = _knob, VerticalAlignment = VerticalAlignment.Center };
+            Motion.Soften(_track);
             var row = new Grid { ColumnSpacing = 16 };
             row.ColumnDefinitions.Add(new ColumnDefinition());
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

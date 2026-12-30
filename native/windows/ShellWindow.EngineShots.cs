@@ -254,7 +254,7 @@ internal sealed partial class ShellWindow
                     await Task.Delay(1350);
                     ShowRemoved("测试二");
                     var latestNotice = _homeNotice!;
-                    if (_root.Children.Contains(oldNotice) || latestNotice.Child is not TextBlock { Text: "已删除「测试二」" })
+                    if (_root.Children.Contains(oldNotice) || latestNotice.Tag is not "已删除「测试二」")
                         throw new InvalidOperationException("Stale deletion notice");
                     await Task.Delay(2000);
                     if (_homeNotice != latestNotice || !_root.Children.Contains(latestNotice))

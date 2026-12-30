@@ -81,6 +81,8 @@ internal sealed partial class ShellWindow
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
         int railIndex = _root.Children.IndexOf(_railShade);
         _root.Children.Insert(Math.Max(0, railIndex), page);
+        // Another place on the rail: the page fades in where it stands.
+        Mpv.Motion.FadeIn(page);
         _enginePage = page;
         if (page is EngineListPage list)
         {

@@ -882,6 +882,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             pill?.let { button ->
                 if (touch != null) button.setOnClickListener { skip?.let(::doSkip) }
                 skipHost.addView(button)
+                Motion.popIn(button, rise = 24f)
             }
         }
         skip = action
@@ -912,6 +913,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         pill = one
         skipHost.removeAllViews()
         skipHost.addView(one)
+        Motion.popIn(one, rise = 24f)
         countdown = scope.launch {
             for (left in COUNTDOWN downTo 1) {
                 one.count(left)
