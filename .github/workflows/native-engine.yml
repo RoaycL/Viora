@@ -3,39 +3,56 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
-  video:
+  provider:
     runs-on: windows-2025
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.405'
-      - run: dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
-      - name: Fetch libmpv and ANGLE (the stable app's media_kit builds, checked by hash)
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-windows-engine-trial
+          run-id: 52783121515
+          github-token: ${{ github.token }}
+          path: trial
+      - name: Check built-in danmaku using Viora's public search and playback methods
         shell: pwsh
         run: |
-          $dir = "$env:RUNNER_TEMP/mpv-download"
-          New-Item -ItemType Directory -Force $dir, "$env:RUNNER_TEMP/mpv" | Out-Null
-          $files = @(
-            @{ Url = 'https://github.com/media-kit/libmpv-win32-video-cmake/releases/download/20241021/mpv-dev-x86_64-20241021-git-0f78584.7z'; Name = 'mpv.7z'; Sha = 'e23701df0adc1fe57c8ede3ff313513b0b80519870058c2d35ff02754284a007' },
-            @{ Url = 'https://github.com/alexmercerind/flutter-windows-ANGLE-OpenGL-ES/releases/download/v1.0.1/ANGLE.7z'; Name = 'angle.7z'; Sha = 'cc5911bb15d596fd5a2b362613ad35b7093b427117269a7359054a65746a5f9a' }
-          )
-          foreach ($f in $files) {
-            Invoke-WebRequest -Uri $f.Url -OutFile "$dir/$($f.Name)"
-            $hash = (Get-FileHash "$dir/$($f.Name)" -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($hash -ne $f.Sha) { throw "$($f.Name): unexpected SHA-256 $hash" }
-            7z x -y "-o$dir/$($f.Name).d" "$dir/$($f.Name)" | Out-Null
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          dotnet new console -o Check
+          @'
+          using System.Reflection;
+          using System.Text.RegularExpressions;
+          var app = Assembly.LoadFrom(Path.GetFullPath("trial/Viora.Native.Windows.dll"));
+          Type Api(string name) => app.GetType("uniffi.viora_engine." + name, throwOnError:true)!;
+          object Call(string name, params object?[] args) => Api("VioraEngineMethods").GetMethod(name)!.Invoke(null, args)!;
+          object Make(string type, params object?[] args) => Activator.CreateInstance(Api(type), args)!;
+          Console.WriteLine("Built-in source enabled: " + Call("DanmakuBuiltinAvailable"));
+          var config = Make("DanmakuConfig", Array.Empty<string>(), true, Enum.Parse(Api("DanmakuConvert"), "None"), Enum.Parse(Api("DanmakuColorMode"), "All"), "", "", 1000);
+          async Task Check(string op, params object?[] args)
+          {
+              try
+              {
+                  var task = (Task)Call(op, args);
+                  await task.WaitAsync(TimeSpan.FromSeconds(95));
+                  var result = task.GetType().GetProperty("Result")!.GetValue(task);
+                  var count = result is Array list ? list.Length : result is null ? 0 : ((Array)result.GetType().GetProperty("Comments")!.GetValue(result)!).Length;
+                  Console.WriteLine($"{op}: result count={count}");
+              }
+              catch(Exception e)
+              {
+                  var error = e.GetBaseException();
+                  var status = Regex.Match(error.Message, @"HTTP \d{3}").Value;
+                  var stage = new[]{"match", "search", "comment", "bangumi"}.FirstOrDefault(s=>error.Message.Contains("/"+s));
+                  Console.WriteLine($"{op}: error={error.GetType().Name} stage={stage} {status}");
+              }
           }
-          Copy-Item "$dir/mpv.7z.d/libmpv-2.dll" "$env:RUNNER_TEMP/mpv/"
-          foreach ($dll in 'libEGL.dll', 'libGLESv2.dll', 'd3dcompiler_47.dll', 'libc++.dll', 'zlib.dll') {
-            Copy-Item "$dir/angle.7z.d/$dll" "$env:RUNNER_TEMP/mpv/"
-          }
-          Get-ChildItem "$env:RUNNER_TEMP/mpv"
-      - name: Check dual subtitles, D3D11 presentation and seeking
-        shell: pwsh
-        run: dotnet run --project native/windows/tests/MpvRender/MpvRender.csproj -c Release -p:VioraMpvDir="$env:RUNNER_TEMP/mpv"
+          await Check("DanmakuRematch", config, Make("DanmakuTarget", "Dracula", "fixture/film", null, null, true));
+          await Check("DanmakuSearch", config, "葬送的芙莉莲", 1, false);
+          await Check("DanmakuRematch", config, Make("DanmakuTarget", "葬送的芙莉莲", "fixture/series", 1, 1, false));
+          '@ | Set-Content -Encoding utf8 Check/Program.cs
+          $env:PATH = "$PWD/trial;$env:PATH"
+          dotnet run --project Check
