@@ -107,12 +107,12 @@ internal sealed partial class ShellWindow
             _switchesDrawn = $"{limit} {pauses}";
             Button? speed = null;
             speed = Pill($"限速：{Limit(limit)}", PlayerIcons.Speed, () => OpenMenu("下载限速（单个连接、一次只下一个）", () => VioraEngineMethods.DownloadSpeedLimits()
-                .Select(v => new PlayerMenuItem($"{Limit(v)}{(v == Queue.SpeedLimit() ? "  ✓" : "")}", v == 0 ? PlayerIcons.AllInclusive : PlayerIcons.Speed, () =>
+                .Select(v => PlayerMenuItem.Option(Limit(v), v == Queue.SpeedLimit(), () =>
                 {
                     try { shell.Engine.SetSpeedLimit(v, Dir); }
                     catch (EngineException e) { shell.SayOnHome("未能设置限速：" + EngineTrialSession.Describe(e)); }
                     Draw();
-                }) { ClosesAll = true }).ToList(), speed!));
+                }) with { ClosesAll = true }).ToList(), speed!));
             var pause = Pill(pauses ? "播放时暂停下载：开" : "播放时暂停下载：关", pauses ? PlayerIcons.PauseCircleOutline : PlayerIcons.Sync, async () =>
             {
                 try { await shell.Engine.SetPauseWhilePlaying(!pauses, Dir); }

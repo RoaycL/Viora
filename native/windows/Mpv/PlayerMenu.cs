@@ -19,11 +19,21 @@ internal sealed record PlayerMenuItem(string Label, string Icon, Action? Run = n
     public string? Title { get; init; }
     public Func<IReadOnlyList<PlayerMenuItem>>? Items { get; init; }
     public bool ClosesAll { get; init; }
-    /// <summary>One of several values (设置): no icon, a tick at the end of the one in use.</summary>
+    /// <summary>One of several values: a tick in the icon column for the one in use, no icon.</summary>
     public bool? Ticked { get; init; }
+    /// <summary>The setting's current value, dim at the end of the row instead of 「名称 · 值」.</summary>
+    public string? Value { get; init; }
+    /// <summary>Opens something else (a slider, a panel): an arrow, like a submenu.</summary>
+    public bool Opens { get; init; }
+    /// <summary>A group caption, not selectable; after other rows it starts with a thin line.</summary>
+    public bool IsSection { get; init; }
 
     public static PlayerMenuItem Sub(string label, string icon, string title, Func<IReadOnlyList<PlayerMenuItem>> items, string? detail = null) =>
         new(label, icon) { Title = title, Items = items, Detail = detail };
+
+    public static PlayerMenuItem Section(string label) => new(label, "") { IsSection = true };
+
+    public static PlayerMenuItem Option(string label, bool on, Action run) => new(label, "", run) { Ticked = on };
 }
 
 /// <summary>
@@ -48,6 +58,9 @@ internal sealed class PlayerMenu : Grid
         public List<Border> Rows { get; } = [];
         public ScrollViewer? Scroll { get; set; }
         public int Selected { get; set; } = -1;
+        public double Width { get; init; }
+        /// <summary>Instead of rows: a panel with its own controls (字幕).</summary>
+        public IPlayerMenuPanel? Panel { get; init; }
     }
 
     private readonly List<Level> _levels = [];
@@ -67,7 +80,30 @@ internal sealed class PlayerMenu : Grid
     }
 
     /// <summary>Below <paramref name="button"/> (above it when there is no room), or at a point when it is empty-sized.</summary>
-    public void Open(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect button, bool keyboard, double width = 340)
+    public void Open(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect button, bool keyboard, double width = 340) =>
+        Push(title, items, Anchor(button, width), keyboard);
+
+    /// <summary>A panel with inline controls, placed like a menu below its button.</summary>
+    public void OpenPanel(IPlayerMenuPanel panel, Rect button, bool keyboard, double width)
+    {
+        var place = Anchor(button, width);
+        Push("", () => [], place, keyboard, panel);
+    }
+
+    /// <summary>A small menu beside <paramref name="anchor"/> (a row of the open panel); it closes back to the panel.</summary>
+    public void OpenBeside(FrameworkElement anchor, string title, Func<IReadOnlyList<PlayerMenuItem>> items, bool keyboard = false)
+    {
+        if (_levels.Count == 0) return;
+        var at = anchor.TransformToVisual(this).TransformBounds(new Rect(0, 0, anchor.ActualWidth, anchor.ActualHeight));
+        var menu = _levels[^1].Layer.Children.Count > 0 ? (FrameworkElement)_levels[^1].Layer.Children[0] : anchor;
+        var whole = menu.TransformToVisual(this).TransformBounds(new Rect(0, 0, menu.ActualWidth, menu.ActualHeight));
+        var width = _width;
+        _width = 340;
+        Push(title, items, size => new Point(whole.Right + 8 + size.Width > ActualWidth - Edge ? whole.Left - 8 - size.Width : whole.Right + 8, at.Top - 10), keyboard);
+        _width = width;
+    }
+
+    private Func<Size, Point> Anchor(Rect button, double width)
     {
         CloseAll(notify: false);
         Visibility = Visibility.Visible;
@@ -77,7 +113,7 @@ internal sealed class PlayerMenu : Grid
         var below = ActualHeight - Edge - button.Bottom - Gap;
         // A long list scrolls on the roomier side instead of covering its anchor.
         _rootHeight = button.Height > 0 ? Math.Max(above, below) : ActualHeight - 2 * Edge;
-        Push(title, items, size =>
+        return size =>
         {
             var x = button.Left;
             if (x + size.Width > ActualWidth - Edge) x = button.Right - size.Width;
@@ -86,13 +122,13 @@ internal sealed class PlayerMenu : Grid
             if (button.Height > 0 && size.Height > below && above > below)
                 y = button.Top - Gap - size.Height;
             return new Point(x, y);
-        }, keyboard);
+        };
     }
 
-    private void Push(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Func<Size, Point> place, bool keyboard)
+    private void Push(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Func<Size, Point> place, bool keyboard, IPlayerMenuPanel? panel = null)
     {
         var layer = new Grid { Background = PlayerUi.Brush(0) };
-        var level = new Level { Title = title, Build = items, Layer = layer, Place = place };
+        var level = new Level { Title = title, Build = items, Layer = layer, Place = place, Panel = panel, Width = _width };
         // A click beside a menu closes it, and only it.
         layer.PointerPressed += (_, e) =>
         {
@@ -104,8 +140,10 @@ internal sealed class PlayerMenu : Grid
         layer.Tapped += (_, e) => e.Handled = true;
         _levels.Add(level);
         Children.Add(layer);
+        if (panel is not null) panel.Relayout = () => { if (_levels.Contains(level)) Fill(level); };
         Fill(level);
-        if (keyboard) Select(level, 0);
+        if (panel is not null) { if (keyboard) panel.ShowKeyboard(); }
+        else if (keyboard) Select(level, Step(level, -1, 1));
     }
 
     private void Fill(Level level)
@@ -113,6 +151,13 @@ internal sealed class PlayerMenu : Grid
         level.Items = level.Build();
         level.Rows.Clear();
         level.Layer.Children.Clear();
+        if (level.Panel is { } panel)
+        {
+            panel.Rebuild();
+            if (panel.View.Parent is Border old) old.Child = null;
+            Place(level, panel.View, new Thickness(0), 22);
+            return;
+        }
         var rows = new StackPanel();
         for (int i = 0; i < level.Items.Count; i++) rows.Children.Add(Row(level, i));
         level.Scroll = new ScrollViewer
@@ -123,9 +168,10 @@ internal sealed class PlayerMenu : Grid
         var body = new Grid();
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        if (level.Title.Length > 0)
+        // Captions replace the menu's title when the rows come in groups.
+        if (level.Title.Length > 0 && level.Items is not [{ IsSection: true }, ..])
         {
-            var title = PlayerUi.Text(16, color: PlayerUi.TextTertiary);
+            var title = PlayerUi.Text(15, color: PlayerUi.TextTertiary);
             title.Text = level.Title;
             title.TextWrapping = TextWrapping.Wrap;
             title.MaxLines = 2;
@@ -134,64 +180,70 @@ internal sealed class PlayerMenu : Grid
         }
         Grid.SetRow(level.Scroll, 1);
         body.Children.Add(level.Scroll);
-        var glass = PlayerUi.Glass(16, new Thickness(6), body);
-        // Text and switches behind the menu must not read as menu content
-        // when the compositor has no backdrop for acrylic.
-        if (glass.Background is AcrylicBrush tint) tint.FallbackColor = PlayerUi.Argb(0xFF1C1E25);
-        glass.Width = _width;
+        Place(level, body, new Thickness(6), 18);
+        if (level.Selected >= 0) Select(level, Math.Min(level.Selected, level.Items.Count - 1));
+    }
+
+    /// <summary>Every popup's surface (menus, panels): the player's glass, measured and kept inside the window.</summary>
+    private void Place(Level level, UIElement body, Thickness padding, double radius)
+    {
+        var glass = PlayerUi.Popup(radius, padding, body);
+        var width = level.Width > 0 ? level.Width : _width;
+        glass.Width = width;
         var limit = ReferenceEquals(level, _levels[0]) ? _rootHeight : ActualHeight - 2 * Edge;
         glass.MaxHeight = Math.Min(Math.Max(100, limit), Math.Max(1, ActualHeight - 2 * Edge));
         glass.HorizontalAlignment = HorizontalAlignment.Left;
         glass.VerticalAlignment = VerticalAlignment.Top;
         level.Layer.Children.Add(glass);
-        glass.Measure(new Size(_width, glass.MaxHeight));
-        var size = new Size(_width, glass.DesiredSize.Height);
+        glass.Measure(new Size(width, glass.MaxHeight));
+        var size = new Size(width, glass.DesiredSize.Height);
         var at = level.Place(size);
         glass.Margin = new Thickness(
             Math.Clamp(at.X, Edge, Math.Max(Edge, ActualWidth - size.Width - Edge)),
             Math.Clamp(at.Y, Edge, Math.Max(Edge, ActualHeight - size.Height - Edge)), 0, 0);
-        if (level.Selected >= 0) Select(level, Math.Min(level.Selected, level.Items.Count - 1));
     }
 
     private Border Row(Level level, int index)
     {
         var item = level.Items[index];
+        if (item.IsSection) return Caption(level, item.Label, first: index == 0);
         var line = new Grid { ColumnSpacing = 12, IsHitTestVisible = false };
-        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        if (item.Ticked is null) line.Children.Add(PlayerIcons.Create(item.Icon, 21, PlayerUi.Brush(0xE6FFFFFF)));
-        else line.ColumnSpacing = 0;
-        var label = PlayerUi.Text(item.Ticked is null ? 19 : 18, bold: item.Ticked == true);
+        // Ticks and icons share one column, so every label starts at the same place.
+        if (item.Ticked == true) line.Children.Add(PlayerIcons.Create(PlayerIcons.Check, 22, PlayerUi.Brush(0xFFFFFFFF)));
+        else if (item.Ticked is null && item.Icon.Length > 0) line.Children.Add(PlayerIcons.Create(item.Icon, 21, PlayerUi.Brush(0xD9FFFFFF)));
+        var label = PlayerUi.Text(18, bold: item.Ticked == true, color: item.Ticked == false ? 0xBFFFFFFF : 0xFFFFFFFF);
         label.Text = item.Label;
         FrameworkElement words = label;
         if (item.Detail is { } detail)
         {
-            var small = PlayerUi.Text(19 * 0.75, color: 0x99FFFFFF);
+            var small = PlayerUi.Text(14, color: PlayerUi.TextTertiary);
             small.Text = detail;
             words = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center, Children = { label, small } };
         }
         Grid.SetColumn(words, 1);
         line.Children.Add(words);
-        if (item.Ticked == true)
+        var end = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        if (item.Value is { Length: > 0 } value)
         {
-            var tick = PlayerIcons.Create(PlayerIcons.Check, 22, PlayerUi.Brush(0xFFFFFFFF));
-            tick.Margin = new Thickness(8, 0, 0, 0);
-            Grid.SetColumn(tick, 2);
-            line.Children.Add(tick);
+            var now = PlayerUi.Text(16, color: 0x80FFFFFF);
+            now.Text = value;
+            now.MaxWidth = 170;
+            end.Children.Add(now);
         }
-        if (item.Items is not null)
-        {
-            var chevron = PlayerIcons.Create(PlayerIcons.ChevronRight, 21, PlayerUi.Brush(0x80FFFFFF));
-            Grid.SetColumn(chevron, 2);
-            line.Children.Add(chevron);
-        }
+        if (item.Items is not null || item.Opens)
+            end.Children.Add(PlayerIcons.Create(PlayerIcons.ChevronRight, 21, PlayerUi.Brush(0x66FFFFFF)));
+        Grid.SetColumn(end, 2);
+        line.Children.Add(end);
         var row = new Border
         {
-            Height = item.Ticked is not null ? 50 : item.Detail is null ? 46 : 60, Padding = new Thickness(12, 0, 12, 0), CornerRadius = new CornerRadius(10),
+            Height = item.Detail is null ? 46 : 60, Padding = new Thickness(12, 0, 10, 0), CornerRadius = new CornerRadius(10),
             Background = PlayerUi.Brush(0), Child = line,
         };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, item.Label);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row,
+            item.Label + (item.Value is { Length: > 0 } v ? "，" + v : "") + (item.Ticked == true ? "，已选" : ""));
         row.PointerEntered += (_, _) => Select(level, index, scroll: false);
         row.PointerExited += (_, _) => { if (level.Selected == index) Select(level, -1); };
         row.Tapped += (_, e) => { e.Handled = true; Activate(level, index, keyboard: false); };
@@ -199,18 +251,47 @@ internal sealed class PlayerMenu : Grid
         return row;
     }
 
+    /// <summary>A group's small grey name; a thin line above it separates it from the group before.</summary>
+    private static Border Caption(Level level, string text, bool first)
+    {
+        var caption = PlayerUi.Text(15, color: PlayerUi.TextTertiary);
+        caption.Text = text;
+        caption.Margin = new Thickness(12, first ? 8 : 10, 12, 4);
+        var stack = new StackPanel();
+        if (!first) stack.Children.Add(new Border { Height = 1, Margin = new Thickness(10, 6, 10, 0), Background = PlayerUi.Brush(0x1AFFFFFF) });
+        stack.Children.Add(caption);
+        var row = new Border { Child = stack, IsHitTestVisible = false };
+        level.Rows.Add(row);
+        return row;
+    }
+
     private static void Select(Level level, int index, bool scroll = true)
     {
         level.Selected = index;
-        for (int i = 0; i < level.Rows.Count; i++) level.Rows[i].Background = PlayerUi.Brush(i == index ? 0x1FFFFFFFu : 0);
+        for (int i = 0; i < level.Rows.Count; i++)
+            if (!level.Items[i].IsSection) level.Rows[i].Background = PlayerUi.Brush(i == index ? 0x1FFFFFFFu : 0);
         if (scroll && index >= 0 && index < level.Rows.Count)
             level.Rows[index].StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+    }
+
+    /// <summary>The next row the keyboard can land on, wrapping around and skipping captions.</summary>
+    private static int Step(Level level, int from, int way)
+    {
+        var count = level.Items.Count;
+        var i = from;
+        for (int n = 0; n < count; n++)
+        {
+            i = i < 0 ? (way > 0 ? 0 : count - 1) : (i + way + count) % count;
+            if (!level.Items[i].IsSection) return i;
+        }
+        return -1;
     }
 
     private void Activate(Level level, int index, bool keyboard)
     {
         if (_levels.Count == 0 || !ReferenceEquals(_levels[^1], level) || index < 0 || index >= level.Items.Count) return;
         var item = level.Items[index];
+        if (item.IsSection) return;
         if (item.Items is { } items)
         {
             var row = level.Rows[index];
@@ -255,10 +336,16 @@ internal sealed class PlayerMenu : Grid
     {
         if (_levels.Count == 0) return false;
         var top = _levels[^1];
+        if (top.Panel is { } panel)
+        {
+            if (key is VirtualKey.Escape or VirtualKey.Back or VirtualKey.GoBack or VirtualKey.Application) Pop();
+            else panel.Key(key);
+            return true;
+        }
         switch (key)
         {
-            case VirtualKey.Down: Select(top, top.Selected + 1 >= top.Items.Count ? 0 : top.Selected + 1); break;
-            case VirtualKey.Up: Select(top, top.Selected <= 0 ? top.Items.Count - 1 : top.Selected - 1); break;
+            case VirtualKey.Down: Select(top, Step(top, top.Selected, 1)); break;
+            case VirtualKey.Up: Select(top, Step(top, top.Selected, -1)); break;
             case VirtualKey.Enter: Activate(top, top.Selected, keyboard: true); break;
             case VirtualKey.Right when top.Selected >= 0 && top.Selected < top.Items.Count && top.Items[top.Selected].Items is not null:
                 Activate(top, top.Selected, keyboard: true);

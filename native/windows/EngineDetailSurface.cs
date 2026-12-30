@@ -529,7 +529,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         var close = Round("关闭", PlayerIcons.Close, () => ClosePanel());
         close.HorizontalAlignment = HorizontalAlignment.Right;
         close.VerticalAlignment = VerticalAlignment.Center;
-        var heading = Words(title, 36, 0xFFFFFFFF, lines: 2, bold: true);
+        var heading = Words(title, 32, 0xFFFFFFFF, lines: 2, bold: true);
         heading.Margin = new Thickness(0, 0, 92, 0);
         var inside = new Grid { RowSpacing = 24 };
         inside.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -537,12 +537,12 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         inside.Children.Add(new Grid { Children = { heading, close } });
         SetRow(body, 1);
         inside.Children.Add(body);
-        var sheet = PlayerUi.Glass(24, new Thickness(28), inside);
+        var sheet = PlayerUi.Popup(28, new Thickness(36, 32, 36, 32), inside);
         sheet.HorizontalAlignment = HorizontalAlignment.Center;
         sheet.VerticalAlignment = VerticalAlignment.Center;
         sheet.Width = 1000;
         FitPanel(sheet, _size.Width, _size.Height);
-        var back = new Border { Background = PlayerUi.Brush(0x6607080B) };
+        var back = new Border { Background = PlayerUi.Brush(0x8C07080B) };
         back.Tapped += (_, _) => ClosePanel();
         var panel = new Grid { Children = { back, sheet }, TabFocusNavigation = Microsoft.UI.Xaml.Input.KeyboardNavigationMode.Cycle };
         _panel = panel;

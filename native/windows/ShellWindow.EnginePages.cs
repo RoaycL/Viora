@@ -453,9 +453,9 @@ internal sealed partial class ShellWindow
                 items.Add(PlayerMenuItem.Sub("切换线路", PlayerIcons.AltRoute, "选择线路", () =>
                 {
                     var now = Engine.Record(id) ?? record;
-                    var lines = new List<PlayerMenuItem> { new($"自动（测速最快）{(now.ActiveLineId is null ? "  ✓" : "")}", PlayerIcons.AutoAwesome, () => _ = Use(id, null)) };
-                    lines.AddRange(now.Lines.Select(l => new PlayerMenuItem($"{l.Name} · {(l.LatencyMs is { } ms ? $"{ms}ms" : "不可用")}{(now.ActiveLineId == l.Id ? "  ✓" : "")}",
-                        PlayerIcons.Route, () => _ = Use(id, l.Id))));
+                    var lines = new List<PlayerMenuItem> { PlayerMenuItem.Option("自动（测速最快）", now.ActiveLineId is null, () => _ = Use(id, null)) };
+                    lines.AddRange(now.Lines.Select(l => PlayerMenuItem.Option(l.Name, now.ActiveLineId == l.Id, () => _ = Use(id, l.Id))
+                        with { Value = l.LatencyMs is { } ms ? $"{ms}ms" : "不可用" }));
                     return lines;
                 }));
             items.Add(new("编辑", PlayerIcons.Edit, () => shell.EditServer(id)) { ClosesAll = true });

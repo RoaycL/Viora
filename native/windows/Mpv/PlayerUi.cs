@@ -71,6 +71,86 @@ internal static class PlayerUi
         };
     }
 
+    /// <summary>
+    /// The one surface of every popup (menus, the 字幕 panel, dialogs, forms): denser glass than the
+    /// control bar so text behind it never reads as part of it, a lit top edge and a thin outline.
+    /// </summary>
+    public static Border Popup(double radius, Thickness padding, UIElement? child)
+    {
+        var glass = Glass(radius, padding, child);
+        if (glass.Background is AcrylicBrush tint)
+        {
+            tint.TintColor = Argb(0xFF16181E);
+            tint.TintOpacity = 0.62;
+            tint.TintLuminosityOpacity = 0.85;
+            tint.FallbackColor = Argb(0xFF1C1E25);
+        }
+        glass.BorderBrush = new LinearGradientBrush
+        {
+            StartPoint = new Windows.Foundation.Point(0.5, 0), EndPoint = new Windows.Foundation.Point(0.5, 1),
+            GradientStops =
+            {
+                new GradientStop { Color = Argb(0x38FFFFFF), Offset = 0 },
+                new GradientStop { Color = Argb(0x14FFFFFF), Offset = 1 },
+            },
+        };
+        return glass;
+    }
+
+    /// <summary>
+    /// A system <see cref="ContentDialog"/> in the popup look: the same glass, radius and outline as
+    /// menus and forms, MiSans, and pill buttons (white for the main action).
+    /// </summary>
+    public static T Dress<T>(T dialog) where T : ContentDialog
+    {
+        var surface = Popup(24, new Thickness(0), null);
+        dialog.RequestedTheme = ElementTheme.Dark;
+        dialog.Background = surface.Background;
+        dialog.BorderBrush = surface.BorderBrush;
+        dialog.BorderThickness = new Thickness(1);
+        dialog.CornerRadius = new CornerRadius(24);
+        dialog.FontFamily = Regular;
+        dialog.Resources["ContentDialogPadding"] = new Thickness(32, 28, 32, 24);
+        dialog.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 14);
+        dialog.Resources["ContentDialogButtonSpacing"] = 12.0;
+        dialog.Resources["ContentDialogTopOverlay"] = Brush(0);
+        dialog.Resources["ContentDialogSeparatorBorderBrush"] = Brush(0);
+        dialog.Resources["ContentDialogSmokeFill"] = Brush(0x8C07080B);
+        if (dialog.Title is string title)
+        {
+            var heading = Text(22, bold: true);
+            heading.Text = title;
+            heading.TextWrapping = TextWrapping.Wrap;
+            dialog.Title = heading;
+        }
+        if (dialog.Content is string words)
+        {
+            var body = Text(16, color: TextSecondary);
+            body.Text = words;
+            body.TextWrapping = TextWrapping.Wrap;
+            body.LineHeight = 26;
+            dialog.Content = body;
+        }
+        dialog.PrimaryButtonStyle = DialogButton(primary: true);
+        dialog.SecondaryButtonStyle = DialogButton(primary: false);
+        dialog.CloseButtonStyle = DialogButton(primary: false);
+        return dialog;
+    }
+
+    private static Style DialogButton(bool primary)
+    {
+        var style = new Style(typeof(Button));
+        style.Setters.Add(new Setter(Control.BackgroundProperty, Brush(primary ? 0xFFFFFFFFu : 0x1FFFFFFFu)));
+        style.Setters.Add(new Setter(Control.ForegroundProperty, Brush(primary ? Ink : 0xFFFFFFFFu)));
+        style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
+        style.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(20)));
+        style.Setters.Add(new Setter(Control.FontFamilyProperty, Bold));
+        style.Setters.Add(new Setter(Control.FontSizeProperty, 15.0));
+        style.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 40.0));
+        style.Setters.Add(new Setter(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch));
+        return style;
+    }
+
     /// <summary>「4K」 / 「HDR10」 in a thin frame.</summary>
     public static Border Badge(string text, uint color)
     {

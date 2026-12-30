@@ -1725,6 +1725,8 @@ internal sealed partial class MpvPlayerPage : Grid
             case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
             case "picture": OpenMenu("画面增强 · 下次打开生效", PictureItems, RectOf(_moreButton.View), keyboard: true); break;
             case "subtitles": OpenSubtitleMenu(); break;
+            case "audio": OpenAudioMenu(); break;
+            case "danmaku": OpenDanmakuMenu(); break;
             case "sources": OpenSources(); break;
             case "info": ToggleInfo(); _seekBar.ShotHover(0.4); break;
             case "seek":
