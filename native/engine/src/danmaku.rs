@@ -1,14 +1,14 @@
 //! Danmaku (弹幕): dandanplay-compatible servers (the user's own
-//! danmu_api, up to three) plus the built-in dandanplay open platform when
+//! danmu_api) plus the built-in dandanplay open platform when
 //! this build carries its AppId. Same behavior as the stable app
 //! (lib/data/danmaku, lib/features/danmaku/danmaku_service.dart): search
-//! every server at once, auto-match by "Title S01E02", pick the right
+//! the servers concurrently, auto-match by "Title S01E02", pick the right
 //! season and episode, then fetch, filter and colour one episode's comments.
 //! The host only draws them.
 //!
 //! A user server's address carries its token in the path
 //! (`https://host/token`), so logs and errors name the endpoint only.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,9 @@ const BUILTIN_APP_ID: Option<&str> = option_env!("VIORA_DANDANPLAY_APP_ID");
 const BUILTIN_APP_SECRET: Option<&str> = option_env!("VIORA_DANDANPLAY_APP_SECRET");
 /// A popular episode has 10–20k comments, a few MB.
 const MAX_BODY: usize = 64 * 1024 * 1024;
+const MAX_PARALLEL_SERVERS: usize = 4;
+// A slow or broken chain of sources must not cost a full HTTP timeout per source.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(90);
 const RAW_CACHE: usize = 4;
 // Keep small episodes for filter changes. Never retain four giant responses.
 const RAW_EPISODE_BYTES: usize = 8 * 1024 * 1024;
@@ -251,13 +254,29 @@ pub fn dandanplay_signature(
     ]
 }
 
+/// A missing body means the size limit was reached. Only comment downloads
+/// have a smaller request to try in that case.
+struct Reply {
+    what: String,
+    body: Option<Vec<u8>>,
+}
+
+impl Reply {
+    fn bytes(self) -> Result<(String, Vec<u8>), Error> {
+        let body = self.body.ok_or_else(|| Error::InvalidResponse(format!(
+            "{}: 弹幕服务单次返回超过 64 MiB，请减少服务端合并的弹幕来源后重试 (reason=body_too_large max={MAX_BODY})", self.what
+        )))?;
+        Ok((self.what, body))
+    }
+}
+
 /// One request; `what` names the endpoint (never the server's token path).
 async fn fetch(
     server: &str,
     endpoint: &str,
     query: &[(&str, &str)],
     body: Option<Value>,
-) -> Result<(String, Vec<u8>), Error> {
+) -> Result<Reply, Error> {
     let mut url = url_of(server, endpoint)?;
     if !query.is_empty() {
         url.query_pairs_mut().extend_pairs(query);
@@ -303,16 +322,20 @@ async fn fetch(
     );
     check_status(status).map_err(|e| e.context(&format!("{what} -> HTTP {status}")))?;
     let too_large = || {
-        emit(Level::Warn, &format!("operation=danmaku stage=download outcome=failed reason=body_too_large max={MAX_BODY}"));
-        Error::InvalidResponse(format!(
-            "{what}: 弹幕服务单次返回超过 64 MiB，请减少服务端合并的弹幕来源后重试 (reason=body_too_large max={MAX_BODY})"
-        ))
+        emit(
+            Level::Warn,
+            &format!("operation=danmaku stage=download reason=body_too_large max={MAX_BODY}"),
+        );
+        Ok(Reply {
+            what: what.clone(),
+            body: None,
+        })
     };
     if response
         .content_length()
         .is_some_and(|n| n > MAX_BODY as u64)
     {
-        return Err(too_large());
+        return too_large();
     }
     let mut bytes = Vec::with_capacity(16 * 1024);
     while let Some(chunk) = response
@@ -321,11 +344,14 @@ async fn fetch(
         .map_err(|e| Error::from(e).context(&what))?
     {
         if chunk.len() > MAX_BODY - bytes.len() {
-            return Err(too_large());
+            return too_large();
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok((what, bytes))
+    Ok(Reply {
+        what,
+        body: Some(bytes),
+    })
 }
 
 async fn call(
@@ -334,7 +360,7 @@ async fn call(
     query: &[(&str, &str)],
     body: Option<Value>,
 ) -> Result<Value, Error> {
-    let (what, bytes) = fetch(server, endpoint, query, body).await?;
+    let (what, bytes) = fetch(server, endpoint, query, body).await?.bytes()?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Error::InvalidResponse(format!("{what}: body is not JSON")))?;
     if !value.is_object() {
@@ -391,7 +417,7 @@ fn episode_of(server: &str, j: &Value) -> DanmakuEpisode {
     // Some servers send no episodeNumber (or 0): read 第10集 / EP10 from the title.
     let number = match int(&j["episodeNumber"]).and_then(|n| i32::try_from(n).ok()) {
         Some(n) if n > 0 => Some(n),
-        _ => episode_number_in(&title),
+        _ => number_from_label(&title),
     };
     DanmakuEpisode {
         server: server.to_owned(),
@@ -399,6 +425,17 @@ fn episode_of(server: &str, j: &Value) -> DanmakuEpisode {
         title,
         number,
     }
+}
+
+// A bare year is not a reliable episode number. "EP2024" and a provider's
+// explicit episodeNumber still count for long-running series.
+fn number_from_label(label: &str) -> Option<i32> {
+    let n = episode_number_in(label)?;
+    (!(1900..=2099).contains(&n) || label.trim().len() != 4).then_some(n)
+}
+
+fn episode_fits(ep: &DanmakuEpisode, want: i32) -> bool {
+    ep.number.is_none_or(|n| n == want) && number_from_label(&ep.title).is_none_or(|n| n == want)
 }
 
 // ---- client calls -------------------------------------------------------
@@ -412,7 +449,7 @@ pub async fn danmaku_test(server: String) -> Result<(), Error> {
     list(&j, "animes").map(drop)
 }
 
-/// Searches every server at once. The user's servers come first; a
+/// Searches servers concurrently. The user's servers come first; a
 /// built-in result with the same title as one of theirs is dropped; the
 /// wanted season ranks first; blocked titles go.
 #[uniffi::export(async_runtime = "tokio")]
@@ -423,9 +460,28 @@ pub async fn danmaku_search(
     movie: bool,
 ) -> Vec<DanmakuAnime> {
     let servers = servers(&config);
+    let mut results = Vec::with_capacity(servers.len());
+    for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
+        results.extend(
+            search_servers(batch, &keyword)
+                .await
+                .into_iter()
+                .map(Result::unwrap_or_default),
+        );
+    }
+    let blocked = split_keywords(&config.search_block_words);
+    merge_search(&servers, results, &keyword, season, movie, &blocked)
+}
+
+// Keep each server's own candidates until resolution has a usable episode.
+// Manual search still deduplicates its combined results for the menu.
+async fn search_servers(
+    servers: &[String],
+    keyword: &str,
+) -> Vec<Result<Vec<DanmakuAnime>, Error>> {
     let mut tasks = tokio::task::JoinSet::new();
     for (i, server) in servers.iter().cloned().enumerate() {
-        let keyword = keyword.clone();
+        let keyword = keyword.to_owned();
         tasks.spawn(async move {
             let found = call(
                 &server,
@@ -444,25 +500,28 @@ pub async fn danmaku_search(
             (i, found)
         });
     }
-    let mut results = vec![Vec::new(); servers.len()];
+    let mut results =
+        vec![Err(Error::Cancelled("danmaku_search: worker stopped".into())); servers.len()];
     while let Some(reply) = tasks.join_next().await {
-        match reply {
-            Ok((i, Ok(found))) => results[i] = found,
-            Ok((i, Err(e))) => emit(
-                Level::Warn,
-                &format!(
-                    "operation=danmaku_search serverIndex={i} errorCode={}",
-                    e.code()
-                ),
-            ),
-            Err(_) => emit(
+        if let Ok((i, result)) = reply {
+            if let Err(e) = &result {
+                emit(
+                    Level::Warn,
+                    &format!(
+                        "operation=danmaku_search serverIndex={i} errorCode={}",
+                        e.code()
+                    ),
+                );
+            }
+            results[i] = result;
+        } else {
+            emit(
                 Level::Error,
                 "operation=danmaku_search stage=join outcome=failed",
-            ),
+            );
         }
     }
-    let blocked = split_keywords(&config.search_block_words);
-    merge_search(&servers, results, &keyword, season, movie, &blocked)
+    results
 }
 
 fn merge_search(
@@ -518,67 +577,69 @@ pub async fn danmaku_episodes(anime: DanmakuAnime) -> Result<Vec<DanmakuEpisode>
         .collect())
 }
 
-struct Matched {
+struct Candidate {
     server: String,
     episode_id: i64,
-    anime_title: String,
-    episode_title: String,
+    source: String,
 }
 
-/// Auto-match "Title S01E02" on every server; the first server (in order) that matched wins.
-async fn auto_match(servers: &[String], file_name: &str) -> Option<Matched> {
-    let mut tasks = tokio::task::JoinSet::new();
-    for (i, server) in servers.iter().cloned().enumerate() {
-        // dandanplay wants a file hash by default; we only have the name.
-        let mut body = json!({ "fileName": file_name });
-        if is_builtin(&server) {
-            body["matchMode"] = json!("fileNameOnly");
-        }
-        tasks.spawn(async move {
-            let found = call(&server, "/api/v2/match", &[], Some(body))
-                .await
-                .ok()
-                .and_then(|j| {
-                    if j["isMatched"] != Value::Bool(true) {
-                        return None;
-                    }
-                    let m = j["matches"].as_array()?.iter().find(|m| m.is_object())?;
-                    Some(Matched {
-                        episode_id: int(&m["episodeId"])?,
-                        anime_title: text(&m["animeTitle"]),
-                        episode_title: text(&m["episodeTitle"]),
-                        server,
-                    })
-                });
-            (i, found)
-        });
+async fn match_server(
+    server: &str,
+    target: &DanmakuTarget,
+    blocked: &[String],
+) -> Result<Option<Candidate>, Error> {
+    let mut body = json!({ "fileName": file_name(target) });
+    if is_builtin(server) {
+        body["matchMode"] = json!("fileNameOnly");
     }
-    // Consume replies in configuration order. Dropping the JoinSet cancels
-    // slower backups as soon as all servers ahead of a match have missed.
-    let mut replies: Vec<_> = (0..servers.len()).map(|_| (false, None)).collect();
-    let mut next = 0;
-    while let Some(reply) = tasks.join_next().await {
-        let Ok((i, found)) = reply else {
-            emit(
-                Level::Error,
-                "operation=danmaku_match stage=join outcome=failed",
-            );
+    let j = call(server, "/api/v2/match", &[], Some(body)).await?;
+    match j["isMatched"].as_bool() {
+        Some(false) => return Ok(None),
+        Some(true) => {}
+        None => {
+            return Err(Error::InvalidResponse(
+                "danmaku match: expected isMatched".into(),
+            ))
+        }
+    }
+    for m in list(&j, "matches")? {
+        let title = text(&m["animeTitle"]);
+        if !match_fits(&title, &target.title, target.season)
+            || blocked.iter().any(|word| title.contains(word))
+        {
             continue;
-        };
-        replies[i] = (true, found);
-        while let Some((true, reply)) = replies.get_mut(next) {
-            if reply.is_some() {
-                return reply.take();
-            }
-            next += 1;
         }
+        let ep = episode_of(server, m);
+        if ep.episode_id <= 0 {
+            continue;
+        }
+        // A file-name match is only a suggestion. Some providers supply an
+        // episode title but no episodeNumber; others supply conflicting fields.
+        if let (false, Some(want)) = (target.movie, target.episode) {
+            if !episode_fits(&ep, want) {
+                emit(
+                    Level::Debug,
+                    "operation=danmaku stage=match outcome=skip reason=episodeMismatch",
+                );
+                continue;
+            }
+        }
+        return Ok(Some(Candidate {
+            server: ep.server,
+            episode_id: ep.episode_id,
+            source: source_label(&title, &ep.title),
+        }));
     }
-    replies.into_iter().find_map(|(_, found)| found)
+    Ok(None)
 }
 
 /// Parsed comments before filtering, for the last few episodes: switching
 /// back or changing filters needs no new download.
-type RawCache = VecDeque<(String, Arc<Vec<DanmakuComment>>)>;
+struct RawEpisode {
+    rows: Vec<DanmakuComment>,
+    single_source: bool,
+}
+type RawCache = VecDeque<(String, Arc<RawEpisode>)>;
 static RAW: LazyLock<Mutex<RawCache>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 /// One episode's comments, filtered and coloured by `config`.
@@ -589,32 +650,64 @@ pub async fn danmaku_load(
     episode_id: i64,
     source: String,
 ) -> Result<DanmakuTrack, Error> {
+    load_track(
+        &config,
+        Candidate {
+            server,
+            episode_id,
+            source,
+        },
+    )
+    .await
+    .map(|(track, _)| track)
+}
+
+// True when the source had comments, even if the viewer blocked every row.
+async fn load_track(
+    config: &DanmakuConfig,
+    candidate: Candidate,
+) -> Result<(DanmakuTrack, bool), Error> {
+    let Candidate {
+        server,
+        episode_id,
+        mut source,
+    } = candidate;
     let key = format!("{server}#{episode_id}");
     let cached = {
         let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
         raw.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
     };
+    let mut single_source = cached.as_ref().is_some_and(|v| v.single_source);
     let response = if cached.is_some() {
         None
     } else {
-        Some(
-            fetch(
-                &server,
-                &format!("/api/v2/comment/{episode_id}"),
-                &[
-                    ("withRelated", "true"),
-                    ("chConvert", "0"),
-                    ("format", "json"),
-                ],
-                None,
-            )
-            .await?,
-        )
+        let path = format!("/api/v2/comment/{episode_id}");
+        let mut query = [
+            ("withRelated", "true"),
+            ("chConvert", "0"),
+            ("format", "json"),
+        ];
+        let mut reply = fetch(&server, &path, &query, None).await?;
+        if reply.body.is_none() {
+            emit(
+                Level::Info,
+                "operation=danmaku stage=download outcome=retry withRelated=false",
+            );
+            single_source = true;
+            query[0].1 = "false";
+            reply = fetch(&server, &path, &query, None).await?;
+        }
+        Some(reply.bytes()?)
     };
-    let (comments, parsed) = tokio::task::spawn_blocking(move || {
+    if single_source {
+        source = source_label(&source, "仅当前来源");
+    }
+    let blocked = split_keywords(&config.block_words);
+    let (convert, max_count, color_mode) = (config.convert, config.max_count, config.color_mode);
+    let (comments, parsed, had_rows) = tokio::task::spawn_blocking(move || {
         let mut rng = Rng::seeded();
-        let blocked = split_keywords(&config.block_words);
-        let mut sample = Sample::new(config.convert, &blocked, config.max_count, &mut rng);
+        let mut sample = Sample::new(convert, &blocked, max_count, &mut rng);
+        let mut had_rows = cached.is_some();
         let mut parsed = None;
         if let Some((what, bytes)) = response {
             // Account for Vec's spare capacity too. Once over budget this episode
@@ -622,6 +715,7 @@ pub async fn danmaku_load(
             let mut raw = Vec::new();
             let mut cost = 0;
             decode_comments(&what, &bytes, |row| {
+                had_rows = true;
                 sample.push(&row);
                 if cost <= RAW_EPISODE_BYTES {
                     cost += 2 * std::mem::size_of::<DanmakuComment>() + row.text.capacity();
@@ -633,14 +727,17 @@ pub async fn danmaku_load(
                 }
             })?;
             if !raw.is_empty() {
-                parsed = Some(Arc::new(raw));
+                parsed = Some(Arc::new(RawEpisode {
+                    rows: raw,
+                    single_source,
+                }));
             }
         } else if let Some(rows) = cached {
-            for row in rows.iter() {
+            for row in &rows.rows {
                 sample.push(row);
             }
         }
-        Ok::<_, Error>((sample.finish(config.color_mode), parsed))
+        Ok::<_, Error>((sample.finish(color_mode), parsed, had_rows))
     })
     .await
     .map_err(|_| Error::Cancelled("danmaku_load: parse worker stopped".into()))??;
@@ -652,12 +749,15 @@ pub async fn danmaku_load(
             raw.pop_front();
         }
     }
-    Ok(DanmakuTrack {
-        comments,
-        source,
-        server,
-        episode_id,
-    })
+    Ok((
+        DanmakuTrack {
+            comments,
+            source,
+            server,
+            episode_id,
+        },
+        had_rows,
+    ))
 }
 
 // ---- resolving one episode ------------------------------------------------
@@ -715,87 +815,180 @@ pub async fn danmaku_resolve(
     config: DanmakuConfig,
     target: DanmakuTarget,
 ) -> Result<Option<DanmakuTrack>, Error> {
-    let servers = servers(&config);
-    if servers.is_empty() {
-        return Ok(None);
-    }
-    if let Some(choice) = danmaku_choice(store, target.key.clone())? {
-        if let (Some(server), Some(id)) = (&choice.server, choice.anime_id) {
-            if servers.contains(server) {
-                let anime = DanmakuAnime {
-                    server: server.clone(),
-                    anime_id: id,
-                    title: choice.anime_title.clone().unwrap_or_default(),
-                    kind: String::new(),
-                    episode_count: None,
-                };
-                match load_episode_of(&config, &anime, &target, choice.offset).await {
-                    Ok(Some(track)) => return Ok(Some(track)),
-                    Ok(None) => {}
-                    Err(e) => emit(
-                        Level::Info,
-                        &format!("danmaku: remembered pick failed: {e}"),
+    let choice = danmaku_choice(store, target.key.clone())?;
+    resolve(config, target, choice).await
+}
+
+/// Try automatic sources again without reading or replacing a viewer's saved pick.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_rematch(
+    config: DanmakuConfig,
+    target: DanmakuTarget,
+) -> Result<Option<DanmakuTrack>, Error> {
+    resolve(config, target, None).await
+}
+
+async fn resolve(
+    config: DanmakuConfig,
+    target: DanmakuTarget,
+    choice: Option<DanmakuChoice>,
+) -> Result<Option<DanmakuTrack>, Error> {
+    tokio::time::timeout(RESOLVE_TIMEOUT, resolve_sources(&config, &target, choice))
+        .await
+        .map_err(|_| Error::Timeout("danmaku: 匹配和下载超时，请检查弹幕源".into()))?
+}
+
+#[derive(Default)]
+struct Attempts {
+    downloaded: HashSet<(String, i64)>,
+    empty: Option<DanmakuTrack>,
+    failure: Option<Error>,
+}
+
+impl Attempts {
+    // Remembered, matched and searched candidates can all refer to the same episode.
+    async fn try_candidate(
+        &mut self,
+        config: &DanmakuConfig,
+        candidate: Result<Option<Candidate>, Error>,
+    ) -> Option<DanmakuTrack> {
+        let result = match candidate {
+            Ok(None) => return None,
+            Ok(Some(c)) => {
+                if !self.downloaded.insert((c.server.clone(), c.episode_id)) {
+                    return None;
+                }
+                load_track(config, c).await
+            }
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok((track, true)) => return Some(track),
+            Ok((track, false)) => {
+                self.empty.get_or_insert(track);
+            }
+            Err(e) => {
+                emit(
+                    Level::Warn,
+                    &format!(
+                        "operation=danmaku stage=candidate outcome=failed errorCode={}",
+                        e.code()
                     ),
+                );
+                self.failure.get_or_insert(e);
+            }
+        }
+        None
+    }
+}
+
+async fn resolve_sources(
+    config: &DanmakuConfig,
+    target: &DanmakuTarget,
+    choice: Option<DanmakuChoice>,
+) -> Result<Option<DanmakuTrack>, Error> {
+    let servers = servers(config);
+    let mut attempts = Attempts::default();
+    if let Some(DanmakuChoice {
+        server: Some(server),
+        anime_id: Some(anime_id),
+        anime_title,
+        offset,
+        ..
+    }) = choice
+    {
+        if servers.contains(&server) {
+            let anime = DanmakuAnime {
+                server,
+                anime_id,
+                title: anime_title.unwrap_or_default(),
+                kind: String::new(),
+                episode_count: None,
+            };
+            let candidate = episode_of_anime(anime, target, offset).await;
+            if let Some(track) = attempts.try_candidate(config, candidate).await {
+                return Ok(Some(track));
+            }
+        }
+    }
+    if !target.title.trim().is_empty() {
+        let blocked = split_keywords(&config.search_block_words);
+        for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
+            // Match concurrently, download in priority order. Drop the JoinSet (and
+            // cancel outstanding matches) only after a usable episode is available.
+            let mut tasks = tokio::task::JoinSet::new();
+            for (i, server) in batch.iter().cloned().enumerate() {
+                let target = target.clone();
+                let blocked = blocked.clone();
+                tasks.spawn(async move { (i, match_server(&server, &target, &blocked).await) });
+            }
+            let mut replies: Vec<_> = (0..batch.len()).map(|_| None).collect();
+            for i in 0..batch.len() {
+                while replies[i].is_none() {
+                    match tasks.join_next().await {
+                        Some(Ok((index, found))) => replies[index] = Some(found),
+                        Some(Err(_)) => continue,
+                        None => break,
+                    }
+                }
+                let candidate = replies[i].take().unwrap_or_else(|| {
+                    Err(Error::Cancelled("danmaku_match: worker stopped".into()))
+                });
+                if let Some(track) = attempts.try_candidate(config, candidate).await {
+                    return Ok(Some(track));
+                }
+            }
+        }
+        // Keep one best title per server. The same anime ID from another
+        // server may still be playable if the first one cannot deliver it.
+        for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
+            let mut best = Vec::new();
+            for result in search_servers(batch, &target.title).await {
+                let hits = match result {
+                    Ok(hits) => hits,
+                    Err(e) => {
+                        attempts.failure.get_or_insert(e);
+                        continue;
+                    }
+                };
+                let ranked =
+                    rank_animes(hits, &target.title, target.season, target.movie, &blocked);
+                if let Some(anime) = pick_anime(&ranked, &target.title, target.season, target.movie)
+                {
+                    best.push(anime);
+                }
+            }
+            for anime in rank_animes(best, &target.title, target.season, target.movie, &[]) {
+                let candidate = episode_of_anime(anime, target, 0).await;
+                if let Some(track) = attempts.try_candidate(config, candidate).await {
+                    return Ok(Some(track));
                 }
             }
         }
     }
-    if target.title.trim().is_empty() {
-        return Ok(None);
+    match (attempts.empty, attempts.failure) {
+        (Some(track), _) => Ok(Some(track)),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(None),
     }
-    let name = file_name(&target);
-    if let Some(m) = auto_match(&servers, &name).await {
-        if match_fits(&m.anime_title, &target.title, target.season) {
-            let source = source_label(&m.anime_title, &m.episode_title);
-            let track = danmaku_load(config.clone(), m.server, m.episode_id, source).await?;
-            emit(
-                Level::Debug,
-                &format!("danmaku: auto-match, {} comments", track.comments.len()),
-            );
-            if !track.comments.is_empty() {
-                return Ok(Some(track));
-            }
-        } else {
-            emit(
-                Level::Debug,
-                "danmaku: auto-match is another title or season, searching instead",
-            );
-        }
-    }
-    let found = danmaku_search(
-        config.clone(),
-        target.title.clone(),
-        target.season,
-        target.movie,
-    )
-    .await;
-    let Some(best) = pick_anime(&found, &target.title, target.season, target.movie) else {
-        emit(
-            Level::Debug,
-            &format!("danmaku: no fitting title among {} results", found.len()),
-        );
-        return Ok(None);
-    };
-    load_episode_of(&config, &best, &target, 0).await
 }
 
 /// With a title chosen: the local episode (plus offset), or a movie's first entry.
-async fn load_episode_of(
-    config: &DanmakuConfig,
-    anime: &DanmakuAnime,
+async fn episode_of_anime(
+    anime: DanmakuAnime,
     target: &DanmakuTarget,
     offset: i32,
-) -> Result<Option<DanmakuTrack>, Error> {
+) -> Result<Option<Candidate>, Error> {
     let episodes = danmaku_episodes(anime.clone()).await?;
     let picked = match (target.movie, target.episode) {
         (false, Some(n)) => pick_episode(&episodes, n.saturating_add(offset)),
         _ => episodes.first(),
     };
-    let Some(ep) = picked else { return Ok(None) };
-    let source = source_label(&anime.title, &ep.title);
-    danmaku_load(config.clone(), anime.server.clone(), ep.episode_id, source)
-        .await
-        .map(Some)
+    Ok(picked.map(|ep| Candidate {
+        source: source_label(&anime.title, &ep.title),
+        episode_id: ep.episode_id,
+        server: anime.server,
+    }))
 }
 
 // ---- remembered choices ---------------------------------------------------
@@ -1289,13 +1482,19 @@ pub fn episode_number_in(title: &str) -> Option<i32> {
     // 第 N 集 / 话 / 話 / 期 / 回
     for (i, _) in t.match_indices('第') {
         let rest = t[i + '第'.len_utf8()..].trim_start();
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        if digits.is_empty() {
-            continue;
-        }
-        let after = rest[digits.len()..].trim_start();
-        if after.starts_with(['集', '话', '話', '期', '回']) {
-            return positive(digits.parse().ok());
+        let numeral: String = if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            rest.chars().take_while(char::is_ascii_digit).collect()
+        } else {
+            rest.chars()
+                .take_while(|&c| zh_digit(c).is_some() || zh_unit(c).is_some())
+                .collect()
+        };
+        if !numeral.is_empty()
+            && rest[numeral.len()..]
+                .trim_start()
+                .starts_with(['集', '话', '話', '期', '回'])
+        {
+            return positive(Some(chinese_number(&numeral)));
         }
     }
     // EP10 / E10, not inside a word
@@ -1423,15 +1622,19 @@ pub fn pick_anime(
     None
 }
 
-/// Same episode number first, else the n-th in order.
+/// Prefer an explicit number. Position is only a fallback for unnumbered entries.
 pub fn pick_episode(episodes: &[DanmakuEpisode], number: i32) -> Option<&DanmakuEpisode> {
     if number <= 0 || episodes.is_empty() {
         return None;
     }
     episodes
         .iter()
-        .find(|e| e.number == Some(number))
-        .or_else(|| episodes.get(usize::try_from(number - 1).ok()?))
+        .find(|e| e.number == Some(number) && episode_fits(e, number))
+        .or_else(|| {
+            episodes
+                .get(usize::try_from(number - 1).ok()?)
+                .filter(|e| e.number.is_none() && episode_fits(e, number))
+        })
 }
 
 #[cfg(test)]
@@ -1469,6 +1672,9 @@ mod tests {
         assert_eq!(season_of_title("庆余年 第 4 部", "庆余年"), Some(4));
         assert_eq!(season_of_title("庆余年 解说版", "庆余年"), None);
         assert_eq!(episode_number_in("第10集"), Some(10));
+        assert_eq!(episode_number_in("第十二集 出发"), Some(12));
+        assert_eq!(number_from_label("2024"), None);
+        assert_eq!(number_from_label("EP2024"), Some(2024));
         assert_eq!(episode_number_in("第 7 话 出发"), Some(7));
         assert_eq!(episode_number_in("EP12"), Some(12));
         assert_eq!(episode_number_in("S01 E3"), Some(3));
@@ -1563,11 +1769,11 @@ mod tests {
             },
         ];
         assert_eq!(pick_episode(&eps, 2).unwrap().episode_id, 20);
-        assert_eq!(
-            pick_episode(&eps, 3).unwrap().episode_id,
-            20,
-            "no number 3: the third in order"
+        assert!(
+            pick_episode(&eps, 3).is_none(),
+            "the third entry explicitly says episode 2"
         );
+        assert_eq!(pick_episode(&eps[..2], 2).unwrap().episode_id, 30);
         assert!(pick_episode(&eps, 4).is_none() && pick_episode(&eps, 0).is_none());
     }
 

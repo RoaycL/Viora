@@ -7,8 +7,8 @@
 //! the status, length and range headers back. Nothing else on the machine can
 //! use it without the path, and the headers never leave the engine.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -103,7 +103,45 @@ pub async fn local_stream(
     request: PlaybackRequest,
     identity: ClientIdentity,
 ) -> Result<Arc<LocalStream>, Error> {
-    if request.headers.is_empty() {
+    open_stream(request, identity, None).await
+}
+
+/// At most one validated head range for the next episode. A strong validator
+/// is required before combining these bytes with a fresh upstream response.
+#[derive(uniffi::Record)]
+pub struct StreamPrefix {
+    pub bytes: Vec<u8>,
+    pub size: i64,
+    pub etag: String,
+    pub content_type: String,
+    pub fresh_ms: u32,
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn preloaded_stream(
+    request: PlaybackRequest,
+    identity: ClientIdentity,
+    head: StreamPrefix,
+) -> Result<Arc<LocalStream>, Error> {
+    let valid = !head.bytes.is_empty()
+        && head.bytes.len() <= 1024 * 1024
+        && head.size > head.bytes.len() as i64
+        && head.etag.len() > 2
+        && head.etag.starts_with('"')
+        && head.etag.ends_with('"')
+        && !head.etag[1..head.etag.len() - 1].contains('"')
+        && reqwest::header::HeaderValue::from_str(&head.etag).is_ok()
+        && reqwest::header::HeaderValue::from_str(&head.content_type).is_ok()
+        && head.content_type.starts_with("video/");
+    open_stream(request, identity, valid.then_some(head)).await
+}
+
+async fn open_stream(
+    request: PlaybackRequest,
+    identity: ClientIdentity,
+    head: Option<StreamPrefix>,
+) -> Result<Arc<LocalStream>, Error> {
+    if request.headers.is_empty() && head.is_none() {
         return Ok(Arc::new(LocalStream {
             url: request.url,
             task: None,
@@ -140,6 +178,7 @@ pub async fn local_stream(
         headers: request.headers,
         prefix: format!("/{token}/"),
         path,
+        head: Mutex::new(head.map(|data| (Instant::now(), data))),
     });
     let task = tokio::spawn(async move {
         // Reap completed HLS segments as we go. Dropping this set on stop
@@ -173,6 +212,7 @@ struct Relay {
     /// lists) come back under it and go to the same place beside `upstream`.
     prefix: String,
     path: String,
+    head: Mutex<Option<(Instant, StreamPrefix)>>,
 }
 
 impl Relay {
@@ -209,6 +249,98 @@ impl Relay {
         Some(url)
     }
 
+    fn get(&self, url: url::Url, head_only: bool) -> reqwest::RequestBuilder {
+        let mut req = if head_only {
+            self.http.head(url)
+        } else {
+            self.http.get(url)
+        };
+        for h in &self.headers {
+            req = req.header(h.name.as_str(), h.value.as_str());
+        }
+        req
+    }
+
+    /// Serve an explicitly fresh bounded probe without a round trip. For a
+    /// normal open-ended read, validate the suffix *before* writing anything
+    /// so a changed file or a server ignoring Range can use the ordinary path.
+    async fn handoff(&self, socket: &mut TcpStream, range: Option<&str>) -> std::io::Result<bool> {
+        let Some((at, head)) = self.head.lock().unwrap().take() else {
+            return Ok(false);
+        };
+        let len = head.bytes.len();
+        let size = head.size;
+        let mut last = size - 1;
+        if let Some(value) = range {
+            let Some(end) = value.strip_prefix("bytes=0-") else {
+                return Ok(false);
+            };
+            if !end.is_empty() {
+                let Ok(end) = end.parse::<i64>() else {
+                    return Ok(false);
+                };
+                if end < 0 || end >= size {
+                    return Ok(false);
+                }
+                last = end;
+            }
+        }
+        let count = last + 1;
+        let suffix = if count > len as i64 {
+            let end = if last == size - 1 {
+                String::new()
+            } else {
+                last.to_string()
+            };
+            let response = self
+                .get(self.upstream.clone(), false)
+                .header("Range", format!("bytes={len}-{end}"))
+                .header("If-Range", &head.etag)
+                .send()
+                .await;
+            let Ok(r) = response else { return Ok(false) };
+            let headers = r.headers();
+            if r.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                || r.url() != &self.upstream
+                || headers.contains_key("content-encoding")
+                || headers.get("etag").is_none_or(|tag| tag != &head.etag)
+                || headers
+                    .get("content-range")
+                    .is_none_or(|v| v != &format!("bytes {len}-{last}/{size}"))
+                || r.content_length() != Some(count as u64 - len as u64)
+            {
+                log::emit(
+                    Level::Info,
+                    "operation=preload stage=handoff outcome=miss reason=changed",
+                );
+                return Ok(false);
+            }
+            Some(r)
+        } else if at.elapsed() < Duration::from_millis(head.fresh_ms.min(30_000).into()) {
+            None
+        } else {
+            return Ok(false);
+        };
+        let status = if range.is_some() {
+            format!("206 Partial Content\r\ncontent-range: bytes 0-{last}/{size}")
+        } else {
+            "200 OK".to_owned()
+        };
+        let header = format!("HTTP/1.1 {status}\r\ncontent-type: {}\r\ncontent-length: {count}\r\netag: {}\r\naccept-ranges: bytes\r\nConnection: close\r\n\r\n", head.content_type, head.etag);
+        socket.write_all(header.as_bytes()).await?;
+        let used = count.min(len as i64) as usize;
+        socket.write_all(&head.bytes[..used]).await?;
+        log::emit(
+            Level::Info,
+            &format!("operation=preload stage=handoff outcome=hit copied={used}"),
+        );
+        if let Some(response) = suffix {
+            Self::body(socket, response).await?;
+        }
+        socket.shutdown().await?;
+        Ok(true)
+    }
+
     async fn serve(&self, mut socket: TcpStream) -> std::io::Result<()> {
         let head = read_head(&mut socket).await?;
         let mut lines = head.split("\r\n");
@@ -228,18 +360,14 @@ impl Relay {
             .find(|(k, _)| k.trim().eq_ignore_ascii_case("range"))
             .map(|(_, v)| v.trim().to_owned());
 
-        let mut req = if head_only {
-            self.http.head(upstream)
-        } else {
-            self.http.get(upstream)
-        };
-        for h in &self.headers {
-            req = req.header(h.name.as_str(), h.value.as_str());
+        if !head_only && target == self.path && self.handoff(&mut socket, range.as_deref()).await? {
+            return Ok(());
         }
+        let mut req = self.get(upstream, head_only);
         if let Some(r) = &range {
             req = req.header("Range", r);
         }
-        let mut response = match req.send().await {
+        let response = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 // The error text can hold the URL (and its token): name the host only.
@@ -310,23 +438,29 @@ impl Relay {
         out.push_str("Connection: close\r\n\r\n");
         socket.write_all(out.as_bytes()).await?;
         if !head_only {
-            // Once response headers have gone to the player, a second HTTP
-            // status is no longer possible. Report the failed upstream read.
-            while let Some(chunk) = response.chunk().await.map_err(|e| {
-                log::emit(
-                    Level::Warn,
-                    &format!(
-                        "operation=local_stream stage=body status={} outcome=failed timeout={}",
-                        status.as_u16(),
-                        e.is_timeout()
-                    ),
-                );
-                std::io::Error::other(e.without_url())
-            })? {
-                socket.write_all(&chunk).await?;
-            }
+            Self::body(&mut socket, response).await?;
         }
         socket.shutdown().await
+    }
+
+    async fn body(socket: &mut TcpStream, mut response: reqwest::Response) -> std::io::Result<()> {
+        let status = response.status();
+        // Once response headers have gone to the player, a second HTTP
+        // status is no longer possible. Report the failed upstream read.
+        while let Some(chunk) = response.chunk().await.map_err(|e| {
+            log::emit(
+                Level::Warn,
+                &format!(
+                    "operation=local_stream stage=body status={} outcome=failed timeout={}",
+                    status.as_u16(),
+                    e.is_timeout()
+                ),
+            );
+            std::io::Error::other(e.without_url())
+        })? {
+            socket.write_all(&chunk).await?;
+        }
+        Ok(())
     }
 }
 

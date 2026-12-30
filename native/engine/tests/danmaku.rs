@@ -9,8 +9,9 @@ use std::time::Duration;
 use common::{serve, serve_raw, Seen};
 use serde_json::{json, Value};
 use viora_engine::danmaku::{
-    danmaku_choice, danmaku_load, danmaku_resolve, danmaku_search, danmaku_set_choice,
-    danmaku_target, danmaku_test, DanmakuChoice, DanmakuColorMode, DanmakuConfig, DanmakuConvert,
+    danmaku_choice, danmaku_load, danmaku_rematch, danmaku_resolve, danmaku_search,
+    danmaku_set_choice, danmaku_target, danmaku_test, DanmakuChoice, DanmakuColorMode,
+    DanmakuConfig, DanmakuConvert,
 };
 use viora_engine::log::{set_logger, EngineLogger, Level};
 use viora_engine::models::{ItemKind, MediaItem};
@@ -161,7 +162,7 @@ async fn auto_match_search_fallback_and_remembered_pick() {
     danmaku_set_choice(store.clone(), t.key.clone(), pick.clone()).unwrap();
     assert_eq!(
         danmaku_choice(store.clone(), t.key.clone()).unwrap(),
-        Some(pick)
+        Some(pick.clone())
     );
     let before = seen.lock().unwrap().len();
     let track = danmaku_resolve(store.clone(), cfg.clone(), t.clone())
@@ -183,6 +184,16 @@ async fn auto_match_search_fallback_and_remembered_pick() {
             .all(|t| !t.contains("/match") && !t.contains("/search")),
         "{after:?}"
     );
+
+    let automatic = danmaku_rematch(cfg.clone(), t.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        automatic.episode_id, 2002,
+        "explicit rematch bypasses the offset"
+    );
+    assert_eq!(danmaku_choice(store.clone(), t.key).unwrap(), Some(pick));
 
     // The same episode again comes from memory; a filter change needs no download.
     let before = seen.lock().unwrap().len();
@@ -280,6 +291,188 @@ async fn a_ready_backup_only_wins_if_the_preferred_server_misses() {
         let winner = if preferred_matches { primary } else { backup };
         assert_eq!(track.server, format!("{winner}/{TOKEN}"));
     }
+}
+
+#[tokio::test]
+async fn wrong_episode_empty_and_failed_download_keep_the_next_match_available() {
+    for mode in [
+        "title",
+        "number",
+        "other season",
+        "503",
+        "empty",
+        "filtered",
+    ] {
+        let (base, seen) = serve(Box::new(move |request| {
+            let primary = request.target.starts_with("/a/");
+            let reply = if request.target.ends_with("/match") {
+                let mut m =
+                    json!({"episodeId":1002,"animeTitle":"天外(2024)","episodeTitle":"第2集"});
+                if primary {
+                    match mode {
+                        "title" => m["episodeTitle"] = json!("第9集"),
+                        "number" => m["episodeNumber"] = json!("9"),
+                        "other season" => m["animeTitle"] = json!("天外 第二季"),
+                        _ => {}
+                    }
+                }
+                json!({"isMatched":true, "matches":[m]})
+            } else if request.target.contains("/comment/1002?") {
+                if primary {
+                    match mode {
+                        "503" => return (503, "{}".into()),
+                        "empty" => comments(0, ""),
+                        "filtered" => comments(2, "剧透"),
+                        _ => comments(1, "错误"),
+                    }
+                } else {
+                    comments(2, "备用")
+                }
+            } else {
+                return (404, "{}".into());
+            };
+            (200, reply.to_string())
+        }));
+        let mut cfg = config(&base);
+        cfg.use_builtin = false;
+        cfg.servers = vec![format!("{base}/a"), format!("{base}/b")];
+        let t = danmaku_target("srv".into(), episode("天外", 1, 2));
+        let track = danmaku_resolve(Store::in_memory().unwrap(), cfg, t)
+            .await
+            .unwrap()
+            .unwrap();
+        let calls = seen.lock().unwrap();
+        assert!(
+            !calls.iter().any(|r| r.target.contains("/search/")),
+            "{mode}"
+        );
+        let downloads: Vec<_> = calls
+            .iter()
+            .filter(|r| r.target.contains("/comment/"))
+            .map(|r| r.target.split('/').nth(1).unwrap())
+            .collect();
+        match mode {
+            "503" | "empty" => assert_eq!(downloads, ["a", "b"], "{mode}"),
+            "filtered" => {
+                assert_eq!(downloads, ["a"]);
+                assert!(track.comments.is_empty());
+                continue;
+            }
+            _ => assert_eq!(downloads, ["b"], "{mode}"),
+        }
+        assert_eq!(track.comments[0].text, "备用0", "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn a_download_failure_survives_search_and_the_same_episode_is_not_fetched_twice() {
+    for status in [200, 503] {
+        let (base, seen) = serve(Box::new(move |r| {
+            if r.target.contains("/comment/1002?") {
+                return (status, comments(0, "").to_string());
+            }
+            if r.target.ends_with("/bangumi/1") {
+                return (
+                    200,
+                    json!({"bangumi":{"episodes":[{"episodeId":1002,"episodeNumber":2}]}})
+                        .to_string(),
+                );
+            }
+            server(r)
+        }));
+        let mut cfg = config(&base);
+        cfg.use_builtin = false;
+        let t = danmaku_target("srv".into(), episode("天外", 1, 2));
+        let result = danmaku_rematch(cfg, t).await;
+        if status == 503 {
+            assert!(
+                matches!(result, Err(Error::ServerError(ref e)) if e.contains("503")),
+                "{result:?}"
+            );
+        } else {
+            assert!(result.unwrap().unwrap().comments.is_empty());
+        }
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.target.contains("/comment/"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_keeps_each_server_even_when_anime_ids_match_and_skips_numbered_conflicts() {
+    let (base, calls) = serve(Box::new(|r| {
+        let reply = if r.target.ends_with("/match") {
+            json!({"isMatched":false})
+        } else if r.target.contains("/search/anime?") {
+            json!({"animes":[{"animeId":1,"animeTitle":"天外"}]})
+        } else if r.target.ends_with("/bangumi/1") {
+            let title = if r.target.starts_with("/first") {
+                "第九集"
+            } else {
+                "第二集"
+            };
+            json!({"bangumi":{"episodes":[{"episodeTitle":"第一集","episodeId":1},{"episodeTitle":title,"episodeId":2}]}})
+        } else if r.target.contains("/comment/2?") {
+            comments(2, "ok")
+        } else {
+            return (404, "{}".into());
+        };
+        (200, reply.to_string())
+    }));
+    let mut cfg = config(&base);
+    cfg.use_builtin = false;
+    cfg.servers = vec![format!("{base}/first"), format!("{base}/backup")];
+    let t = danmaku_target("srv".into(), episode("天外", 1, 2));
+    let track = danmaku_rematch(cfg, t).await.unwrap().unwrap();
+    assert_eq!(track.server, format!("{base}/backup"));
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.target.starts_with("/first/api/v2/comment/")));
+}
+
+#[tokio::test]
+async fn when_all_lookup_requests_fail_the_player_gets_an_error() {
+    let (base, _) = serve(Box::new(|_| (503, "{}".into())));
+    let mut cfg = config(&base);
+    cfg.use_builtin = false;
+    let t = danmaku_target("srv".into(), episode("天外", 1, 2));
+    assert!(matches!(
+        danmaku_rematch(cfg, t).await,
+        Err(Error::ServerError(_))
+    ));
+}
+
+#[tokio::test]
+async fn oversized_merged_response_gets_one_attempt_without_related_sources() {
+    let (base, seen) = serve_raw(Box::new(|r| {
+        if r.target.contains("withRelated=true") {
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        }
+        let body = comments(1, "单源").to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }));
+    let track = danmaku_load(config(&base), format!("{base}/{TOKEN}"), 42, "作品".into())
+        .await
+        .unwrap();
+    assert_eq!(track.comments[0].text, "单源0");
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls[0].target.contains("withRelated=true")
+            && calls[1].target.contains("withRelated=false")
+    );
 }
 
 #[tokio::test]
@@ -384,7 +577,7 @@ async fn missing_lists_are_errors_but_explicit_empty_comments_are_valid() {
 
 #[tokio::test]
 async fn oversized_episode_is_rejected_from_headers_before_a_short_read() {
-    let (base, _) = serve_raw(Box::new(|_| {
+    let (base, seen) = serve_raw(Box::new(|_| {
         b"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n".to_vec()
     }));
     let error = danmaku_load(config(&base), format!("{base}/{TOKEN}"), 1, String::new())
@@ -394,6 +587,7 @@ async fn oversized_episode_is_rejected_from_headers_before_a_short_read() {
     let message = error.to_string();
     assert!(message.contains("reason=body_too_large") && message.contains("64 MiB"));
     assert!(!message.contains(TOKEN));
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

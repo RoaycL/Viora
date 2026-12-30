@@ -30,6 +30,10 @@ internal sealed class DanmakuLayer : Canvas
     private readonly List<Live> _top = [];
     private readonly List<Live> _bottom = [];
     private DanmakuComment[] _comments = [];
+    private readonly TextBlock _measure = new() { FontWeight = FontWeights.SemiBold };
+    private Live?[] _scrollTail = [], _topTail = [], _bottomTail = [];
+    private double _lastSize;
+    private long _lastCrossing;
     private int _next;
     private long _last = long.MinValue;
 
@@ -83,6 +87,9 @@ internal sealed class DanmakuLayer : Canvas
         _top.Clear();
         _bottom.Clear();
         Children.Clear();
+        Array.Clear(_scrollTail);
+        Array.Clear(_topTail);
+        Array.Clear(_bottomTail);
         _last = at;
         _next = at == long.MinValue ? 0 : FirstAtOrAfter(at - ShowLateMs);
     }
@@ -103,20 +110,21 @@ internal sealed class DanmakuLayer : Canvas
         var raw = Clock?.Invoke();
         var width = ActualWidth;
         var height = ActualHeight;
-        if (raw is null || _comments.Length == 0 || width <= 0 || height <= 0)
+        if (Visibility != Visibility.Visible || raw is null || _comments.Length == 0 || width <= 0 || height <= 0)
         {
             if (Children.Count > 0) Reset(long.MinValue);
             return;
         }
         var now = raw.Value - ShiftMs;
-        if (_last == long.MinValue || now < _last - 500 || now > _last + 2_000)
+        var size = FontSize * width / DesignWidth;
+        if (_last == long.MinValue || size != _lastSize || CrossingMs != _lastCrossing || now < _last - 500 || now > _last + 2_000)
         {
             if (_last != long.MinValue) PersonMask?.Clear();
             Reset(now);
         }
         _last = now;
-
-        var size = FontSize * width / DesignWidth;
+        _lastCrossing = CrossingMs;
+        _lastSize = size;
         var lineHeight = size * 1.35;
         var usable = height * AvailableHeight;
         var scrollLanes = (int)(Math.Min(height * Area, usable) / lineHeight);
@@ -131,41 +139,63 @@ internal sealed class DanmakuLayer : Canvas
         // coordinates include the bars and use the full video panel height.
         var mask = PersonMask?.Current is { Occupied: true } frame ? frame : null;
         ulong Blocked(double y) => mask?.Blocked(y, lineHeight, height) ?? 0;
-        var admitted = 0;
-        while (_next < _comments.Length && _comments[_next].TimeMs <= now && admitted < scrollLanes * 2)
+        if (_scrollTail.Length < scrollLanes) Array.Resize(ref _scrollTail, scrollLanes);
+        if (_topTail.Length < fixedLanes)
+        {
+            Array.Resize(ref _topTail, fixedLanes);
+            Array.Resize(ref _bottomTail, fixedLanes);
+        }
+        RemoveExpired(_scrolling, _scrollTail, scrollLanes, now, CrossingMs);
+        RemoveExpired(_top, _topTail, fixedLanes, now, FixedMs);
+        RemoveExpired(_bottom, _bottomTail, fixedLanes, now, FixedMs);
+
+        if (_next < _comments.Length && now - _comments[_next].TimeMs > ShowLateMs)
+            _next = FirstAtOrAfter(now - ShowLateMs);
+        var considered = 0;
+        while (_next < _comments.Length && _comments[_next].TimeMs <= now && considered++ < scrollLanes * 2)
         {
             var c = _comments[_next++];
-            if (now - c.TimeMs > ShowLateMs || !ShowFixed && c.Mode != DanmakuMode.Scroll) continue;
-            admitted++;
-            var view = Text(c, size);
-            view.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
-            var w = view.DesiredSize.Width;
-            var list = c.Mode switch { DanmakuMode.Scroll => _scrolling, DanmakuMode.Top => _top, _ => _bottom };
-            if (FreeLane(list, w) is not { } lane) continue;
-            list.Add(new(view, w, lane, now));
-            Children.Add(view);
+            if (!ShowFixed && c.Mode != DanmakuMode.Scroll) continue;
+            var (list, tails) = c.Mode switch
+            {
+                DanmakuMode.Scroll => (_scrolling, _scrollTail),
+                DanmakuMode.Top => (_top, _topTail),
+                _ => (_bottom, _bottomTail),
+            };
+            // A saturated lane rejects the comment before measurement. Build
+            // the outlined visual only after admission.
+            double w = -1;
+            if (FreeLane(tails, c.Text, ref w) is not { } lane) continue;
+            var live = new Live(Text(c, size), w, lane, now);
+            tails[lane] = live;
+            list.Add(live);
+            Children.Add(live.View);
         }
 
-        RemoveExpired(_scrolling, l => l.Lane >= scrollLanes || X(l, now, width) + l.Width < 0);
-        RemoveExpired(_top, l => l.Lane >= fixedLanes || now - l.ShownAt > FixedMs);
-        RemoveExpired(_bottom, l => l.Lane >= fixedLanes || now - l.ShownAt > FixedMs);
         foreach (var l in _scrolling) Place(l, X(l, now, width), l.Lane * lineHeight);
         foreach (var l in _top) Place(l, (width - l.Width) / 2, l.Lane * lineHeight);
         foreach (var l in _bottom) Place(l, (width - l.Width) / 2, usable - (l.Lane + 1) * lineHeight);
 
-        int? FreeLane(List<Live> list, double textWidth)
+        int? FreeLane(Live?[] tails, string text, ref double textWidth)
         {
-            bool scroll = list == _scrolling;
+            bool scroll = tails == _scrollTail;
             int? best = null;
             int fewest = 64;
             for (var lane = 0; lane < (scroll ? scrollLanes : fixedLanes); lane++)
             {
-                Live? tail = null;
-                foreach (var l in list) if (l.Lane == lane) tail = l;
-                if (tail != null && (scroll
-                        ? X(tail, now, width) + tail.Width >= width * 0.97
-                        : now - tail.ShownAt <= FixedMs)) continue;
-                var blocked = Blocked(list == _bottom ? usable - (lane + 1) * lineHeight : lane * lineHeight);
+                var tail = tails[lane];
+                if (tail is not null && (!scroll ||
+                    !DanmakuLayout.CanFollow(width, tail.Width, 0, now - tail.ShownAt, CrossingMs))) continue;
+                if (textWidth < 0)
+                {
+                    _measure.Text = text;
+                    _measure.FontSize = size;
+                    _measure.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+                    textWidth = _measure.DesiredSize.Width;
+                }
+                if (tail is not null && textWidth > tail.Width &&
+                    !DanmakuLayout.CanFollow(width, tail.Width, textWidth, now - tail.ShownAt, CrossingMs)) continue;
+                var blocked = Blocked(tails == _bottomTail ? usable - (lane + 1) * lineHeight : lane * lineHeight);
                 if (blocked == 0) return lane;
                 if (!scroll)
                 {
@@ -195,11 +225,13 @@ internal sealed class DanmakuLayer : Canvas
         }
     }
 
-    private void RemoveExpired(List<Live> list, Predicate<Live> gone)
+    private void RemoveExpired(List<Live> list, Live?[] tails, int lanes, long now, long lifetime)
     {
         for (var i = list.Count - 1; i >= 0; i--)
         {
-            if (!gone(list[i])) continue;
+            var live = list[i];
+            if (live.Lane < lanes && now - live.ShownAt < lifetime) continue;
+            if (ReferenceEquals(tails[live.Lane], live)) tails[live.Lane] = null;
             Children.Remove(list[i].View);
             list.RemoveAt(i);
         }

@@ -262,3 +262,107 @@ async fn truncated_playlist_is_a_gateway_error_not_an_empty_success() {
     let response = reqwest::get(stream.url()).await.unwrap();
     assert_eq!(response.status(), 502);
 }
+
+fn head() -> viora_engine::local_stream::StreamPrefix {
+    viora_engine::local_stream::StreamPrefix {
+        bytes: b"0123".to_vec(),
+        size: 10,
+        etag: r#""v1""#.to_owned(),
+        content_type: "video/mp4".to_owned(),
+        fresh_ms: 30_000,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_probe_is_local_and_only_the_first_read_claims_the_prefix() {
+    let (base, log) = common::serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij".to_vec()
+    }));
+    let stream = viora_engine::local_stream::preloaded_stream(
+        PlaybackRequest {
+            url: format!("{base}/movie.mp4"),
+            headers: vec![],
+        },
+        common::identity(),
+        head(),
+    )
+    .await
+    .unwrap();
+    let reply = get(&stream.url(), "Range: bytes=0-2\r\n");
+    assert!(
+        reply.starts_with("HTTP/1.1 206")
+            && reply.contains("content-range: bytes 0-2/10")
+            && reply.ends_with("\r\n\r\n012"),
+        "{reply}"
+    );
+    assert!(log.lock().unwrap().is_empty());
+    assert!(get(&stream.url(), "").ends_with("\r\n\r\nabcdefghij"));
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn head_and_validated_suffix_reconstitute_full_and_ranged_responses() {
+    let (base, log) = common::serve_raw(Box::new(|_| {
+        b"HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\nConnection: close\r\n\r\n456789".to_vec()
+    }));
+    for extra in ["", "Range: bytes=0-\r\n"] {
+        let stream = viora_engine::local_stream::preloaded_stream(
+            PlaybackRequest {
+                url: format!("{base}/movie.mp4"),
+                headers: vec![Header {
+                    name: "Authorization".into(),
+                    value: "test".into(),
+                }],
+            },
+            common::identity(),
+            head(),
+        )
+        .await
+        .unwrap();
+        let reply = get(&stream.url(), extra);
+        assert!(
+            reply.contains("content-length: 10") && reply.ends_with("\r\n\r\n0123456789"),
+            "{reply}"
+        );
+        assert_eq!(reply.starts_with("HTTP/1.1 200"), extra.is_empty());
+        assert_eq!(
+            reply.contains("content-range: bytes 0-9/10"),
+            !extra.is_empty()
+        );
+    }
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request.header("Range"), Some("bytes=4-"));
+        assert_eq!(request.header("If-Range"), Some(r#""v1""#));
+        assert_eq!(request.header("Authorization"), Some("test"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_player_never_gets_stale_bytes_when_the_origin_changes() {
+    for (tag, range) in [("v2", "4-9/10"), ("v1", "4-9/12"), ("v1", "3-8/10")] {
+        let (base, log) = common::serve_raw(Box::new(move |seen| {
+            if seen.header("Range") == Some("bytes=4-") {
+                return format!("HTTP/1.1 206 Partial Content\r\nETag: \"{tag}\"\r\nContent-Range: bytes {range}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nAABBCC").into_bytes();
+            }
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcdefghij".to_vec()
+        }));
+        let stream = viora_engine::local_stream::preloaded_stream(
+            PlaybackRequest {
+                url: format!("{base}/movie.mp4"),
+                headers: vec![],
+            },
+            common::identity(),
+            head(),
+        )
+        .await
+        .unwrap();
+        let reply = get(&stream.url(), "Range: bytes=0-\r\n");
+        assert!(reply.ends_with("\r\n\r\nabcdefghij"), "{reply}");
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].header("Range"), Some("bytes=0-"));
+        assert_eq!(requests[1].header("If-Range"), None);
+    }
+}

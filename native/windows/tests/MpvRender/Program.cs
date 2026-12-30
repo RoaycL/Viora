@@ -125,6 +125,7 @@ static async Task Check(string mode, string clip, bool enhanced)
     Console.WriteLine($"PASS requested={mode} actual={renderer.PathName} fallback={mode != renderer.PathName} " +
                       $"seeks=2 resizes=3 probes={frames.Length} readbacks={frames.Count(f => f.HasValue)}");
 
+    if (mode == "finish") await SubtitleTrackTest.Run(player, clip);
     if (mode == "direct" && enhanced)
     {
         // A retained DXGI reference makes ResizeBuffers fail on both paths.

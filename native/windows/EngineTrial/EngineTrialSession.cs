@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Text.Json.Nodes;
 using uniffi.viora_engine;
@@ -69,12 +70,30 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
     public MediaItem Item => item;
     public PlaybackInfo Info => info;
     public bool InfoCacheHit { get; init; }
+    private PreparedHead? _head;
+    public PreparedHead? Head { init => _head = value; }
     public long InfoReady { get; } = Environment.TickCount64;
     public MediaSource[] Sources => info.Sources;
     private readonly List<LocalStream> _relays = [];
     private volatile bool _closed;
 
     public void RequireOpen() => ObjectDisposedException.ThrowIf(_closed, this);
+
+    public async Task<string> VideoAddress(TrialPlayback playback)
+    {
+        RequireOpen();
+        var head = Interlocked.Exchange(ref _head, null);
+        if (head is not null && ReferenceEquals(playback.Session, this) &&
+            head.Match(playback, Environment.TickCount64) is { } prefix)
+        {
+            try { return Retain(await VioraEngineMethods.PreloadedStream(head.Request, identity, prefix)); }
+            catch (EngineException e)
+            {
+                AppLog.Write($"operation=preload stage=relay outcome=miss errorCode={e.GetType().Name}");
+            }
+        }
+        return await Address(playback.Url, playback.Headers);
+    }
 
     // Windows can't send token headers itself. Both the video and its external subtitles
     // keep their relays through a transcode and let go of them together on stop.
@@ -85,6 +104,11 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
                                || k.Equals("Accept-Language", StringComparison.OrdinalIgnoreCase))) return url;
         var relay = await VioraEngineMethods.LocalStream(
             new PlaybackRequest(url, headers.Select(h => new Header(h.Key, h.Value)).ToArray()), identity);
+        return Retain(relay);
+    }
+
+    private string Retain(LocalStream relay)
+    {
         lock (_relays)
         {
             if (!_closed)
@@ -102,6 +126,7 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
         lock (_relays)
         {
             _closed = true;
+            _head = null;
             // The last UniFFI handle drops LocalStream, which stops the listener.
             foreach (var relay in _relays) relay.Dispose();
             _relays.Clear();
@@ -421,10 +446,17 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>One playing episode's danmaku and the viewer's time shift; null when off or nothing fits.</summary>
     public async Task<(DanmakuTrack Track, long ShiftMs)?> Danmaku(TrialPlayback playback)
     {
-        if (!Settings.Danmaku.Enabled || DanmakuSources() is not { } config) return null;
+        if (!Settings.Danmaku.Enabled) return null;
         var target = VioraEngineMethods.DanmakuTarget(playback.ServerId, playback.Item);
-        if (await VioraEngineMethods.DanmakuResolve(_store, config, target) is not { } track) return null;
-        return (track, VioraEngineMethods.DanmakuChoice(_store, target.Key)?.ShiftMs ?? 0);
+        if (await MatchDanmaku(target) is not { Comments.Length: > 0 } track) return null;
+        return (track, DanmakuShiftOf(target));
+    }
+
+    public async Task<DanmakuTrack?> MatchDanmaku(DanmakuTarget target, bool ignoreChoice = false)
+    {
+        if (DanmakuSources() is not { } config) return null;
+        return ignoreChoice ? await VioraEngineMethods.DanmakuRematch(config, target)
+                            : await VioraEngineMethods.DanmakuResolve(_store, config, target);
     }
 
     // ---- Online subtitles (OpenSubtitles, 射手网) for what is playing. ----
@@ -1087,7 +1119,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         // A signed-in side can already serve results while the primary is offline.
         var account = await CardAccount(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var origin = _account;
-        var prepared = _playbackInfo.Take(account, selected.Item.Id, nextEpisode);
+        var prepared = _playbackInfo.Take(account, selected.Item.Id, nextEpisode, out var head);
         var cached = Options.Preload ? prepared : null;
         PlaybackInfo? info = null;
         if (cached is not null)
@@ -1099,7 +1131,11 @@ internal sealed partial class EngineTrialSession : IDisposable
         }
         info ??= await account.PlaybackInfo(selected.Item.Id, true);
         if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
-        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin) { InfoCacheHit = cached is not null };
+        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin)
+        {
+            InfoCacheHit = cached is not null,
+            Head = cached is not null ? head : null,
+        };
         CheckCurrent(session);
         return session;
     }
@@ -1138,10 +1174,13 @@ internal sealed partial class EngineTrialSession : IDisposable
         var request = ForPlayback(session.ServerId, await account.StreamRequest(source, info.PlaySessionId));
         var resume = atMs is { } at ? Math.Max(0, at) : ResumePosition(session.ServerId, item, source);
         var subtitles = new List<ServerSubtitle>();
-        foreach (var stream in source.Streams)
+        var tracks = source.Streams.Where(s => s.Kind == StreamKind.Subtitle && s.IsExternal && WindowsShowsSubtitle(s.Codec)).ToArray();
+        // Marshal the track list once, not once per external subtitle.
+        var files = tracks.Length == 0 ? [] : await account.SubtitleRequests(source with { Streams = tracks });
+        for (int i = 0; i < tracks.Length; i++)
         {
-            if (stream.Kind != StreamKind.Subtitle || !stream.IsExternal || !WindowsShowsSubtitle(stream.Codec)) continue;
-            if (await account.SubtitleRequest(source, stream) is not { } sub) continue;
+            if (files[i] is not { } sub) continue;
+            var stream = tracks[i];
             subtitles.Add(new ServerSubtitle(sub.Url, sub.Headers.ToDictionary(h => h.Name, h => h.Value), stream.Language,
                 stream.Title ?? stream.Language ?? $"外挂字幕 {stream.Index}", stream.IsDefault));
         }
