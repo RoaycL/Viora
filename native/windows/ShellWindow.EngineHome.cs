@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
 
 namespace Viora.WinUI;
 
@@ -513,7 +514,7 @@ internal sealed partial class ShellWindow
                 var list = new ListView { ItemsSource = session.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
                 try
                 {
-                    var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
+                    var dialog = PlayerUi.Dress(new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root });
                     if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
                 }
                 catch (Exception e) when (e.HResult == unchecked((int)0x80070490))

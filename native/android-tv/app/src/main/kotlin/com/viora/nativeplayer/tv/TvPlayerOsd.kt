@@ -489,8 +489,8 @@ internal class PlayMenus(private val stage: Stage) {
             isClickable = true
             if (side) {
                 if (touch) setPadding(20, 14, 20, 20) else setPadding(32, 36, 32, 28)
-                background = if (touch) Tv.round(0xF9101725.toInt(), 40f, 1, 0x26FFFFFF)
-                    else Tv.round(Tv.PANEL_DARK, 24f, 1, Tv.LINE)
+                // The TV menu has no panel behind it (user 2026-12-30): rows sit on the dimmed picture.
+                background = if (touch) Tv.round(0xF9101725.toInt(), 40f, 1, 0x26FFFFFF) else null
                 if (touch) addView(app.row {
                     addView(OsdIcon(app, Icon.ARROW_BACK, "返回", BUTTON, 40) { stage.back() }.forTouch())
                     addView(app.text(34, face = Tv.BOLD, value = title), linear(0, start = 12, weight = 1f))
@@ -498,7 +498,7 @@ internal class PlayMenus(private val stage: Stage) {
                 else addView(app.text(32, face = Tv.BOLD, value = title), linear(FILL, bottom = 12))
             } else {
                 setPadding(10, 10, 10, 10)
-                background = Tv.round(0xF016181F.toInt(), 16f, 1, 0x1FFFFFFF)
+                background = null
                 if (title.isNotEmpty()) addView(app.text(18, Tv.TEXT3, value = title), linear(FILL, start = 12, top = 8, end = 12, bottom = 6))
             }
             addView(LimitedScroll(app, if (side) 880 else 900).apply { if (!side) setPadding(0, 0, 0, 0); addView(list) }, linear(FILL))
@@ -557,7 +557,8 @@ internal class PlayMenus(private val stage: Stage) {
         }
         // Stage restores the original row before onClosed. Apply the TV choice, then rebuild
         // its parent synchronously while that row still owns focus. Back has no choice to apply.
-        stage.open(sheet, at, if (side && depth == 0) 0x6607080B else 0, onClosed = {
+        // Without a panel the words need the picture darkened, whichever way the menu opened.
+        stage.open(sheet, at, if (depth == 0 && !touch) 0x8C07080B.toInt() else if (side && depth == 0) 0x6607080B else 0, onClosed = {
             picked?.invoke()
             refreshParent?.invoke()
         }) { list.getChildAt(start.coerceIn(0, (list.childCount - 1).coerceAtLeast(0))) }
@@ -570,7 +571,7 @@ internal class PlayMenus(private val stage: Stage) {
         return r
     }
 
-    private class Row(context: Context, item: PlayItem, big: Boolean, touch: Boolean) : FocusBox(context, if (big) 14f else 10f, zoom = if (big) 1.02f else 1f, ring = false) {
+    private class Row(context: Context, item: PlayItem, big: Boolean, touch: Boolean) : FocusBox(context, if (touch) 14f else 0f, zoom = if (big) 1.02f else 1f, ring = false) {
         init {
             glows = false
             contentDescription = listOfNotNull(item.label, item.detail).joinToString("，")
@@ -588,9 +589,11 @@ internal class PlayMenus(private val stage: Stage) {
                 more?.let { addView(it) }
             }, FILL, FILL)
             paint = { focused ->
+                // No panel behind TV menus: a soft shadow keeps the words readable on a bright picture.
+                if (!touch) listOfNotNull(name, detail).forEach { it.setShadowLayer(if (focused && big) 0f else 6f, 0f, 1f, 0xCC000000.toInt()) }
                 background = if (touch) RippleDrawable(ColorStateList.valueOf(0x339FAEFF),
                     Tv.round(if (focused) Tv.WHITE else 0, 20f), Tv.round(Tv.WHITE, 20f))
-                    else Tv.round(if (big) (if (focused) Tv.WHITE else 0x0DFFFFFF) else if (focused) 0x1FFFFFFF else 0, radius)
+                    else Tv.round(if (big) (if (focused) Tv.WHITE else 0) else if (focused) 0x1FFFFFFF else 0, radius)
                 if (big) {
                     val ink = if (focused) Tv.INK else Tv.WHITE
                     name.setTextColor(ink)
