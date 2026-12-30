@@ -32,7 +32,7 @@ jobs:
           object Make(string type, params object?[] args) => Activator.CreateInstance(Api(type), args)!;
           Console.WriteLine("Built-in source enabled: " + Call("DanmakuBuiltinAvailable"));
           var config = Make("DanmakuConfig", Array.Empty<string>(), true, Enum.Parse(Api("DanmakuConvert"), "None"), Enum.Parse(Api("DanmakuColorMode"), "All"), "", "", 1000);
-          async Task Check(string op, params object?[] args)
+          async Task<object?> Check(string op, params object?[] args)
           {
               try
               {
@@ -41,18 +41,36 @@ jobs:
                   var result = task.GetType().GetProperty("Result")!.GetValue(task);
                   var count = result is Array list ? list.Length : result is null ? 0 : ((Array)result.GetType().GetProperty("Comments")!.GetValue(result)!).Length;
                   Console.WriteLine($"{op}: result count={count}");
+                  return result;
               }
               catch(Exception e)
               {
                   var error = e.GetBaseException();
                   var status = Regex.Match(error.Message, @"HTTP \d{3}").Value;
                   var stage = new[]{"match", "search", "comment", "bangumi"}.FirstOrDefault(s=>error.Message.Contains("/"+s));
-                  Console.WriteLine($"{op}: error={error.GetType().Name} stage={stage} {status}");
+                  var category = Regex.Replace(error.Message, @"[a-zA-Z0-9_+=./:@%-]{8,}", "[omitted]");
+                  category = Regex.Replace(category, @"[^一-鿿，。：、？！]", "");
+                  Console.WriteLine($"{op}: error={error.GetType().Name} stage={stage} {status} {category[..Math.Min(90,category.Length)]}");
+                  return null;
               }
           }
-          await Check("DanmakuRematch", config, Make("DanmakuTarget", "Dracula", "fixture/film", null, null, true));
-          await Check("DanmakuSearch", config, "葬送的芙莉莲", 1, false);
-          await Check("DanmakuRematch", config, Make("DanmakuTarget", "葬送的芙莉莲", "fixture/series", 1, 1, false));
+          object? Read(object item, string property) => item.GetType().GetProperty(property)!.GetValue(item);
+          string title = "葬送的芙莉莲";
+          if (await Check("DanmakuSearch", config, title, 1, false) is Array anime)
+          {
+              foreach(var a in anime)
+              {
+                  Console.WriteLine("Candidate " + Regex.Replace(Read(a, "Title")!.ToString()!, @"[^一-鿿()0-9 ]", ""));
+                  if (await Check("DanmakuEpisodes",a) is Array eps && eps.Length > 0)
+                  {
+                      object ep = eps.GetValue(0)!;
+                      Console.WriteLine($"First episode number={Read(ep, "Number")}");
+                      await Check("DanmakuLoad",config, Read(a,"Server"), Read(ep, "EpisodeId"), "test");
+                      break;
+                  }
+              }
+          }
+          await Check("DanmakuRematch", config, Make("DanmakuTarget", title, "fixture/series", 1, 1, false));
           '@ | Set-Content -Encoding utf8 Check/Program.cs
           $env:PATH = "$PWD/trial;$env:PATH"
           dotnet run --project Check
