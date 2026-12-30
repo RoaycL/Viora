@@ -302,7 +302,7 @@ internal sealed partial class EngineTrialSession
         return Read();
     }
 
-    private ServerAccount? AccountOf(string server) => server == ServerId ? Account : _others.TryGetValue(server, out var side) ? side.Account : null;
+    private ServerAccount? AccountOf(string server) => server == ServerId ? _account : _others.TryGetValue(server, out var side) ? side.Account : null;
 
     public async Task<MediaItem[]> EpisodesOf(ServerItem series)
     {

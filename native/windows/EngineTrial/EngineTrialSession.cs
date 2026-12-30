@@ -838,13 +838,16 @@ internal sealed partial class EngineTrialSession : IDisposable
                 lock (_refreshing)
                     if (_refreshing.GetValueOrDefault(key) != request || !ReferenceEquals(account, AccountOf(id)))
                         return new IndexSync(full, 0, false);
+                // Removal can dispose the login between the identity check and
+                // cloning its Rust handle. Only a failed acquisition is stale.
+                ServerAccount retained;
+                try { retained = account.CallWithPointer(pointer => new ServerAccount(pointer)); }
+                catch (ObjectDisposedException) { return new IndexSync(full, 0, false); }
+                using var owner = retained;
                 started = true;
                 AppLog.Syncing(true);
                 // UniFFI polls the Rust future on its caller's context, including
-                // the synchronous SQLite commit. Move the call itself, not just
-                // its continuation. Keep the account alive across dispatch even
-                // if the user removes the server before the worker starts.
-                using var owner = account.CallWithPointer(pointer => new ServerAccount(pointer));
+                // the SQLite commit. Move the initial call off the UI thread too.
                 var result = await Task.Run(() =>
                 {
                     // A later manual rebuild may reach the pool first. Serialize

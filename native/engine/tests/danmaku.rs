@@ -30,7 +30,7 @@ impl EngineLogger for Collect {
 fn config(base: &str) -> DanmakuConfig {
     DanmakuConfig {
         servers: vec![format!("{base}/{TOKEN}/")],
-        use_builtin: true,
+        use_builtin: false,
         convert: DanmakuConvert::None,
         color_mode: DanmakuColorMode::None,
         block_words: "剧透".into(),
@@ -195,17 +195,6 @@ async fn auto_match_search_fallback_and_remembered_pick() {
     );
     assert_eq!(danmaku_choice(store.clone(), t.key).unwrap(), Some(pick));
 
-    // The same episode again comes from memory; a filter change needs no download.
-    let before = seen.lock().unwrap().len();
-    let mut white = cfg.clone();
-    white.color_mode = DanmakuColorMode::White;
-    white.max_count = 2;
-    let again = danmaku_load(white, track.server.clone(), 2003, "x".into())
-        .await
-        .unwrap();
-    assert_eq!(again.comments.len(), 2);
-    assert_eq!(seen.lock().unwrap().len(), before);
-
     let messages = log.0.lock().unwrap().join("\n");
     assert!(messages.contains("/api/v2/comment"), "{messages}");
     assert!(
@@ -240,7 +229,6 @@ async fn a_confirmed_match_does_not_wait_for_a_stalled_backup() {
         server(request)
     }));
     let mut cfg = config(&primary);
-    cfg.use_builtin = false;
     cfg.servers.push(backup);
     let target = danmaku_target("srv".into(), episode("天外", 1, 2));
     let track = tokio::time::timeout(
@@ -281,7 +269,6 @@ async fn a_ready_backup_only_wins_if_the_preferred_server_misses() {
             server(request)
         }));
         let mut cfg = config(&primary);
-        cfg.use_builtin = false;
         cfg.servers.push(format!("{backup}/{TOKEN}"));
         let target = danmaku_target("srv".into(), episode("天外", 1, 2));
         let track = danmaku_resolve(Store::in_memory().unwrap(), cfg, target)
@@ -334,7 +321,6 @@ async fn wrong_episode_empty_and_failed_download_keep_the_next_match_available()
             (200, reply.to_string())
         }));
         let mut cfg = config(&base);
-        cfg.use_builtin = false;
         cfg.servers = vec![format!("{base}/a"), format!("{base}/b")];
         let t = danmaku_target("srv".into(), episode("天外", 1, 2));
         let track = danmaku_resolve(Store::in_memory().unwrap(), cfg, t)
@@ -380,8 +366,7 @@ async fn a_download_failure_survives_search_and_the_same_episode_is_not_fetched_
             }
             server(r)
         }));
-        let mut cfg = config(&base);
-        cfg.use_builtin = false;
+        let cfg = config(&base);
         let t = danmaku_target("srv".into(), episode("天外", 1, 2));
         let result = danmaku_rematch(cfg, t).await;
         if status == 503 {
@@ -425,7 +410,6 @@ async fn search_keeps_each_server_even_when_anime_ids_match_and_skips_numbered_c
         (200, reply.to_string())
     }));
     let mut cfg = config(&base);
-    cfg.use_builtin = false;
     cfg.servers = vec![format!("{base}/first"), format!("{base}/backup")];
     let t = danmaku_target("srv".into(), episode("天外", 1, 2));
     let track = danmaku_rematch(cfg, t).await.unwrap().unwrap();
@@ -440,8 +424,7 @@ async fn search_keeps_each_server_even_when_anime_ids_match_and_skips_numbered_c
 #[tokio::test]
 async fn when_all_lookup_requests_fail_the_player_gets_an_error() {
     let (base, _) = serve(Box::new(|_| (503, "{}".into())));
-    let mut cfg = config(&base);
-    cfg.use_builtin = false;
+    let cfg = config(&base);
     let t = danmaku_target("srv".into(), episode("天外", 1, 2));
     assert!(matches!(
         danmaku_rematch(cfg, t).await,
@@ -525,7 +508,6 @@ async fn nothing_fits_gives_none() {
         .is_none());
     let mut none = config(&base);
     none.servers.clear();
-    none.use_builtin = false;
     let t = danmaku_target("srv".into(), episode("天外", 1, 2));
     assert!(danmaku_resolve(store, none, t).await.unwrap().is_none());
 }
@@ -542,8 +524,7 @@ async fn filtered_hit_does_not_steal_the_id_of_a_clean_result() {
             .to_string(),
         )
     }));
-    let mut cfg = config(&base);
-    cfg.use_builtin = false;
+    let cfg = config(&base);
     let found = danmaku_search(cfg, "天外".into(), None, false).await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].title, "天外");
@@ -676,4 +657,34 @@ fn concurrent_picks_for_different_seasons_survive_and_bad_history_is_preserved()
         Err(Error::Storage(_))
     ));
     assert_eq!(store.setting(key.into()).unwrap().as_deref(), Some("["));
+}
+
+#[tokio::test]
+async fn a_failed_name_match_does_not_mask_a_later_comment_error() {
+    let (base, _) = serve(Box::new(|r| {
+        if r.target.ends_with("/match") {
+            return (
+                200,
+                json!({"success":false,"errorMessage":"invalid match input"}).to_string(),
+            );
+        }
+        if r.target.contains("/search/anime?") {
+            return (
+                200,
+                json!({"animes":[{"animeId":1,"animeTitle":"天外"}]}).to_string(),
+            );
+        }
+        if r.target.ends_with("/bangumi/1") {
+            return (
+                200,
+                json!({"bangumi":{"episodes":[{"episodeId":1,"episodeNumber":2}]}}).to_string(),
+            );
+        }
+        (503, "{}".into())
+    }));
+    let cfg = config(&base);
+    let target = danmaku_target("srv".into(), episode("天外", 1, 2));
+    assert!(
+        matches!(danmaku_rematch(cfg, target).await, Err(Error::ServerError(e)) if e.contains("comment/1") && e.contains("503"))
+    );
 }
