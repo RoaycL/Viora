@@ -55,6 +55,9 @@ static async Task Serve(HttpListener http, CancellationToken shutdown, Func<Http
     }
 }
 
+await DanmakuTest.Run(Check);
+await SubtitleTranslationTest.Run(Check);
+SubtitleSessionTest.Run(Check);
 await PreloadTest.Offline(Check);
 if (args is ["--preload-offline"]) return;
 
@@ -511,6 +514,18 @@ try
         Check(playback.Subtitles is [{ IsDefault: true, Language: "chi" } sub] && sub.Url.Contains("/Subtitles/2/"),
             "the server's SRT subtitle comes along, ASS is left to the online search");
         Check(await info.Address(playback.Subtitles![0].Url, playback.Subtitles[0].Headers) == playback.Subtitles[0].Url, "a subtitle with its token in the URL is not relayed");
+        var supplied = playback.Source.Streams.Single(track => track.Index == 2);
+        var video = supplied with { Kind = StreamKind.Video, Width = 3840, Range = VideoRange.Hdr10, Codec = "hevc" };
+        var previousSource = playback.Source with { Streams = [video] };
+        var sdrSource = previousSource with { Id = "preferred-by-server", Streams = [video with { Range = VideoRange.Sdr }] };
+        var matching = previousSource with { Id = "same-quality" };
+        Check(PlayerRules.EpisodeSourceId(previousSource, [sdrSource, matching]) == matching.Id &&
+            PlayerRules.EpisodeSourceId(previousSource, [sdrSource, playback.Source]) is null,
+            "preload and next episode agree on the previous dynamic range or use the server default");
+        var mixed = await info.Account.SubtitleRequests(playback.Source with { Streams =
+            [supplied, supplied with { Kind = StreamKind.Audio }, supplied with { IsExternal = false }, supplied with { Index = 51 }] });
+        Check(mixed is [not null, null, null, not null] && mixed[0]!.Url.Contains("/Subtitles/2/") &&
+            mixed[3]!.Url.Contains("/Subtitles/51/"), "missing and non-subtitle records cannot shift the subtitle URLs");
         Check(vault.Get("pw." + trial.ServerId) == "secret-pw", "password in the vault");
         var (detailTitle, detailLines) = await trial.Detail(items[0]);
         Check(detailTitle == "Movie (2020)" && detailLines.Count >= 1 && detailLines[0].StartsWith("2020"), "detail shows the server's facts");

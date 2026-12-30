@@ -709,12 +709,15 @@ internal fun EngineBrowser.playableDownload(id: String, dir: java.io.File): Down
 internal suspend fun EngineBrowser.danmakuFind(target: DanmakuTarget, keyword: String): List<DanmakuAnime> =
     danmakuConfig()?.let { uniffi.viora_engine.danmakuSearch(it, keyword, target.season, target.movie) }.orEmpty()
 
-/** Loads a hand-picked episode and remembers the pick: the season's other episodes follow it. */
-internal suspend fun EngineBrowser.danmakuPick(target: DanmakuTarget, anime: DanmakuAnime, episode: DanmakuEpisode, index: Int): DanmakuTrack {
+internal suspend fun EngineBrowser.danmakuPick(anime: DanmakuAnime, episode: DanmakuEpisode): DanmakuTrack {
     val config = danmakuConfig() ?: throw FormException("还没有配置弹幕服务器")
-    val offset = target.episode?.let { (episode.number ?: (index + 1)) - it } ?: 0
-    uniffi.viora_engine.danmakuSetChoice(store, target.key, DanmakuChoice(anime.server, anime.animeId, anime.title, offset, danmakuShift(target)))
     return uniffi.viora_engine.danmakuLoad(config, anime.server, episode.episodeId, "${anime.title} · ${episode.title}")
+}
+
+/** Commit only once the player has accepted a nonempty track for the current request. */
+internal fun EngineBrowser.rememberDanmakuPick(target: DanmakuTarget, anime: DanmakuAnime, episode: DanmakuEpisode, index: Int, shiftMs: Long) {
+    val offset = target.episode?.let { (episode.number ?: (index + 1)) - it } ?: 0
+    uniffi.viora_engine.danmakuSetChoice(store, target.key, DanmakuChoice(anime.server, anime.animeId, anime.title, offset, shiftMs))
 }
 
 internal fun EngineBrowser.danmakuShift(target: DanmakuTarget): Long = uniffi.viora_engine.danmakuChoice(store, target.key)?.shiftMs ?: 0L

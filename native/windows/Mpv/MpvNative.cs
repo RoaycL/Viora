@@ -15,7 +15,7 @@ internal static unsafe partial class MpvNative
 
     public const int FormatNone = 0, FormatString = 1, FormatFlag = 3, FormatInt64 = 4, FormatDouble = 5;
 
-    public const int EventNone = 0, EventShutdown = 1, EventLogMessage = 2, EventStartFile = 6, EventEndFile = 7,
+    public const int EventNone = 0, EventShutdown = 1, EventLogMessage = 2, EventCommandReply = 5, EventStartFile = 6, EventEndFile = 7,
         EventFileLoaded = 8, EventVideoReconfig = 17, EventSeek = 20, EventPlaybackRestart = 21, EventPropertyChange = 22;
 
     public const int EndFileEof = 0, EndFileStop = 2, EndFileQuit = 3, EndFileError = 4, EndFileRedirect = 5;
@@ -101,6 +101,8 @@ internal static unsafe partial class MpvNative
     public static partial IntPtr GetPropertyString(IntPtr ctx, string name);
     [LibraryImport(Lib, EntryPoint = "mpv_observe_property", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int ObserveProperty(IntPtr ctx, ulong replyUserdata, string name, int format);
+    [LibraryImport(Lib, EntryPoint = "mpv_unobserve_property")]
+    public static partial int UnobserveProperty(IntPtr ctx, ulong replyUserdata);
     [LibraryImport(Lib, EntryPoint = "mpv_command")] public static partial int Command(IntPtr ctx, IntPtr* args);
     [LibraryImport(Lib, EntryPoint = "mpv_command_async")] public static partial int CommandAsync(IntPtr ctx, ulong replyUserdata, IntPtr* args);
     [LibraryImport(Lib, EntryPoint = "mpv_request_log_messages", StringMarshalling = StringMarshalling.Utf8)]

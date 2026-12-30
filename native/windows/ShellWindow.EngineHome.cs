@@ -471,7 +471,7 @@ internal sealed partial class ShellWindow
 
     // Resolution may take seconds. Neither the current login nor its player is
     // touched until the caller explicitly adopts the returned stream.
-    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false, DownloadEntry? requested = null)
+    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false, DownloadEntry? requested = null, MediaSource? previous = null)
     {
         var started = Environment.TickCount64;
         if (_exiting) return null;
@@ -526,9 +526,10 @@ internal sealed partial class ShellWindow
                 if (Cancelled() || !origin.IsLoaded || !ReferenceEquals(origin.XamlRoot, root) || list.SelectedIndex < 0) return null;
                 sourceId = session.Sources[list.SelectedIndex].Id;
             }
+            if (nextEpisode) sourceId ??= PlayerRules.EpisodeSourceId(previous, session.Sources);
             var playback = await engine.Open(session, sourceId, atMs);
             if (Cancelled()) return null;
-            var url = new Uri(await session.Address(playback.Url, playback.Headers));
+            var url = new Uri(await session.VideoAddress(playback));
             var subtitles = new List<Uri>();
             foreach (var sub in playback.Subtitles ?? [])
             {
@@ -582,9 +583,8 @@ internal sealed partial class ShellWindow
                 Listed = ListedSources,
                 PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
                 PrepareEpisode = episode => engine.AllowsPlayback(playback)
-                    ? PrepareStream(new ServerItem(server, episode), nextEpisode: true) : Task.FromResult<ServerStream?>(null),
+                    ? PrepareStream(new ServerItem(server, episode), nextEpisode: true, previous: source) : Task.FromResult<ServerStream?>(null),
                 Picture = episode => EngineImages.File(server, episode, HomePosterWidth),
-                Danmaku = () => engine.Danmaku(playback),
                 Segments = duration => engine.Segments(playback, duration),
                 Subtitles = language => OnlineSubtitlesFor(playback, language),
                 Previews = () => engine.PreviewsOf(playback),

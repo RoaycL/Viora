@@ -215,8 +215,7 @@ internal sealed partial class MpvPlayerPage
     }
 
     // A pick reaches mpv a moment later; the menu that stays open shows it at once.
-    private long? _audioPick, _subtitlePick;
-    private bool _subtitlePicked;
+    private long? _audioPick;
 
     /// <summary>The 音轨 panel: tracks as cards, then 音画同步 as a stepper.</summary>
     private void AudioPanel(PlayerControlPanel p)
@@ -231,7 +230,7 @@ internal sealed partial class MpvPlayerPage
             if (!string.IsNullOrWhiteSpace(t.Title) && !string.IsNullOrWhiteSpace(t.Language) && t.Language != "und") meta.Add(t.Language!);
             if (t.Channels is > 0 and var ch) meta.Add(ch switch { 1 => "单声道", 2 => "立体声", 6 => "5.1", 8 => "7.1", _ => $"{ch} 声道" });
             if (t.External) meta.Add("外挂");
-            p.Choice(TrackName(t), string.Join(" · ", meta), t.Codec?.ToUpperInvariant(), t.Id == now, () => { PickAudio(t.Id); p.Refresh(); });
+            p.Choice(TrackName(t), string.Join(" · ", meta), t.Codec?.ToUpperInvariant(), t.Id == now, () => { PickAudio(t); p.Refresh(); });
         }
         p.Divider();
         var spec = AdjustSpec.AudioDelay;
@@ -245,10 +244,12 @@ internal sealed partial class MpvPlayerPage
         p.Stepper("音画同步", PlayerRules.AudioDelay(_prefs.AudioDelayMs / 1000.0), way => Delay(_prefs.AudioDelayMs / 1000.0 + way * spec.Fine), () => Delay(0));
     }
 
-    private void PickAudio(long id)
+    private bool PickAudio(MpvTrack track)
     {
-        _audioPick = id;
-        _mpv?.SelectAudio(id);
+        if (_mpv?.SelectAudio(track.Id) != true) { Toast("切换音轨失败"); return false; }
+        _audioPick = track.Id;
+        _subtitles.RememberAudio(track);
+        return true;
     }
 
     private void CycleAudio()
@@ -256,8 +257,7 @@ internal sealed partial class MpvPlayerPage
         var tracks = _mpv?.Tracks().Where(t => t.Type == "audio").ToList() ?? [];
         if (tracks.Count == 0) return;
         var next = tracks[(tracks.FindIndex(t => t.Selected) + 1) % tracks.Count];
-        PickAudio(next.Id);
-        Toast("音轨：" + next.Label);
+        if (PickAudio(next)) Toast("音轨：" + next.Label);
     }
 
     // ---- 字幕 ----
@@ -271,31 +271,48 @@ internal sealed partial class MpvPlayerPage
         _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), RectOf(_subtitleButton.View), keyboard, width: 500);
     }
 
-    private double _subtitleDelay;
+    private double _subtitleDelay, _secondDelay;
 
     private void SubtitlePanel(PlayerControlPanel p)
     {
         var tracks = _mpv?.Tracks().Where(t => t.Type == "sub").ToList() ?? [];
-        var second = _mpv?.SecondSubtitle;
-        var now = _subtitlePicked && (_subtitlePick is null || tracks.Any(t => t.Id == _subtitlePick))
-            ? _subtitlePick : tracks.FirstOrDefault(t => t.Selected && t.Id != second)?.Id;
+        var (now, second) = _mpv?.Subtitles ?? default;
         void Then(Action change) { change(); p.Refresh(); }
 
         var current = tracks.FirstOrDefault(t => t.Id == now);
-        p.Header("字幕", tracks.Count == 0 ? "这个视频没有字幕" : $"{tracks.Count} 条字幕 · {(current is null ? "当前关闭" : "正在显示 " + TrackName(current))}",
+        p.Header("字幕", tracks.Count == 0 ? "这个视频没有字幕" : $"{tracks.Count} 条字幕 · {(current is null ? "主字幕已关闭" : "主字幕 " + TrackName(current))}",
             _context is null ? null : "在线搜索", PlayerIcons.TravelExplore, at => _menu.OpenBeside(at, "在线搜索字幕", () =>
             [
                 new("中文字幕", PlayerIcons.Translate, () => _ = SearchSubtitles(SubtitleLanguage.Chinese, "中文")) { ClosesAll = true },
                 new("英文字幕", PlayerIcons.Translate, () => _ = SearchSubtitles(SubtitleLanguage.English, "英文")) { ClosesAll = true },
             ]));
-        p.Choice("关闭字幕", "不显示字幕", null, now is null, () => Then(() => PickSubtitle(null)));
+        p.Choice("关闭全部字幕", "同时关闭主字幕和副字幕", null, now is null && second is null, () => Then(() => PickSubtitle(null)));
+        if (second is not null && TranslationText is null)
+            p.Choice("仅显示副字幕", "关闭主字幕，保留副字幕", null, now is null, () => Then(() => PickSubtitle(null, keepSecond: true)));
         foreach (var t in tracks)
-            p.Choice(TrackName(t), TrackMeta(t), CodecTag(t.Codec), t.Id == now, () => Then(() => PickSubtitle(t.Id)));
+            p.Choice(TrackName(t), (t.Id == second ? "副字幕 · " : "") + TrackMeta(t), CodecTag(t.Codec), t.Id == now, () => Then(() => PickSubtitle(t.Id)));
 
+        p.Divider();
+        p.Link("副字幕", TranslationText is not null ? "AI 翻译" : tracks.FirstOrDefault(t => t.Id == second) is { } s2 ? TrackName(s2) : "关",
+            at => _menu.OpenBeside(at, "副字幕 · 仅支持与主字幕不同的文字轨道", () =>
+            [
+                PlayerMenuItem.Option("关闭副字幕", second is null && TranslationText is null, () => PickSubtitle(null, true)),
+                .. tracks.Where(t => t.IsText && t.Id != now).Select(t => PlayerMenuItem.Option(TrackName(t), t.Id == second && TranslationText is null, () => PickSubtitle(t.Id, true))),
+            ]));
+        p.Link("导入字幕文件", "本机", at => _menu.OpenBeside(at, "选择本机字幕", () =>
+        [
+            new("设为主字幕", PlayerIcons.Subtitles, () => _ = ImportLocalSubtitle(false)) { ClosesAll = true },
+            new("设为副字幕", PlayerIcons.SubtitlesOutlined, () => _ = ImportLocalSubtitle(true)) { ClosesAll = true },
+        ]));
+        TranslationMenu(p);
         p.Divider();
         PlayerControlPanel.Segment[] Values((double, string)[] options, double value, Action<double> write, Func<string, string>? text = null) =>
             options.Select(o => new PlayerControlPanel.Segment(text?.Invoke(o.Item2) ?? o.Item2, o.Item1 == value, () => Then(() => write(o.Item1)))).ToArray();
-        p.Segments("大小", Values(PlayerPreferences.SubtitleScales, _prefs.SubtitleScale, v => { _prefs.SubtitleScale = v; StyleSubtitles(); }));
+        p.Segments("主字幕大小", Values(PlayerPreferences.SubtitleScales, _prefs.SubtitleScale, v => { _prefs.SubtitleScale = v; StyleSubtitles(); }));
+        p.Segments("副字幕大小", Values(PlayerPreferences.SubtitleScales, _prefs.SecondSubtitleScale, v => { _prefs.SecondSubtitleScale = v; StyleSubtitles(); }));
+        p.Slider("双语间距", 0, 8, 0.5, _prefs.SubtitleGap, v => v == 0 ? "默认" : $"{v:0.#}%",
+            v => { _subtitleGap = v; PlaceSubtitles(); },
+            v => { _prefs.SubtitleGap = _subtitleGap = v; PlaceSubtitles(); });
         var look = _prefs.SubtitleLook;
         void Use(SubtitleLook next) => Then(() => { _prefs.SubtitleLook = next; StyleSubtitles(); });
         p.Swatches("颜色", SubtitleLook.Colors.Select(o => (o.Item1, o.Item2, o.Item1 == look.Color, (Action)(() => Use(look with { Color = o.Item1 })))).ToList());
@@ -310,30 +327,17 @@ internal sealed partial class MpvPlayerPage
             if (!(_context is { } c && PlayerRules.Range(c.Source) != "SDR")) Toast("HDR 字幕亮度只在播放 HDR / 杜比视界片源时生效");
         }, label => label.Replace("（原样）", "")));
         p.Slider("位置", 0, 60, 1, Math.Clamp(100 - _prefs.SubtitlePosition, 0, 60), v => v == 0 ? "默认" : $"上移 {Math.Round(v)}%",
-            v => { _liftPreview = 100 - (int)Math.Round(v); PlaceSubtitles(); },
+            v => { _subtitlePosition = 100 - (int)Math.Round(v); PlaceSubtitles(); },
             v =>
             {
-                _prefs.SubtitlePosition = 100 - (int)Math.Round(v);
-                _liftPreview = null;
+                _prefs.SubtitlePosition = _subtitlePosition = 100 - (int)Math.Round(v);
                 PlaceSubtitles();
             });
-        p.Stepper("延迟", PlayerRules.Shift(_subtitleDelay, "推后", "提前"),
-            way => Then(() => SetSubtitleDelay(Math.Clamp(_subtitleDelay + way * 0.1, -10, 10))), () => Then(() => SetSubtitleDelay(0)));
-        if (tracks.Count(t => t.IsText) > 1 || tracks.Count > 1)
-        {
-            p.Divider();
-            p.Link("第二字幕（双语）", tracks.FirstOrDefault(t => t.Id == second) is { } s2 ? TrackName(s2) : "关", at => _menu.OpenBeside(at,
-                "第二字幕：显示在主字幕下方，只支持文字字幕", () =>
-                {
-                    var on = _mpv?.SecondSubtitle;
-                    void Pick(long? id) { if (_mpv is { } mpv) { mpv.SecondSubtitle = id; PlaceSubtitles(); } }
-                    return
-                    [
-                        PlayerMenuItem.Option("关闭", on is null, () => Pick(null)),
-                        .. tracks.Where(t => t.IsText && t.Id != now).Select(t => PlayerMenuItem.Option(TrackName(t), t.Id == on, () => Pick(t.Id))),
-                    ];
-                }));
-        }
+        p.Stepper("主字幕延迟", PlayerRules.Shift(_subtitleDelay, "推后", "提前"),
+            way => Then(() => SetSubtitleDelay(_subtitleDelay + way * 0.1)), () => Then(() => SetSubtitleDelay(0)));
+        if (TranslationText is null)
+            p.Stepper("副字幕延迟", PlayerRules.Shift(_secondDelay, "推后", "提前"),
+                way => Then(() => SetSubtitleDelay(_secondDelay + way * 0.1, true)), () => Then(() => SetSubtitleDelay(0, true)));
     }
 
     private static string TrackName(MpvTrack t) =>
@@ -363,41 +367,67 @@ internal sealed partial class MpvPlayerPage
         var other => other.ToUpperInvariant(),
     };
 
-    private void PickSubtitle(long? id)
+    private bool PickSubtitle(long? id, bool secondary = false, bool keepSecond = false)
     {
-        (_subtitlePick, _subtitlePicked) = (id, true);
-        if (id is not null && _mpv?.SecondSubtitle == id) _mpv.SecondSubtitle = null;
-        _subtitleChosen = true;
-        _mpv?.SelectSubtitle(id);
+        if (_closed || !_loaded || _mpv is not { } mpv) return false;
+        _subtitleRequest++;
+        var tracks = mpv.Tracks().Where(t => t.Type == "sub").ToList();
+        var target = tracks.FirstOrDefault(t => t.Id == id);
+        if (id is not null && target is null) { Toast("这条字幕已不可用，请重新选择"); return false; }
+        var current = mpv.Subtitles;
+        if (secondary && target is not null)
+        {
+            if (!target.IsText) { Toast("图形字幕不能作为副字幕"); return false; }
+            if (current.Main == id) { Toast("副字幕不能和主字幕相同"); return false; }
+        }
+        var next = keepSecond ? current with { Main = null }
+            : secondary ? current with { Second = id }
+            : new SubtitlePair(id, id is null || id == current.Second ? null : current.Second);
+        if (!next.Apply(() => mpv.Subtitles, mpv.Set))
+        {
+            Toast("播放器未能切换字幕，请重新选择");
+            return false;
+        }
+        StopTranslation();
+        _subtitles.Remember(tracks.FirstOrDefault(t => t.Id == next.Main), tracks.FirstOrDefault(t => t.Id == next.Second));
         PlaceSubtitles();
+        return true;
     }
 
     private void CycleSubtitle()
     {
         var tracks = _mpv?.Tracks().Where(t => t.Type == "sub").ToList() ?? [];
-        var at = tracks.FindIndex(t => t.Selected && t.Id != _mpv?.SecondSubtitle) + 1;
+        var main = _mpv?.Subtitles.Main;
+        var at = tracks.FindIndex(t => t.Id == main) + 1;
         var next = at < tracks.Count ? tracks[at] : null;
-        PickSubtitle(next?.Id);
-        Toast("字幕：" + (next?.Label ?? "关闭"));
+        if (PickSubtitle(next?.Id)) Toast("字幕：" + (next?.Label ?? "关闭"));
     }
 
-    private void SetSubtitleDelay(double seconds)
+    private bool SetSubtitleDelay(double seconds, bool secondary = false)
     {
-        _subtitleDelay = Math.Round(seconds, 2);
-        _mpv?.Set("sub-delay", Number(_subtitleDelay));
+        var value = Math.Round(Math.Clamp(seconds, -10, 10), 2);
+        if (_mpv?.Set(secondary ? "secondary-sub-delay" : "sub-delay", Number(value)) != true)
+        {
+            Toast("播放器未能调整字幕延迟");
+            return false;
+        }
+        if (secondary) _secondDelay = value;
+        else _subtitleDelay = value;
+        return true;
     }
 
     private void ShiftSubtitle(double by)
     {
-        SetSubtitleDelay(_subtitleDelay + by);
-        Toast("字幕延迟：" + PlayerRules.Shift(_subtitleDelay, "推后", "提前"));
+        if (SetSubtitleDelay(_subtitleDelay + by))
+            Toast("字幕延迟：" + PlayerRules.Shift(_subtitleDelay, "推后", "提前"));
     }
 
-    /// <summary>The server's plugins, OpenSubtitles and 射手网: the results open as a menu; the one picked is added and shown at once.</summary>
+    /// <summary>Only the latest search or manual selection may update the active file.</summary>
     private async Task SearchSubtitles(SubtitleLanguage language, string name)
     {
-        if (_context is not { } context) return;
-        bool Same() => !_closed && ReferenceEquals(_context, context);
+        if (!_loaded || _context is not { } context) return;
+        var request = ++_subtitleRequest;
+        bool Same() => !_closed && _loaded && request == _subtitleRequest && ReferenceEquals(_context, context);
         Toast($"正在搜索{name}字幕…", 30);
         try
         {
@@ -411,41 +441,104 @@ internal sealed partial class MpvPlayerPage
             }
             Toast(found.Errors.Count > 0 ? string.Join("；", found.Errors) : $"找到 {found.Labels.Count} 条{name}字幕");
             OpenMenu($"{name}字幕 · {found.Labels.Count} 个结果",
-                () => found.Labels.Select((label, i) => new PlayerMenuItem(label, PlayerIcons.ClosedCaptionOutlined, () => _ = Use(found, i))).ToList(),
+                () => found.Labels.Select((label, i) => PlayerMenuItem.Sub(label, PlayerIcons.ClosedCaptionOutlined, "将字幕添加到", () =>
+                [
+                    new("设为主字幕", PlayerIcons.Subtitles, () => _ = Use(found, i, false)) { ClosesAll = true },
+                    new("设为副字幕", PlayerIcons.SubtitlesOutlined, () => _ = Use(found, i, true)) { ClosesAll = true },
+                ])).ToList(),
                 RectOf(_subtitleButton.View));
         }
         catch (Exception e) when (e is not OutOfMemoryException) { if (Same()) Toast("搜索字幕失败：" + EngineTrialSession.Describe(e), 4); }
 
-        async Task Use(ServerOnlineSubtitles found, int index)
+        async Task Use(ServerOnlineSubtitles found, int index, bool secondary)
         {
+            if (!Same()) return;
+            var download = ++_subtitleRequest;
+            bool Current() => !_closed && _loaded && download == _subtitleRequest && ReferenceEquals(_context, context);
             Toast("正在下载字幕…", 30);
             try
             {
                 var path = await found.Download(index);
-                if (!Same() || _mpv is null) return;
+                if (!Current() || _mpv is null) return;
                 if (path is null)
                 {
                     Toast("字幕已下载到服务器，重新打开播放后可在字幕菜单里选择", 4);
                     return;
                 }
-                _subtitlePicked = false;
-                _mpv.AddSubtitle(path, select: true);
-                Toast("已加载字幕：" + found.Labels[index]);
+                await ImportSubtitle(path, found.Labels[index], language == SubtitleLanguage.Chinese ? "zh" : "en", secondary, download);
             }
-            catch (Exception e) when (e is not OutOfMemoryException) { if (Same()) Toast("下载字幕失败：" + EngineTrialSession.Describe(e), 4); }
+            catch (Exception e) when (e is not OutOfMemoryException) { if (Current()) Toast("下载字幕失败：" + EngineTrialSession.Describe(e), 4); }
         }
+    }
+
+    private async Task ImportLocalSubtitle(bool secondary)
+    {
+        if (_dialog || _closed || !_loaded || _switching || !IsLoaded) return;
+        int request = ++_subtitleRequest;
+        _dialog = true;
+        try
+        {
+            ShowPointer(true);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(_host.Window.Id) { CommitButtonText = "载入字幕" };
+            foreach (string extension in new[] { ".srt", ".vtt", ".ass", ".ssa" }) picker.FileTypeFilter.Add(extension);
+            var file = await picker.PickSingleFileAsync();
+            if (file is null || _closed || request != _subtitleRequest || !_loaded || _switching) return;
+            var name = System.IO.Path.GetFileName(file.Path);
+            await ImportSubtitle(file.Path, name, "und", secondary, request);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (_closed || request != _subtitleRequest) return;
+            AppLog.Write($"operation=playback stage=subtitleFile outcome=failed errorCode={e.GetType().Name}");
+            Toast("无法载入字幕文件，请检查格式和读取权限");
+        }
+        finally
+        {
+            _dialog = false;
+            if (!_closed && IsLoaded) Focus(FocusState.Programmatic);
+        }
+    }
+
+    private async Task<bool> ImportSubtitle(string path, string label, string language, bool secondary, int request)
+    {
+        if (_mpv is not { } mpv) return false;
+        bool Same() => !_closed && _loaded && request == _subtitleRequest && ReferenceEquals(mpv, _mpv);
+        if (!Same()) return false;
+        var id = mpv.ExternalSubtitle(path);
+        if (id is null)
+        {
+            try
+            {
+                _subtitles.ImportStarted();
+                var accepted = await mpv.AddSubtitle(path, label, language).WaitAsync(TimeSpan.FromSeconds(15));
+                if (!Same()) return false;
+                if (!accepted || (id = mpv.ExternalSubtitle(path)) is null)
+                {
+                    Toast("播放器未能加载这条字幕，请检查格式或换一条", 4);
+                    return false;
+                }
+            }
+            catch (TimeoutException)
+            {
+                if (Same()) Toast("加载字幕超时，原字幕保持不变", 4);
+                return false;
+            }
+        }
+        if (!PickSubtitle(id, secondary)) return false;
+        Toast((secondary ? "已加载副字幕：" : "已加载主字幕：") + label);
+        return true;
     }
 
     // ---- 弹幕 ----
 
-    private string DanmakuStatus => _danmakuLoading ? "加载中…"
+    private string DanmakuStatus => _comments.Loading ? _comments.Status!
         : _danmakuTrack is { } track ? $"{(DanmakuOn ? "开" : "关")} · {track.Comments.Length} 条"
-        : !_engine.DanmakuReady ? "未配置服务器" : _danmakuError is null ? "未加载" : "未匹配";
+        : !_engine.DanmakuReady ? "未配置服务器" : _comments.Status ?? "未加载";
 
     private void OpenDanmakuMenu(bool keyboard = false)
     {
         if (_context is null) return;
-        if (!_engine.DanmakuReady) { Toast("还没有配置弹幕服务器：设置 → 接口与网络"); return; }
+        if (!_engine.DanmakuReady) { Toast("还没有配置弹幕服务器：设置 → 弹幕"); return; }
         if (_closed || _mini || !IsLoaded) return;
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
@@ -467,7 +560,6 @@ internal sealed partial class MpvPlayerPage
             {
                 write(o.Item1);
                 ApplyDanmakuStyle();
-                ShowDanmaku(true);
                 p.Refresh();
             })).ToArray());
         Style(PlayerPreferences.DanmakuAreas, _prefs.DanmakuArea, v => _prefs.DanmakuArea = v, "显示区域");
@@ -485,7 +577,7 @@ internal sealed partial class MpvPlayerPage
         p.Divider();
         p.Command(PlayerIcons.Search, $"搜索「{target.Title}」并选择", at => { _menu.CloseAll(); _ = SearchDanmaku(context, target, target.Title); });
         p.Command(PlayerIcons.Keyboard, "按关键词搜索…", at => { _menu.CloseAll(); _ = AskDanmakuKeyword(context, target); });
-        p.Command(PlayerIcons.Refresh, "重新自动匹配", at => { _menu.CloseAll(); _ = LoadDanmaku(context, context.Danmaku, announce: true); }, opens: false);
+        p.Command(PlayerIcons.Refresh, "重新自动匹配", at => { _menu.CloseAll(); _ = LoadDanmaku(context, target, () => _engine.MatchDanmaku(target, ignoreChoice: true), announce: true); }, opens: false);
     }
 
     private async Task AskDanmakuKeyword(PlayerContext context, DanmakuTarget target)
@@ -503,18 +595,24 @@ internal sealed partial class MpvPlayerPage
         {
             if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (!_closed && IsLoaded) Toast("搜索弹幕失败：" + EngineTrialSession.Describe(e));
+            return;
+        }
         finally
         {
             _dialog = false;
-            Focus(FocusState.Programmatic);
+            if (!_closed && IsLoaded) Focus(FocusState.Programmatic);
         }
-        if (box.Text.Trim() is { Length: > 0 } keyword && ReferenceEquals(_context, context)) await SearchDanmaku(context, target, keyword);
+        if (!_closed && box.Text.Trim() is { Length: > 0 } keyword && ReferenceEquals(_context, context)) await SearchDanmaku(context, target, keyword);
     }
 
     /// <summary>Works first, then the picked work's episodes; the season's other episodes follow the pick.</summary>
     private async Task SearchDanmaku(PlayerContext context, DanmakuTarget target, string keyword)
     {
-        bool Same() => !_closed && ReferenceEquals(_context, context);
+        int search = ++_danmakuSearch;
+        bool Same() => !_closed && search == _danmakuSearch && ReferenceEquals(_context, context);
         Toast($"正在搜索弹幕「{keyword}」…", 30);
         try
         {
@@ -537,8 +635,9 @@ internal sealed partial class MpvPlayerPage
                 if (episodes.Length == 0) { Toast("这个作品没有可用的集"); return; }
                 void Load(int i)
                 {
-                    ShowDanmaku(true);
-                    _ = LoadDanmaku(context, async () => (await _engine.DanmakuPick(target, work, episodes[i], i), _engine.DanmakuShiftOf(target)), announce: true);
+                    if (!Same()) return;
+                    _ = LoadDanmaku(context, target, () => _engine.DownloadDanmaku(work, episodes[i]), announce: true,
+                        shift => _engine.RememberDanmaku(target, work, episodes[i], i, shift));
                 }
                 if (episodes.Length == 1) { Load(0); return; }
                 OpenMenu($"选择集 · {work.Title}", () => episodes.Select((e, i) => PlayerMenuItem.Option(

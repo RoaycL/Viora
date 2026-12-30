@@ -24,7 +24,7 @@ internal sealed partial class ShellWindow
         private void BuildPlayback()
         {
             var o = Options;
-            Toggle("播放预加载", o.Preload, v => o.Preload = v, "在详情页停留时提前准备播放信息并预热视频；剧集看到 85% 时预加载下一集。会多用少量流量", 16);
+            Toggle("播放预加载", o.Preload, v => o.Preload = v, "在详情页提前准备视频。剧集进度达到 85% 且剩余不到两分钟，或距离片尾不到一分钟时，预加载下一集。会多用少量流量。", 16);
             if (o.Preload) Pick("起播预热量（按下播放前提前读取的数据：片头、续播位置、片尾索引）", PlaybackOptions.WarmChoices.Select(m => (m, $"{m} MB")).ToList(), o.WarmMb, v => o.WarmMb = v, 20);
             Toggle("首页静音预告片", Engine.HomeTrailersEnabled, v => Engine.HomeTrailersEnabled = v,
                 "停留在首页影片上时，静音播放 Emby 或 Jellyfin 媒体库里的本地预告片。会使用额外流量，没有预告片时保留海报。");

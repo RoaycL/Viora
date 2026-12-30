@@ -39,6 +39,11 @@ internal sealed unsafe class MpvRenderer : IDisposable
     public string? RtxStatus => _rtxStatus;
     public bool IsSoftware { get; }
     private bool _redraw;
+    private Action<long>? _onPresent;
+
+    // A probe or resize can redraw the previous file. Count only a new frame
+    // acquired after the player announces the new media, and only on successful Present.
+    public void OnNextPresentation(Action<long>? report) => Volatile.Write(ref _onPresent, report);
     private MpvFrameSampler? _sampler;
     internal sealed record Analysis(Func<bool> CanAccept, Action<byte[], int, int> Submit, Action Clear);
     private Analysis? _analysis, _sampling;
@@ -270,13 +275,14 @@ internal sealed unsafe class MpvRenderer : IDisposable
                     DropSampler();
                     _sampling = analysis;
                 }
+                var present = Volatile.Read(ref _onPresent);
                 var flags = MpvNative.RenderContextUpdate(_render);
                 bool updated = (flags & MpvNative.RenderUpdateFrame) != 0;
                 hasFrame |= updated;
                 if (!hasFrame) probe?.TrySetResult(null);
                 else if (updated || resized || probe != null ||
                          (_redraw && !_changingColor && _applied!.Hdr == Volatile.Read(ref _wanted).Hdr))
-                    Draw(probe);
+                    Draw(probe, updated ? present : null);
             }
             catch (Exception e)
             {
@@ -529,7 +535,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
         return true;
     }
 
-    private void Draw(FrameProbe? probe)
+    private void Draw(FrameProbe? probe, Action<long>? present)
     {
         var fbo = new MpvNative.OpenGlFbo { Fbo = 0, W = _rtx?.Width ?? _applied!.Width, H = _rtx?.Height ?? _applied!.Height };
         int flip = FlipY ? 1 : 0;
@@ -578,6 +584,8 @@ internal sealed unsafe class MpvRenderer : IDisposable
             }
         }
         SwapChain.Present(1, PresentFlags.None).CheckError();
+        if (present is not null && ReferenceEquals(Interlocked.CompareExchange(ref _onPresent, null, present), present))
+            present(Environment.TickCount64);
         // DXGI unbinds buffer 0 after a flip. Restore the view expected by
         // ANGLE's cached framebuffer state, including on paused redraws.
         if (_backView != null) _context.OMSetRenderTargets(_backView, null);

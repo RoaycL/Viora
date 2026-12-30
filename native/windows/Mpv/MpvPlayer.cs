@@ -5,29 +5,9 @@ using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Viora.WinUI.Mpv;
-
-/// <summary>One track as mpv lists it (track-list/N/...).</summary>
-internal sealed record MpvTrack(long Id, string Type, string? Title, string? Language, string? Codec, bool Selected, bool External, int? Channels)
-{
-    /// <summary>Only text can be a second subtitle; PGS, VobSub and DVB are pictures.</summary>
-    public bool IsText => Codec is not ("hdmv_pgs_subtitle" or "dvd_subtitle" or "dvb_subtitle" or "xsub");
-
-    public string Label
-    {
-        get
-        {
-            var parts = new List<string>();
-            if (!string.IsNullOrWhiteSpace(Title)) parts.Add(Title!.Trim());
-            if (!string.IsNullOrWhiteSpace(Language) && Language != "und") parts.Add(Language!);
-            if (!string.IsNullOrWhiteSpace(Codec)) parts.Add(Codec!.ToUpperInvariant());
-            if (Channels is > 0 and var ch) parts.Add(ch switch { 1 => "单声道", 2 => "立体声", 6 => "5.1", 8 => "7.1", _ => $"{ch} 声道" });
-            if (External) parts.Add("外挂");
-            return parts.Count == 0 ? $"轨道 {Id}" : string.Join(" · ", parts);
-        }
-    }
-}
 
 /// <summary>
 /// A libmpv player: loads a stream (with request headers), and reports position,
@@ -37,7 +17,7 @@ internal sealed record MpvTrack(long Id, string Type, string? Title, string? Lan
 internal sealed unsafe class MpvPlayer : IDisposable
 {
     private const ulong ObsPosition = 1, ObsDuration = 2, ObsPause = 3, ObsCache = 4, ObsBuffering = 5, ObsSpeed = 6,
-        ObsTracks = 9, ObsEof = 10;
+        ObsTracks = 9, ObsEof = 10, ObsSecondText = 11, ObsMainText = 12;
 
     private IntPtr _ctx;
     private readonly Thread _events;
@@ -45,6 +25,9 @@ internal sealed unsafe class MpvPlayer : IDisposable
     private volatile bool _awaitingStart;
     private double? _pendingStart;
     private string[] _pendingSubtitles = [];
+    private sealed record SubtitleCommand(ulong Id, TaskCompletionSource<bool> Result);
+    private SubtitleCommand? _subtitleCommand;
+    private ulong _commandId;
 
     public IntPtr Handle => _ctx;
 
@@ -56,6 +39,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public event Action<bool>? BufferingChanged;
     public event Action<double>? SpeedChanged;
     public event Action? TracksChanged;
+    public event Action<string>? PrimaryTextChanged;
+    public event Action<string>? SecondTextChanged;
     public event Action? FileLoaded;
     public event Action? PlaybackRestarted;
     public event Action? VideoChanged;
@@ -134,7 +119,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
             .Select(h => $"{h.Key}: {h.Value}");
         MpvNative.SetPropertyString(_ctx, "http-header-fields", string.Join(",", fields));
         if (headers is not null && headers.TryGetValue("User-Agent", out var ua)) MpvNative.SetPropertyString(_ctx, "user-agent", ua);
-        SecondSubtitle = null;
+        Interlocked.Exchange(ref _subtitleCommand, null)?.Result.TrySetResult(false);
+        Set("secondary-sid", "no");
+        Set("sid", "auto");
+        Set("aid", "auto");
         _awaitingStart = true;
         _pendingStart = startMs > 0 ? startMs / 1000.0 : null;
         MpvNative.SetPropertyString(_ctx, "start", _pendingStart is { } s ? s.ToString("0.###", CultureInfo.InvariantCulture) : "none");
@@ -149,11 +137,13 @@ internal sealed unsafe class MpvPlayer : IDisposable
         return issued;
     }
 
-    public bool Command(params string[] args)
+    public bool Command(params string[] args) => Send(0, args);
+
+    private bool Send(ulong id, params string[] args)
     {
         if (_ctx == IntPtr.Zero) return false;
         var array = MpvNative.Args(args);
-        try { return MpvNative.CommandAsync(_ctx, 0, array) >= 0; }
+        try { return MpvNative.CommandAsync(_ctx, id, array) >= 0; }
         finally { MpvNative.FreeArgs(array); }
     }
 
@@ -235,14 +225,26 @@ internal sealed unsafe class MpvPlayer : IDisposable
         return list;
     }
 
-    public void SelectAudio(long id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
-    public void SelectSubtitle(long? id) => Set("sid", id is { } v ? v.ToString(CultureInfo.InvariantCulture) : "no");
+    public bool SelectAudio(long id) => Set("aid", id.ToString(CultureInfo.InvariantCulture));
+    public SubtitlePair Subtitles => new(long.TryParse(Get("sid"), out var main) ? main : null,
+        long.TryParse(Get("secondary-sid"), out var second) ? second : null);
 
-    /// <summary>The second subtitle's track, or null.</summary>
-    public long? SecondSubtitle
+    public bool WatchPrimaryText(bool enable)
     {
-        get => long.TryParse(Get("secondary-sid"), out var id) ? id : null;
-        set => Set("secondary-sid", value is { } v ? v.ToString(CultureInfo.InvariantCulture) : "no");
+        if (_ctx == IntPtr.Zero) return false;
+        MpvNative.UnobserveProperty(_ctx, ObsMainText);
+        return !enable || MpvNative.ObserveProperty(_ctx, ObsMainText, "sub-text", MpvNative.FormatString) >= 0;
+    }
+
+    public bool WatchSecondText(bool enable)
+    {
+        if (_ctx == IntPtr.Zero) return false;
+        MpvNative.UnobserveProperty(_ctx, ObsSecondText);
+        if (!enable) return Set("secondary-sub-visibility", "yes");
+        if (MpvNative.ObserveProperty(_ctx, ObsSecondText, "secondary-sub-text", MpvNative.FormatString) < 0) return false;
+        if (Set("secondary-sub-visibility", "no")) return true;
+        MpvNative.UnobserveProperty(_ctx, ObsSecondText);
+        return false;
     }
 
     /// <summary>The file's own chapters: start in seconds, and name.</summary>
@@ -255,8 +257,32 @@ internal sealed unsafe class MpvPlayer : IDisposable
         return list;
     }
 
-    /// <summary>A subtitle file or address (SRT, ASS, VTT...), shown right away when <paramref name="select"/>.</summary>
-    public void AddSubtitle(string pathOrUrl, bool select) => Command("sub-add", pathOrUrl, select ? "select" : "auto");
+    /// <summary>Load without changing sid. The reply confirms decoding, not just queueing.</summary>
+    public Task<bool> AddSubtitle(string path, string title, string language)
+    {
+        var pending = new SubtitleCommand(++_commandId, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        Interlocked.Exchange(ref _subtitleCommand, pending)?.Result.TrySetResult(false);
+        if (!Send(pending.Id, "sub-add", path, "auto", title, language))
+            CompleteSubtitle(pending.Id, false);
+        return pending.Result.Task;
+    }
+
+    private void CompleteSubtitle(ulong id, bool accepted)
+    {
+        var pending = Volatile.Read(ref _subtitleCommand);
+        if (pending?.Id == id && ReferenceEquals(pending, Interlocked.CompareExchange(ref _subtitleCommand, null, pending)))
+            pending.Result.TrySetResult(accepted);
+    }
+
+    // Several server subtitles can arrive at the same time. A count or last ID cannot identify this file.
+    public long? ExternalSubtitle(string path)
+    {
+        if (int.TryParse(Get("track-list/count"), out var count))
+            for (var i = count - 1; i >= 0; i--)
+                if (Get($"track-list/{i}/external-filename") == path && Get($"track-list/{i}/type") == "sub" &&
+                    long.TryParse(Get($"track-list/{i}/id"), out var id)) return id;
+        return null;
+    }
 
     private void Pump()
     {
@@ -264,6 +290,11 @@ internal sealed unsafe class MpvPlayer : IDisposable
         {
             var e = MpvNative.WaitEvent(_ctx, 1.0);
             if (e == null) continue;
+            if (e->EventId == MpvNative.EventCommandReply && e->ReplyUserdata != 0)
+            {
+                CompleteSubtitle(e->ReplyUserdata, e->Error >= 0);
+                continue;
+            }
             // loadfile replace queues the outgoing file's end and sometimes
             // a late seek restart before the new file's START_FILE.
             if (e->EventId == MpvNative.EventStartFile) _awaitingStart = false;
@@ -279,7 +310,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
                     break;
                 case MpvNative.EventFileLoaded:
                     if (_pendingStart is not null) { MpvNative.SetPropertyString(_ctx, "start", "none"); _pendingStart = null; }
-                    foreach (var sub in _pendingSubtitles) AddSubtitle(sub, false);
+                    foreach (var sub in _pendingSubtitles)
+                        if (!Command("sub-add", sub, "auto")) MpvTrace.Write("subtitle command rejected");
                     _pendingSubtitles = [];
                     FileLoaded?.Invoke();
                     break;
@@ -305,6 +337,14 @@ internal sealed unsafe class MpvPlayer : IDisposable
 
     private void OnProperty(ulong id, MpvNative.EventProperty* p)
     {
+        if (id is ObsSecondText or ObsMainText)
+        {
+            var text = p->Format == MpvNative.FormatString && p->Data != IntPtr.Zero
+                ? MpvNative.Utf8(*(IntPtr*)p->Data) ?? "" : "";
+            if (id == ObsMainText) PrimaryTextChanged?.Invoke(text);
+            else SecondTextChanged?.Invoke(text);
+            return;
+        }
         if (p->Format == MpvNative.FormatNone || p->Data == IntPtr.Zero)
         {
             if (id == ObsTracks) TracksChanged?.Invoke();
@@ -329,6 +369,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public void Dispose()
     {
         if (_ctx == IntPtr.Zero) return;
+        Interlocked.Exchange(ref _subtitleCommand, null)?.Result.TrySetResult(false);
         _closing = true;
         MpvNative.Wakeup(_ctx);
         if (Thread.CurrentThread != _events) _events.Join();

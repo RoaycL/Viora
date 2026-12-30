@@ -1,6 +1,3 @@
-// 播放预加载 (lib/player/preload.dart): the beginning, the index at the end and the place to go on at
-// are read and thrown away before a title is started, so the server's disk is awake, its proxies have
-// the file and cloud links are made. No WinUI here.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -9,11 +6,49 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using uniffi.viora_engine;
 
 namespace Viora.WinUI.EngineTrial;
+
+internal enum PreloadResult { Warmed, Busy, Local, Disabled, Failed, Cancelled, Metadata }
+
+// Per viewing. A failed attempt is never a warm hit. Avoid a request on
+// every player tick when an episode has disappeared or a server is down.
+internal sealed class EpisodeWarmup
+{
+    private int _failures;
+    private long _retryAt;
+    public bool Warmed { get; private set; }
+    public bool Local { get; private set; }
+    public bool Due(long now) => !Local && !Warmed && _failures < 3 && now >= _retryAt;
+
+    public void Finish(PreloadResult result, long now)
+    {
+        switch (result)
+        {
+            case PreloadResult.Warmed: Warmed = true; break;
+            case PreloadResult.Local: Local = true; break;
+            case PreloadResult.Failed: _retryAt = now + (++_failures == 1 ? 5_000 : 15_000); break;
+            case PreloadResult.Busy:
+            case PreloadResult.Cancelled: _retryAt = now + 5_000; break;
+        }
+    }
+}
+
+// This is valid only for the exact PlaybackInfo request which prepared it.
+internal sealed record PreparedHead(string Source, PlaybackRequest Request, StreamPrefix Data, long At)
+{
+    public StreamPrefix? Match(TrialPlayback playback, long now)
+    {
+        if (playback.Source.Id != Source || playback.Source.Size != Data.Size || playback.Url != Request.Url ||
+            Request.Headers.Length != playback.Headers.Count ||
+            Request.Headers.Any(h => !playback.Headers.TryGetValue(h.Name, out var value) || value != h.Value)) return null;
+        return Data with { FreshMs = (uint)Math.Max(0, Data.FreshMs - (now - At)) };
+    }
+}
 
 internal sealed partial class EngineTrialSession
 {
@@ -24,7 +59,8 @@ internal sealed partial class EngineTrialSession
         ConnectTimeout = TimeSpan.FromSeconds(10),
         MaxResponseDrainSize = 0, // Never read more of a 200 reply just to reuse its connection.
     }) { Timeout = Timeout.InfiniteTimeSpan };
-    private readonly ConcurrentDictionary<string, DateTime> _warmed = new();
+    // A pending read must not be mistaken for a successful one by a second caller.
+    private readonly ConditionalWeakTable<ServerAccount, ConcurrentDictionary<string, long>> _warmed = new();
 
     private readonly PlaybackInfoCache _playbackInfo = new(
         static () => Environment.TickCount64, static (owner, item) => owner.PlaybackInfo(item, true));
@@ -37,6 +73,7 @@ internal sealed partial class EngineTrialSession
         private sealed record Entry(ServerAccount Owner, string Item, long At, Task<PlaybackInfo> Request)
         {
             public bool Next { get; set; }
+            public PreparedHead? Head { get; set; }
         }
         private readonly List<Entry> _entries = [];
 
@@ -67,13 +104,32 @@ internal sealed partial class EngineTrialSession
             }
         }
 
-        // Consume even a pending lookup once: a retry of the current file
-        // must always ask for new playback information.
-        public Task<PlaybackInfo>? Take(ServerAccount owner, string item, bool nextEpisode = false)
+        // Keep at most one small prefix. A late completion cannot resurrect
+        // expired, cleared, replaced or already-consumed playback information.
+        public bool Attach(ServerAccount owner, string item, PlaybackInfo info, PreparedHead head)
         {
             lock (_entries)
             {
                 var entry = Find(owner, item, clock());
+                if (entry is not { Next: true, Request.IsCompletedSuccessfully: true } ||
+                    !ReferenceEquals(entry.Request.Result, info)) return false;
+                foreach (var other in _entries) other.Head = null;
+                entry.Head = head;
+                return true;
+            }
+        }
+
+        // Consume even a pending lookup once: a retry of the current file
+        // must always ask for new playback information.
+        public Task<PlaybackInfo>? Take(ServerAccount owner, string item, bool nextEpisode = false) =>
+            Take(owner, item, nextEpisode, out _);
+
+        public Task<PlaybackInfo>? Take(ServerAccount owner, string item, bool nextEpisode, out PreparedHead? head)
+        {
+            lock (_entries)
+            {
+                var entry = Find(owner, item, clock());
+                head = nextEpisode ? entry?.Head : null;
                 if (entry is not null) _entries.Remove(entry);
                 if (nextEpisode) _entries.RemoveAll(e => e.Next);
                 return entry?.Request;
@@ -86,44 +142,67 @@ internal sealed partial class EngineTrialSession
         }
     }
 
-    public async Task<PlayerSource[]> NextSources(string server, MediaItem episode, long needMs)
+    public async Task<PreloadResult> NextSources(string server, MediaItem episode, long needMs, bool warm = false, CancellationToken cancel = default, MediaSource? previous = null)
     {
-        if (!Options.Preload || AccountOf(server) is not { } account) return [];
-        if (await LocalCopy(server, episode.Id, null) is not null) return [];
-        if (!ReferenceEquals(account, AccountOf(server))) return [];
-        var info = await _playbackInfo.Request(account, episode.Id, needMs);
-        if (!ReferenceEquals(account, AccountOf(server))) return [];
-        return info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), episode, s)).ToArray();
+        if (!Options.Preload || AccountOf(server) is not { } account) return PreloadResult.Disabled;
+        if (await LocalCopy(server, episode.Id, null) is not null) return PreloadResult.Local;
+        if (cancel.IsCancellationRequested || !ReferenceEquals(account, AccountOf(server))) return PreloadResult.Cancelled;
+        var info = await _playbackInfo.Request(account, episode.Id, needMs).WaitAsync(cancel);
+        if (cancel.IsCancellationRequested || !ReferenceEquals(account, AccountOf(server))) return PreloadResult.Cancelled;
+        if (info.Sources.Length == 0)
+        {
+            AppLog.Write("operation=preload stage=info outcome=failed reason=noSources");
+            return PreloadResult.Failed;
+        }
+        if (!warm) return PreloadResult.Metadata;
+        var sources = info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), episode, s)).ToArray();
+        var selected = SelectSource(info, PlayerRules.EpisodeSourceId(previous, info.Sources));
+        var first = sources.First(s => ReferenceEquals(s.Source, selected));
+        return await Preload(first, ResumeAt(sources, first), cancel, info);
     }
 
-    /// <summary>Reads a little of <paramref name="o"/>, at most once in five minutes. Fails silently: playing then just starts as usual.</summary>
-    public async Task Preload(PlayerSource o, long atMs, CancellationToken cancel = default)
+    /// <summary>Warm the upstream once. Only the predicted next episode may keep a verified file prefix.</summary>
+    public async Task<PreloadResult> Preload(PlayerSource o, long atMs, CancellationToken cancel = default, PlaybackInfo? next = null)
     {
-        if (cancel.IsCancellationRequested) return;
+        if (cancel.IsCancellationRequested) return PreloadResult.Cancelled;
         var options = Options;
-        if (!options.Preload || AccountOf(o.ServerId) is not { } account) return;
-        if (await LocalCopy(o.ServerId, o.Item.Id, o.Source.Id) is not null || cancel.IsCancellationRequested) return;
+        if (!options.Preload || AccountOf(o.ServerId) is not { } account) return PreloadResult.Disabled;
+        if (await LocalCopy(o.ServerId, o.Item.Id, o.Source.Id) is not null) return PreloadResult.Local;
+        if (cancel.IsCancellationRequested || !ReferenceEquals(account, AccountOf(o.ServerId))) return PreloadResult.Cancelled;
+        var warmed = _warmed.GetOrCreateValue(account);
         var key = o.VersionKey;
-        var now = DateTime.UtcNow;
-        foreach (var pair in _warmed)
-            if (now - pair.Value >= WarmAgain) _warmed.TryRemove(pair);
-        if (!_warmed.TryAdd(key, now)) return;
+        var now = Environment.TickCount64;
+        foreach (var pair in warmed)
+            if (pair.Value != long.MaxValue && now - pair.Value >= WarmAgain.TotalMilliseconds) warmed.TryRemove(pair);
+        if (!warmed.TryAdd(key, long.MaxValue))
+            return warmed.TryGetValue(key, out var at) && at != long.MaxValue ? PreloadResult.Warmed : PreloadResult.Busy;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         stop.CancelAfter(WarmTimeout);
         try
         {
-            var stream = await account.StreamRequest(o.Source, null).WaitAsync(stop.Token);
+            var stream = await account.StreamRequest(o.Source, next?.PlaySessionId).WaitAsync(stop.Token);
             stop.Token.ThrowIfCancellationRequested();
-            if (!ReferenceEquals(account, AccountOf(o.ServerId))) throw new OperationCanceledException();
+            if (!ReferenceEquals(account, AccountOf(o.ServerId))) return PreloadResult.Cancelled;
             var request = ForPlayback(o.ServerId, stream);
             var spots = WarmSpots((long)options.WarmMb << 20, o.Source.Size, o.Source.RuntimeMs, atMs);
-            await ReadWarmSpots(WarmHttp, request, spots, o.Source.Size, stop.Token).ConfigureAwait(false);
+            var head = await ReadWarmSpots(WarmHttp, request, spots, o.Source.Size, stop.Token, next is not null);
+            stop.Token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(account, AccountOf(o.ServerId)) || !Options.Preload) return PreloadResult.Cancelled;
+            var attached = next is not null && head is not null &&
+                _playbackInfo.Attach(account, o.Item.Id, next, new(o.Source.Id, request, head, now));
+            warmed[key] = Environment.TickCount64;
+            AppLog.Write($"operation=preload stage=read outcome=warmed elapsedMs={Environment.TickCount64 - now} prefixBytes={(attached ? head!.Bytes.Length : 0)}");
+            return PreloadResult.Warmed;
         }
         catch (Exception e) when (e is EngineException or HttpRequestException or IOException or OperationCanceledException or InvalidOperationException or FormatException)
         {
-            _warmed.TryRemove(new KeyValuePair<string, DateTime>(key, now));
-            if (!cancel.IsCancellationRequested)
-                AppLog.Write($"operation=preload outcome=failed errorCode={e.GetType().Name}");
+            if (cancel.IsCancellationRequested) return PreloadResult.Cancelled;
+            AppLog.Write($"operation=preload stage=read outcome=failed elapsedMs={Environment.TickCount64 - now} errorCode={e.GetType().Name}");
+            return PreloadResult.Failed;
+        }
+        finally
+        {
+            warmed.TryRemove(new KeyValuePair<string, long>(key, long.MaxValue));
         }
     }
 
@@ -155,21 +234,25 @@ internal sealed partial class EngineTrialSession
         return expected;
     }
 
-    internal static async Task ReadWarmSpots(HttpClient http, PlaybackRequest request, List<(long From, long Count)> spots, long? size, CancellationToken stop)
+    internal static async Task<StreamPrefix?> ReadWarmSpots(HttpClient http, PlaybackRequest request, List<(long From, long Count)> spots, long? size, CancellationToken stop, bool keepHead = false)
     {
+        StreamPrefix? head = null;
         // A server ignoring Range would otherwise stream the beginning three times.
         if (!await Read(spots[0]).ConfigureAwait(false))
         {
             if (spots.Count > 1) AppLog.Write("operation=preload outcome=headOnly reason=rangeIgnored");
-            return;
+            return null;
         }
         if (spots.Count > 1) await Task.WhenAll(spots.Skip(1).Select(Read)).ConfigureAwait(false);
+
+        return head;
 
         async Task<bool> Read((long From, long Count) spot)
         {
             stop.ThrowIfCancellationRequested();
             var (from, count) = spot;
             using var message = new HttpRequestMessage(HttpMethod.Get, request.Url);
+            var requestedUri = message.RequestUri;
             foreach (var h in request.Headers) message.Headers.TryAddWithoutValidation(h.Name, h.Value);
             var end = from + count - 1;
             message.Headers.Range = new RangeHeaderValue(from, end);
@@ -180,8 +263,21 @@ internal sealed partial class EngineTrialSession
             var left = headOnly ? Math.Min(headers.ContentLength ?? count, count) : PartialLength(answer, from, count, size);
             if (left == 0 || headOnly && size is > 0 && left < count) throw new EndOfStreamException();
 
+            if (keepHead && from == 0 && !headOnly && size is > 0 && headers.ContentRange?.Length == size &&
+                answer.RequestMessage?.RequestUri == requestedUri && headers.ContentEncoding.Count == 0 &&
+                headers.ContentType?.MediaType is { } type && type.StartsWith("video/", StringComparison.OrdinalIgnoreCase) &&
+                answer.Headers.ETag is { IsWeak: false, Tag.Length: > 2 } tag && answer.Headers.CacheControl?.NoStore != true)
+            {
+                // Only explicit freshness allows the relay to answer a small probe without revalidating.
+                double fresh = 0;
+                if (answer.Headers.CacheControl is { NoCache: false, MaxAge: { } age } && answer.Headers.Date is { } date)
+                    fresh = age.TotalMilliseconds - Math.Max((DateTimeOffset.UtcNow - date).TotalMilliseconds, answer.Headers.Age?.TotalMilliseconds ?? 0);
+                var cap = Math.Min(left, 1 << 20);
+                if (cap < size) head = new(new byte[cap], size.Value, tag.Tag, type, (uint)Math.Clamp(fresh, 0, int.MaxValue));
+            }
             await using var body = await answer.Content.ReadAsStreamAsync(stop).ConfigureAwait(false);
             var buffer = new byte[64 * 1024];
+            var offset = 0;
             while (left > 0)
             {
                 var got = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), stop).ConfigureAwait(false);
@@ -189,6 +285,12 @@ internal sealed partial class EngineTrialSession
                 {
                     if (headOnly && (size is null or <= 0) && headers.ContentLength is null && left < count) break;
                     throw new EndOfStreamException();
+                }
+                if (from == 0 && head is not null && offset < head.Bytes.Length)
+                {
+                    var take = Math.Min(got, head.Bytes.Length - offset);
+                    buffer.AsSpan(0, take).CopyTo(head.Bytes.AsSpan(offset));
+                    offset += take;
                 }
                 left -= got;
             }

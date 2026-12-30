@@ -91,6 +91,8 @@ internal sealed class PlayerPreferences(EngineSettings settings)
     public double Volume { get => Number(SettingsSection.Playback, "volume", 1, 0, PlayerRules.MaxVolume); set => Put(SettingsSection.Playback, "volume", value); }
     public bool Muted { get => Flag(SettingsSection.Playback, "muted", false); set => Put(SettingsSection.Playback, "muted", value); }
     public double SubtitleScale { get => Number(SettingsSection.Playback, "subtitleScale", 1, 0.5, 2); set => Put(SettingsSection.Playback, "subtitleScale", value); }
+    public double SecondSubtitleScale { get => Number(SettingsSection.Playback, "secondarySubtitleScale", 1, 0.5, 2); set => Put(SettingsSection.Playback, "secondarySubtitleScale", value); }
+    public double SubtitleGap { get => Number(SettingsSection.Playback, "subtitleGap", 0, 0, 8); set => Put(SettingsSection.Playback, "subtitleGap", value); }
     /// <summary>100 = the usual place at the bottom; lower numbers are higher up (1 = 1% of the picture).</summary>
     public int SubtitlePosition { get => (int)Number(SettingsSection.Playback, "subtitlePosition", 100, 0, 150); set => Put(SettingsSection.Playback, "subtitlePosition", value); }
     public double HdrSubtitleBrightness { get => Number(SettingsSection.Playback, "hdrSubtitleBrightness", 1, 0.2, 1); set => Put(SettingsSection.Playback, "hdrSubtitleBrightness", value); }
@@ -300,7 +302,7 @@ internal sealed partial class EngineTrialSession
         return Read();
     }
 
-    private ServerAccount? AccountOf(string server) => server == ServerId ? Account : _others.TryGetValue(server, out var side) ? side.Account : null;
+    private ServerAccount? AccountOf(string server) => server == ServerId ? _account : _others.TryGetValue(server, out var side) ? side.Account : null;
 
     public async Task<MediaItem[]> EpisodesOf(ServerItem series)
     {
@@ -465,14 +467,17 @@ internal sealed partial class EngineTrialSession
 
     public Task<DanmakuEpisode[]> DanmakuEpisodesOf(DanmakuAnime anime) => VioraEngineMethods.DanmakuEpisodes(anime);
 
-    /// <summary>Loads a hand-picked episode and remembers the pick: the season's other episodes follow it.</summary>
-    public async Task<DanmakuTrack> DanmakuPick(DanmakuTarget target, DanmakuAnime anime, DanmakuEpisode episode, int index)
+    public async Task<DanmakuTrack?> DownloadDanmaku(DanmakuAnime anime, DanmakuEpisode episode)
     {
         var config = DanmakuSources() ?? throw new InvalidOperationException("还没有配置弹幕服务器");
+        return await VioraEngineMethods.DanmakuLoad(config, anime.Server, episode.EpisodeId, $"{anime.Title} · {episode.Title}");
+    }
+
+    public void RememberDanmaku(DanmakuTarget target, DanmakuAnime anime, DanmakuEpisode episode, int index, long shift)
+    {
         var offset = target.Episode is { } number ? (episode.Number ?? index + 1) - number : 0;
         VioraEngineMethods.DanmakuSetChoice(_store, target.Key,
-            new DanmakuChoice(anime.Server, anime.AnimeId, anime.Title, offset, DanmakuShiftOf(target)));
-        return await VioraEngineMethods.DanmakuLoad(config, anime.Server, episode.EpisodeId, $"{anime.Title} · {episode.Title}");
+            new DanmakuChoice(anime.Server, anime.AnimeId, anime.Title, offset, shift));
     }
 
     public long DanmakuShiftOf(DanmakuTarget target) => VioraEngineMethods.DanmakuChoice(_store, target.Key)?.ShiftMs ?? 0;

@@ -29,6 +29,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -128,7 +129,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         private set
     var danmakuLoading = false
         private set
-    private var danmakuError: String? = null
+    private var danmakuMessage: String? = null
     private var danmakuWanted = true
     private var danmakuJob: Job? = null
 
@@ -365,7 +366,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         danmakuJob = null
         danmakuLoading = false
         danmakuTrack = null
-        danmakuError = null
+        danmakuMessage = null
         danmaku.comments = emptyList()
         danmaku.shiftMs = 0
         osd.panel(null)
@@ -404,7 +405,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         // A slow server may finish opening after Home was pressed.
         checkSleep()
         one.open(what, what.startMs, paused = backgrounded || sleepTimer.stopped)
-        if (danmakuTrack == null && !danmakuLoading) loadDanmaku(announce = false) { browser.danmaku(what) }
+        if (danmakuTrack == null && !danmakuLoading && browser.settings.danmaku.enabled) loadDanmaku(announce = false) { browser.danmaku(what) }
         holdDownloads(!what.offline)
     }
 
@@ -1129,36 +1130,51 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     val danmakuOn get() = danmakuWanted && danmakuTrack != null
     val danmakuStatus: String
         get() = when {
-            danmakuLoading -> "加载中…"
+            danmakuLoading -> danmakuMessage ?: "加载中…"
             danmakuTrack != null -> "${if (danmakuOn) "开" else "关"} · ${danmakuTrack!!.comments.size} 条"
             browser.danmakuConfig() == null -> "未配置服务器"
-            danmakuError == null -> "未加载"
-            else -> "未匹配"
+            else -> danmakuMessage ?: "未加载"
         }
 
-    fun loadDanmaku(announce: Boolean, load: suspend () -> Pair<DanmakuTrack, Long>?) {
+    fun loadDanmaku(announce: Boolean, remember: ((Long) -> Unit)? = null, load: suspend () -> Pair<DanmakuTrack, Long>?) {
         val o = source ?: return
         if (browser.danmakuConfig() == null) return showDanmaku()
         danmakuJob?.cancel()
         danmakuLoading = true
-        var mine: Job? = null
+        danmakuMessage = if (remember == null) "正在匹配弹幕…" else "正在下载弹幕…"
+        lateinit var mine: Job
         mine = scope.launch(start = CoroutineStart.LAZY) {
+            fun current() = isActive && danmakuJob === mine && o.sameItem(source)
             try {
                 val result = load()
-                if (!o.sameItem(source)) return@launch
-                danmakuError = if (result == null) "未匹配" else null
-                danmakuTrack = result?.first
-                danmaku.shiftMs = result?.second ?: 0
-                danmaku.comments = result?.first?.comments.orEmpty()
-                if (announce) stage.toast(result?.let { "已加载弹幕：${it.first.comments.size} 条" } ?: "没有匹配到弹幕")
+                if (!current()) return@launch
+                if (result == null || result.first.comments.isEmpty()) {
+                    val message = if (result == null) "未匹配到弹幕" else "弹幕内容为空"
+                    danmakuMessage = message
+                    if (announce) stage.toast(message)
+                    return@launch
+                }
+                val (track, shiftMs) = result
+                danmakuMessage = null
+                danmakuTrack = track
+                danmaku.shiftMs = shiftMs
+                danmaku.comments = track.comments
+                if (announce) danmakuWanted = true
+                try {
+                    remember?.invoke(shiftMs)
+                    if (announce) stage.toast("已加载弹幕：${track.comments.size} 条")
+                } catch (failure: uniffi.viora_engine.EngineException) {
+                    stage.toast("弹幕已加载，未能保存本季偏好")
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                danmakuError = EngineBrowser.describe(failure)
-                if (announce) stage.toast("加载弹幕失败：$danmakuError")
+                if (!current()) return@launch
+                danmakuMessage = if (remember == null) "弹幕加载失败" else "弹幕下载失败"
+                if (announce) stage.toast("$danmakuMessage：${EngineBrowser.describe(failure)}")
             } finally {
-                // A newer title or search may have taken over.
                 if (danmakuJob === mine) {
+                    danmakuJob = null
                     danmakuLoading = false
                     showDanmaku()
                 }

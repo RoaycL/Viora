@@ -45,7 +45,6 @@ internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string 
     public required Func<PlayerSource, Task<ServerStream?>> PrepareSource { get; init; }
     public required Func<uniffi.viora_engine.MediaItem, Task<ServerStream?>> PrepareEpisode { get; init; }
     public required Func<uniffi.viora_engine.MediaItem, Task<string?>> Picture { get; init; }
-    public required Func<Task<(uniffi.viora_engine.DanmakuTrack Track, long ShiftMs)?>> Danmaku { get; init; }
     public required Func<long, Task<uniffi.viora_engine.SkipSegment[]>> Segments { get; init; }
     public required Func<uniffi.viora_engine.SubtitleLanguage, Task<ServerOnlineSubtitles>> Subtitles { get; init; }
     /// <summary>The timeline's pictures, when the server has them.</summary>

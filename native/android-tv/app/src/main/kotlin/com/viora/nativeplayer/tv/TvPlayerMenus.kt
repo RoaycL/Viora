@@ -8,6 +8,8 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.viora_engine.DanmakuAnime
 import uniffi.viora_engine.DanmakuTarget
@@ -30,15 +32,15 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
     /** Closes every menu before it acts: what it does shows on the picture. */
     private fun last(label: String, icon: Icon, run: () -> Unit) = PlayItem(label, icon) { stage.closeAll(); run() }
 
-    private fun work(failed: String, block: suspend CoroutineScope.() -> Unit) {
-        val item = app.item
-        app.scope.launch {
+    private fun work(failed: String, block: suspend CoroutineScope.() -> Unit): Job {
+        val source = app.source
+        return app.scope.launch {
             try {
                 block()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (app.item?.id == item?.id) stage.toast(failed + EngineBrowser.describe(failure))
+                if (isActive && app.source === source) stage.toast(failed + EngineBrowser.describe(failure))
             }
         }
     }
@@ -244,7 +246,10 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
                 app.danmaku.shiftMs = it
                 browser.setDanmakuShift(target, it)
             }))
-            add(PlayItem("重新自动匹配", Icon.REFRESH) { app.playback?.let { p -> app.loadDanmaku(announce = true) { browser.danmaku(p) } } })
+            add(PlayItem("重新自动匹配", Icon.REFRESH) {
+                danmakuLookup?.cancel()
+                app.playback?.let { p -> app.loadDanmaku(announce = true) { browser.danmaku(p, rematch = true) } }
+            })
         }
     }
 
@@ -262,13 +267,16 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
         field.box
     }
 
+    private var danmakuLookup: Job? = null
+
     /** Works first, then the picked work's episodes; the season's other episodes follow the pick. */
     private fun find(target: DanmakuTarget, words: String) {
-        val item = app.item
+        val source = app.source ?: return
+        danmakuLookup?.cancel()
         stage.toast("正在搜索弹幕「$words」…")
-        work("搜索弹幕失败：") {
+        danmakuLookup = work("搜索弹幕失败：") {
             val works = browser.danmakuFind(target, words)
-            if (app.item?.id != item?.id) return@work
+            if (!isActive || app.source !== source) return@work
             if (works.isEmpty()) return@work stage.toast("没有搜到「$words」的弹幕")
             stage.toast("找到 ${works.size} 个作品")
             app.showOsd()
@@ -279,13 +287,17 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
     }
 
     private fun pick(target: DanmakuTarget, anime: DanmakuAnime) {
-        val item = app.item
-        work("获取集列表失败：") {
+        val source = app.source ?: return
+        danmakuLookup?.cancel()
+        danmakuLookup = work("获取集列表失败：") {
             val episodes = danmakuEpisodes(anime)
-            if (app.item?.id != item?.id) return@work
+            if (!isActive || app.source !== source) return@work
             fun load(i: Int) {
-                app.showDanmaku(true)
-                app.loadDanmaku(announce = true) { browser.danmakuPick(target, anime, episodes[i], i) to browser.danmakuShift(target) }
+                if (app.source !== source) return
+                val episode = episodes[i]
+                app.loadDanmaku(announce = true, remember = { shift ->
+                    browser.rememberDanmakuPick(target, anime, episode, i, shift)
+                }) { browser.danmakuPick(anime, episode) to browser.danmakuShift(target) }
             }
             when (episodes.size) {
                 0 -> stage.toast("这个作品没有可用的集")
