@@ -59,7 +59,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
             }
             add(sub("倍速 · ${PlayerRules.rate(app.rate)}x", Icon.SPEED, "倍速", items = ::rateItems))
             if (app.chapters.size >= 2) add(sub("章节 · ${app.chapters.size} 个", Icon.BOOKMARKS_OUTLINED, "章节", items = ::chapterItems))
-            add(sub("睡眠定时 · ${SleepTimer.label}", Icon.BEDTIME_OUTLINED, "睡眠定时", items = ::sleepItems))
+            add(sub("睡眠定时 · ${app.sleepTimer.label}", Icon.BEDTIME_OUTLINED, "睡眠定时", items = ::sleepItems))
             add(sub("画面比例 · ${EnginePlayerActivity.FITS[app.fit]}", Icon.ASPECT_RATIO, "画面比例") {
                 EnginePlayerActivity.FITS.mapIndexed { i, label -> PlayItem(label + mark(i == app.fit), Icon.ASPECT_RATIO) { app.fit(i) } }
             })
@@ -83,13 +83,13 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
     }
 
     private fun sleepItems() = buildList {
-        add(PlayItem("关闭" + mark(!SleepTimer.active), Icon.TIMER_OFF_OUTLINED) { SleepTimer.clear(); stage.toast("已关闭睡眠定时") })
-        add(PlayItem((if (app.isEpisode) "本集播完" else "播完") + mark(SleepTimer.afterItem), Icon.STOP_CIRCLE_OUTLINED) {
+        add(PlayItem("关闭" + mark(!app.sleepTimer.active), Icon.TIMER_OFF_OUTLINED) { app.sleepTimer.clear(); stage.toast("已关闭睡眠定时") })
+        add(PlayItem((if (app.isEpisode) "本集播完" else "播完") + mark(app.sleepTimer.afterItem), Icon.STOP_CIRCLE_OUTLINED) {
             app.sleepAfterItem()
             stage.toast(if (app.isEpisode) "本集播完后停止，不自动播下一集" else "播完后停止")
         })
-        for (m in SleepTimer.PRESETS) add(PlayItem("$m 分钟", Icon.TIMER_OUTLINED) { SleepTimer.after(m); stage.toast("$m 分钟后暂停播放") })
-        if (SleepTimer.timed) add(PlayItem("现在：${SleepTimer.label}", Icon.BEDTIME_OUTLINED))
+        for (m in SleepTimer.PRESETS) add(PlayItem("$m 分钟", Icon.TIMER_OUTLINED) { app.sleepTimer.after(m); stage.toast("$m 分钟后暂停播放") })
+        if (app.sleepTimer.timed) add(PlayItem("现在：${app.sleepTimer.label}", Icon.BEDTIME_OUTLINED))
     }
 
     fun rate(from: View) = menus.open("倍速", from, items = ::rateItems)

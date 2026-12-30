@@ -121,7 +121,8 @@ internal sealed partial class MpvPlayerPage : Grid
     private IReadOnlyList<SkipSegment> _found = [], _segments = [];
     private bool _segmentsAsked;
     private ManualMark _mark = new();
-    private readonly HashSet<(SegmentType, long, long)> _handled = [];
+    private SegmentSession? _segmentSession;
+    private bool _neighboursPending;
     private SkipAction? _skip;
     private DateTime _skipSince;
     private int? _countdown;
@@ -380,9 +381,13 @@ internal sealed partial class MpvPlayerPage : Grid
         try
         {
             Adopt(stream, transcoded);
+            var intro = StartupIntro(stream);
             await EnsurePlayer();
+            var skipped = await intro;
             if (_closed || !ReferenceEquals(_stream, stream) || _mpv is null) return;
-            LoadMedia(_mpv, stream, paused);
+            var start = skipped?.EndMs ?? stream.StartMs;
+            _segmentSession?.Start(start, skipped);
+            LoadMedia(_mpv, stream, paused, start);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -410,7 +415,18 @@ internal sealed partial class MpvPlayerPage : Grid
         _danmaku.Clock = () => _mpv is null || !_loaded ? null : (long)(_positionS * 1000);
     }
 
-    private void LoadMedia(MpvPlayer mpv, ServerStream stream, bool paused)
+    private async Task<SkipSegment?> StartupIntro(ServerStream stream)
+    {
+        if (stream.StartMs != 0 || stream.Context is not { } context) return null;
+        try { return await _engine.StartupIntro(context.ServerId, context.Item, context.Source); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            MpvTrace.Write($"intro: {e.GetType().Name}");
+            return null;
+        }
+    }
+
+    private void LoadMedia(MpvPlayer mpv, ServerStream stream, bool paused, long startMs)
     {
         _displayEpoch++;
         DisableMask();
@@ -419,7 +435,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
         mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
         mpv.Load(stream.Url.AbsoluteUri, stream.Context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null,
-            stream.StartMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri), paused);
+            startMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri), paused);
     }
 
     private void Buffer(MpvPlayer mpv)
@@ -510,7 +526,8 @@ internal sealed partial class MpvPlayerPage : Grid
         if (!_goingRound) _tried.Clear();
         _goingRound = false;
         AnswerStill(false);
-        _subtitleChosen = false;
+        _subtitleChosen = _subtitlePicked = false;
+        _audioPick = _subtitlePick = null;
         ClosePanel();
         _menu.CloseAll();
         _context = stream.Context;
@@ -518,9 +535,11 @@ internal sealed partial class MpvPlayerPage : Grid
         _durationS = _cacheS = 0;
         _found = _segments = [];
         _segmentsAsked = false;
-        _handled.Clear();
-        _skip = null;
+        _segmentSession?.Dispose();
+        _segmentSession = _prefs.Skips.Session(_context?.Item);
+        _mark = new();
         StopCountdown();
+        ShowSkip(null);
         _sleepStopped = false;
         PlayerSleep.EndOfItem = false;
         _seekBar.Mark([]);
@@ -532,17 +551,19 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         _elsewhere = null;
         _next = _previous = null;
+        _neighboursPending = IsEpisode;
+        _preloaded = null;
+        _nextCheck = 0;
         _danmakuTrack = null;
         _danmakuError = null;
         _danmaku.Comments = [];
-        _danmakuButton.Draw();
+        ShowDanmaku(_engine.Settings.Danmaku.Enabled);
         _qualityButton.Visibility = _context is null ? Visibility.Collapsed : Visibility.Visible;
         _nextButton.View.Visibility = _episodesButton.Visibility = IsEpisode ? Visibility.Visible : Visibility.Collapsed;
         _nextButton.View.IsEnabled = false;
         if (_context is not { } context) return;
         var resolution = PlayerRules.Resolution(context.Source);
         _qualityText.Text = resolution == "未知" ? "片源" : resolution;
-        _mark = _engine.Mark(context.ServerId, context.Item);
         _ = LoadDanmaku(context, context.Danmaku, announce: false);
         if (IsEpisode) _ = FindNeighbours(context);
     }
@@ -568,7 +589,8 @@ internal sealed partial class MpvPlayerPage : Grid
             _previous = PlayerRules.Neighbour(all, context.Item.Id, -1);
             _nextButton.View.IsEnabled = _next is not null;
         }
-        catch (EngineException e) { MpvTrace.Write($"episodes: {e.GetType().Name}"); }
+        catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"episodes: {e.GetType().Name}"); }
+        finally { if (ReferenceEquals(_context, context)) _neighboursPending = false; }
     }
 
     private async Task EnsurePlayer()
@@ -775,13 +797,12 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Retry()
     {
+        if (_switching || _stream is not { } stream) return;
         _tried.Clear();
         _error.Visibility = Visibility.Collapsed;
-        if (_stream is not { } stream) return;
-        if (_switching) return;
         var at = _finished ? 0 : RecoveryPosition(stream);
-        if (stream.Recorder.Closed) _ = HandOver(() => stream.Replay(at));
-        else Open(stream with { StartMs = at }, transcoded: _transcoded);
+        _loaded = false;
+        _ = HandOver(() => stream.Replay(at));
     }
 
     /// <summary>The original can't be played here: once, ask the server to transcode and go on from the same spot.</summary>
@@ -899,12 +920,15 @@ internal sealed partial class MpvPlayerPage : Grid
                 return true;
             }
 
+            var skipped = await StartupIntro(candidate);
+            if (_closed || !ReferenceEquals(_stream, old) || !ReferenceEquals(_mpv, mpv)) return false;
+            var start = skipped?.EndMs ?? candidate.StartMs;
             paused = mpv.Paused;
             Report();
             _loaded = _clockReady = false;
             _candidateLoaded = false;
             _openingMedia = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            LoadMedia(mpv, candidate, sameTitle && paused);
+            LoadMedia(mpv, candidate, sameTitle && paused, start);
             if (!await _openingMedia.Task.WaitAsync(TimeSpan.FromSeconds(30)))
                 throw new FormException("新片源无法播放");
             if (_closed || !ReferenceEquals(_stream, old)) return false;
@@ -914,6 +938,7 @@ internal sealed partial class MpvPlayerPage : Grid
             var active = candidate;
             candidate = null;
             Adopt(active, transcoded: false);
+            _segmentSession?.Start(start, skipped);
             _positionS = mpv.GetDouble("time-pos") ?? active.StartMs / 1000.0;
             _durationS = mpv.GetDouble("duration") ?? 0;
             _durationText.Text = PlayerRules.Clock(_durationS);
@@ -997,7 +1022,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private CancellationTokenSource? _preloading;
     private string? _preloaded;
-    private long _preloadAfter;
+    private long _preloadAfter, _nextCheck;
 
     private void CancelPreload()
     {
@@ -1009,23 +1034,32 @@ internal sealed partial class MpvPlayerPage : Grid
     // again. A different server may use the same episode id.
     private async void PreloadNext()
     {
-        if (_preloading is not null || !_loaded || _buffering || _switching || _finished || _paused ||
-            Environment.TickCount64 < _preloadAfter || _durationS <= 0 || _positionS < _durationS * 0.85 ||
+        if (!_loaded || _buffering || _switching || _finished || _paused ||
+            Environment.TickCount64 < _preloadAfter || _durationS <= 0 ||
             _context is not { } context || _next is not { } next) return;
         var key = context.VersionKey + "/" + next.Id;
-        if (_preloaded == key || !_engine.Options.Preload) return;
-        using var stop = _preloading = new CancellationTokenSource();
+        var credits = _segments.FirstOrDefault(s => s.Kind == SegmentType.Credits)?.StartMs / 1000.0;
+        // Metadata checks continue while the byte preloader is busy.
+        var (warm, need) = PlayerRules.NextPreload(_positionS, _durationS, credits,
+            _preloaded == key || _preloading is not null, Environment.TickCount64 >= _nextCheck);
+        if ((!warm && need == 0) || !_engine.Options.Preload) return;
+        if (need > 0) _nextCheck = Environment.TickCount64 + 15_000;
+        using var stop = warm ? new CancellationTokenSource() : null;
+        if (stop is not null) _preloading = stop;
         try
         {
-            var sources = await _engine.SourcesOf(context.ServerId, next);
-            if (stop.IsCancellationRequested || !ReferenceEquals(context, _context) || sources.FirstOrDefault() is not { } first) return;
+            var sources = await _engine.NextSources(context.ServerId, next, need);
+            if (stop is null || stop.IsCancellationRequested || !ReferenceEquals(context, _context) || sources.FirstOrDefault() is not { } first) return;
             await _engine.Preload(first, _engine.ResumeAt(sources, first), stop.Token);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"preload next: {e.GetType().Name}"); }
         finally
         {
-            if (!stop.IsCancellationRequested) _preloaded = key;
-            _preloading = null;
+            if (stop is not null)
+            {
+                if (!stop.IsCancellationRequested) _preloaded = key;
+                _preloading = null;
+            }
         }
     }
 
@@ -1106,32 +1140,35 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void WatchSegments()
     {
-        if (_context is not { } context || !_loaded || _durationS <= 0 || _switching) { ShowSkip(null); return; }
-        if (!_segmentsAsked)
+        if (_durationS <= 0 || _switching || _finished || _segmentSession is not { } session ||
+            _pendingSeek is not null || _countdown is not null || _error.Visibility == Visibility.Visible ||
+            ActualPosition() is not long actual) { ShowSkip(null); return; }
+        if (!_segmentsAsked && _context is { } context)
         {
             _segmentsAsked = true;
+            try { _mark = _engine.Mark(context.ServerId, context.Item); }
+            catch (EngineException e) { MpvTrace.Write($"marks: {e.GetType().Name}"); }
             MergeSegments();
-            _ = Ask();
+            _ = Ask(context);
         }
-        var action = _countdown is not null || _finished ? null : PlayerRules.Skip(_segments, (long)(_positionS * 1000), (long)(_durationS * 1000),
-            context.Item, _next is not null, _prefs.Skips, s => _handled.Contains(Key(s)));
-        if (action is { Automatic: true } && _pendingSeek is null)
+        var step = session.Poll(actual, (long)(_durationS * 1000), !_paused && !_buffering,
+            Environment.TickCount64, _neighboursPending ? null : _next is not null);
+        if (step.SeekMs is long target) SeekChecked(target);
+        var action = step.Action;
+        if (action is { Automatic: true })
         {
             if (action.NextEpisode)
             {
-                _handled.Add(Key(action.Segment));
+                session.Activate(action, Environment.TickCount64);
                 if (!PlayerSleep.EndOfItem && !_sleepStopped) StartCountdown();
             }
-            else
-            {
-                DoSkip(action);
+            else if (DoSkip(action))
                 Toast($"已为您跳过{PlayerRules.SegmentName(action.Segment.Kind)}，如需调整请到「设置 → 片头片尾」");
-            }
             action = null;
         }
         ShowSkip(action);
 
-        async Task Ask()
+        async Task Ask(PlayerContext context)
         {
             try
             {
@@ -1145,20 +1182,33 @@ internal sealed partial class MpvPlayerPage : Grid
         }
     }
 
-    private static (SegmentType, long, long) Key(SkipSegment s) => (s.Kind, s.StartMs, s.EndMs);
-
     private void MergeSegments()
     {
         _segments = _mark.Over(_found, (long)(_durationS * 1000));
+        _segmentSession?.SetSegments(_segments.ToArray());
         _seekBar.Mark(_segments.SelectMany(s => new[] { s.StartMs / 1000.0, s.EndMs / 1000.0 }).ToList());
     }
 
-    private void DoSkip(SkipAction action)
+    private bool DoSkip(SkipAction action)
     {
-        _handled.Add(Key(action.Segment));
+        _segmentSession?.Activate(action, Environment.TickCount64);
         ShowSkip(null);
-        if (action.NextEpisode) PlayNeighbour(1);
-        else SeekTo(action.Segment.EndMs / 1000.0);
+        if (!action.NextEpisode) return SeekChecked(action.Segment.EndMs);
+        PlayNeighbour(1);
+        return true;
+    }
+
+    private bool SeekChecked(long targetMs)
+    {
+        try
+        {
+            // An ignored command produces no PlaybackRestarted event. Keep reading
+            // the confirmed clock; ActualPosition excludes an in-progress seek.
+            if (_mpv?.Seek(targetMs / 1000.0) == true) return true;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"seek: {e.GetType().Name}"); }
+        _segmentSession?.SeekFailed();
+        return false;
     }
 
     private void ShowSkip(SkipAction? action)
@@ -1380,6 +1430,7 @@ internal sealed partial class MpvPlayerPage : Grid
             _ = HandOver(() => stream.Replay((long)(seconds * 1000)));
             return;
         }
+        _segmentSession?.ManualSeek();
         _clockReady = false;
         PauseMask();
         _mpv.Seek(seconds);
@@ -1610,6 +1661,8 @@ internal sealed partial class MpvPlayerPage : Grid
         StopReporting(ended: false);
         if (_volumeTimer.IsRunning) SaveVolume();
         _closed = true;
+        _segmentSession?.Dispose();
+        _segmentSession = null;
         _openingMedia?.TrySetResult(false);
         CancelPreload();
         PlayerSleep.Clear();

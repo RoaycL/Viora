@@ -407,6 +407,22 @@ impl ServerAccount {
         dispatch!(&*self.client.read().await, "item", c => c.item(&id).await)
     }
 
+    /// Local-only startup probe. Never fetch the series, markers or providers.
+    pub async fn cached_segments(
+        &self,
+        store: Arc<Store>,
+        item: MediaItem,
+        source_id: String,
+        duration_ms: i64,
+        config: SegmentConfig,
+    ) -> Result<Vec<segments::SkipSegment>, Error> {
+        let Some(lookup) = Lookup::new(&item, &item, duration_ms) else {
+            return Ok(vec![]);
+        };
+        let account = self.device_id().await;
+        Ok(segments::cached(&store, &config, &lookup, &account, &source_id)?.unwrap_or_default())
+    }
+
     /// Intro / recap / credits / preview times for one file, from the server's
     /// markers, the online databases and chapter names (see `segments`).
     /// Ask after playback starts; it answers within the timeout either way.

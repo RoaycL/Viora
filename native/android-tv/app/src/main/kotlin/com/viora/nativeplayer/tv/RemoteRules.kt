@@ -49,7 +49,7 @@ internal class TvSeekPreview(
 
     fun tenth(digit: Int, durationMs: Long): Long? {
         require(digit in 0..9) { "TV seek digit must be 0..9" }
-        if (durationMs <= 0L) return null
+        if (digit == 0 || durationMs <= 0L) return null
         direction = 0
         // Avoid overflowing the multiplication with malformed or very long durations.
         return target(0, durationMs / 10 * digit + durationMs % 10 * digit / 10, durationMs).also { pending = it }
