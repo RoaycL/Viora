@@ -280,8 +280,9 @@ internal static class PlayerRules
         var a = source.Streams.Where(s => s.Kind == StreamKind.Audio).OrderByDescending(s => s.IsDefault).FirstOrDefault();
         return string.Join(" · ", new[]
         {
-            v?.Codec?.ToUpperInvariant() ?? "", v?.BitDepth is { } d ? $"{d}bit" : "", v?.FrameRate is { } f ? Fps(f) : "",
-            a is null ? "" : $"{a.Codec?.ToUpperInvariant()} {(a.Channels is { } c ? Channels(c) : "")}".Trim(),
+            // Servers that could not read the file send 0 for what they don't know.
+            v?.Codec?.ToUpperInvariant() ?? "", v?.BitDepth is > 0 and var d ? $"{d}bit" : "", v?.FrameRate is > 0 and var f ? Fps(f) : "",
+            a is null ? "" : $"{a.Codec?.ToUpperInvariant()} {(a.Channels is > 0 and var c ? Channels(c) : "")}".Trim(),
         }.Where(s => s.Length > 0));
     }
 
