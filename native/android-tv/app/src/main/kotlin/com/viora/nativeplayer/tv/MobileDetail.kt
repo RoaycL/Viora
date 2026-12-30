@@ -8,6 +8,8 @@ import android.widget.LinearLayout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -18,6 +20,7 @@ import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.TmdbCard
 import uniffi.viora_engine.TmdbDetail
+import uniffi.viora_engine.TmdbEpisode
 
 internal fun MobileActivity.detail(item: ServerItem) {
     val selection = MobileDetailSelection(item)
@@ -93,7 +96,12 @@ private class MobileDetail(
             val detail = tmdbId?.let { quietly { browser.tmdbTitle(series, it) } }
             if (detail != null) enrich(detail)
             val scores = quietly {
-                if (detail != null) browser.ratingsOf(detail) else home?.let { browser.ratingsOf(it.item) }.orEmpty()
+                if (detail != null) browser.ratingsOf(detail) else home?.let { h ->
+                    // An episode is rated through its series' IDs, with the season and episode numbers.
+                    val parent = h.item.seriesId?.takeIf { h.item.kind == ItemKind.EPISODE }
+                        ?.let { quietly { browser.item(h.serverId, it) } }
+                    browser.ratingsOf(h.item, parent)
+                }.orEmpty()
             }.orEmpty()
             ratings.text = scores.joinToString("   ") { "${ratingLabel(it.source)} ${it.short}" }
             ratings.visibility = if (scores.isEmpty()) View.GONE else View.VISIBLE
@@ -196,15 +204,33 @@ private class MobileDetail(
             } else loadSource(copy)
             return
         }
-        request {
+        request { coroutineScope {
+            // The server's own 下一集 comes first, as on TV and in the stable app.
+            val next = if (own) async { quietly { browser.on(copy.serverId).nextUp(copy.item.id) } } else null
             val items = browser.episodesOf(copy)
             val added = items.map { ServerItem(copy.serverId, it) }
             for (episode in added) episodes.getOrPut(MobileEpisode.of(episode)) { mutableListOf() }.add(episode)
-            if (added.isEmpty()) return@request
+            if (added.isEmpty()) return@coroutineScope
+            val suggested = next?.await()
             ordered = episodes.keys.sortedWith(MobileEpisode.order)
-            selection.suggest(copy.serverId, items, ordered.first())
+            selection.suggest(copy.serverId, items, ordered.first(), suggested)
             showPicker()
             added.filter { MobileEpisode.of(it) == selection.episode }.forEach(::loadSource)
+            selection.episode?.let { loadCatalog(it.season) }
+        } }
+    }
+
+    /** TMDB's list of a season: episodes not on any server yet still show, with when they air. */
+    private val catalog = mutableMapOf<Int, List<TmdbEpisode>?>()
+
+    private fun loadCatalog(season: Int) {
+        val id = card?.id ?: home?.item?.tmdbId?.toLongOrNull() ?: return
+        if (!series || season in catalog) return
+        catalog[season] = null
+        app.work {
+            val list = quietly { browser.tmdbSeason(id, season) }.orEmpty()
+            catalog[season] = list
+            if (list.isNotEmpty() && body.isAttachedToWindow) showPicker()
         }
     }
 
@@ -215,6 +241,7 @@ private class MobileDetail(
         val seasons = keys.map { it.season }.distinct()
         fun choose(key: MobileEpisode) {
             if (key == selection.episode) return
+            loadCatalog(key.season)
             selection.select(key)
             sourceJobs.forEach { it.cancel() }
             sourceJobs.clear()
@@ -222,14 +249,29 @@ private class MobileDetail(
             fetching = 0
             sourceError = null
             showPicker()
-            episodes.getValue(key).forEach(::loadSource)
+            episodes[key].orEmpty().forEach(::loadSource)
             render()
         }
-        val current = keys.filter { it.season == at?.season }.ifEmpty { keys.filter { it.season == seasons.first() } }
+        val inLibrary = keys.filter { it.season == at?.season }.ifEmpty { keys.filter { it.season == seasons.first() } }
+        val season0 = inLibrary.first().season
+        val listed = catalog[season0].orEmpty()
+        // Merge TMDB's full season with what the servers have. A server still answering is not a missing episode.
+        val current = (inLibrary + listed.map { MobileEpisode(season0, it.number) }.filter { it !in episodes })
+            .distinct().sortedWith(MobileEpisode.order)
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).format(java.util.Date())
         fun label(key: MobileEpisode): String {
-            val i = episodes.getValue(key).first().item
-            val mark = if (i.userData?.played == true) " ✓" else ""
-            return PlayerRules.episodeLabel(key.number, i.name).ifBlank { i.name } + mark
+            val have = episodes[key]?.first()?.item
+            val tmdbEpisode = listed.firstOrNull { it.number == key.number }
+            val name = have?.name ?: tmdbEpisode?.name.orEmpty()
+            val mark = if (have?.userData?.played == true) " ✓" else ""
+            val aired = tmdbEpisode?.airDate?.takeIf { it.length == 10 }
+            val status = when {
+                have != null -> ""
+                aired != null && aired > today -> " · 预计 $aired 播出"
+                pending == 0 -> " · 无资源"
+                else -> ""
+            }
+            return PlayerRules.episodeLabel(key.number, name).ifBlank { name } + mark + status
         }
         fun pickEpisode() = select("选集", current.map(::label), current.indexOf(at)) { choose(current[it]) }
         val currentLabel = at?.takeIf { it in episodes }?.let(::label) ?: "请重新选集"
@@ -327,9 +369,9 @@ private class MobileDetail(
             fun caption(o: PlayerSource) = "${o.serverName} · ${EngineBrowser.versionCaption(o.source)}"
             val title = if (ranked.size == 1) "播放版本" else "切换版本 · ${ranked.size} 个"
             versions.addView(row(title, chosen?.let(::caption) ?: "上次选择的版本不可用，请重新选择", Icon.SWAP_HORIZ) {
-                select("切换播放版本", ranked.map(::caption), ranked.indexOf(chosen)) { index ->
-                    selection.choose(ranked[index])
-                    render()
+                app.versionPage(ranked, chosen) { picked ->
+                    selection.choose(picked)
+                    app.back()
                 }
             })
         } else if (pending + fetching > 0) loading()
