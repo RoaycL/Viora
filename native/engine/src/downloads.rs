@@ -958,26 +958,15 @@ impl Downloads {
         position_ms: i64,
         played: bool,
     ) -> Result<(), Error> {
-        let changed = self
-            .store
-            .conn()
-            .execute(
-                "UPDATE downloads SET position_ms = ?4, played = ?5, progress_ms = ?6
-                 WHERE server_id = ?1 AND account = ?3 AND state = 'done'
-                 AND id >= ?7 AND id < ?8 AND json_extract(item, '$.id') = ?2",
-                rusqlite::params![
-                    server_id,
-                    item_id,
-                    account,
-                    if played { 0 } else { position_ms.max(0) },
-                    i64::from(played),
-                    now_ms(),
-                    format!("{account}/{item_id}/"),
-                    format!("{account}/{item_id}0")
-                ],
-            )
-            .map_err(storage)?;
-        if changed > 0 {
+        let changed = save_progress(
+            &self.store.conn(),
+            &server_id,
+            &item_id,
+            &account,
+            position_ms,
+            played,
+        )?;
+        if changed {
             self.notify();
         }
         Ok(())
@@ -1026,6 +1015,34 @@ impl Downloads {
 #[uniffi::export]
 pub fn download_speed_limits() -> Vec<u32> {
     SPEED_LIMITS.to_vec()
+}
+
+pub(crate) fn save_progress(
+    db: &rusqlite::Connection,
+    server_id: &str,
+    item_id: &str,
+    account: &str,
+    position_ms: i64,
+    played: bool,
+) -> Result<bool, Error> {
+    let changed = db
+        .execute(
+            "UPDATE downloads SET position_ms = ?4, played = ?5, progress_ms = ?6
+                 WHERE server_id = ?1 AND account = ?3 AND state = 'done'
+                 AND id >= ?7 AND id < ?8 AND json_extract(item, '$.id') = ?2",
+            rusqlite::params![
+                server_id,
+                item_id,
+                account,
+                if played { 0 } else { position_ms.max(0) },
+                i64::from(played),
+                now_ms(),
+                format!("{account}/{item_id}/"),
+                format!("{account}/{item_id}0")
+            ],
+        )
+        .map_err(storage)?;
+    Ok(changed > 0)
 }
 
 #[cfg(test)]

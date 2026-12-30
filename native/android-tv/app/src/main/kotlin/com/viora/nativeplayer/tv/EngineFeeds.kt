@@ -42,7 +42,7 @@ import uniffi.viora_engine.TmdbClient
 import uniffi.viora_engine.TmdbDetail
 import uniffi.viora_engine.TmdbEpisode
 import uniffi.viora_engine.TmdbPersonPage
-import uniffi.viora_engine.UserData
+import uniffi.viora_engine.TitleProbe
 import uniffi.viora_engine.groupTitles
 import uniffi.viora_engine.parentalAllowsItem
 import uniffi.viora_engine.parentalServerVisible
@@ -154,15 +154,11 @@ private suspend fun EngineBrowser.readHistory(id: String, account: ServerAccount
     requireOwner(id, scope, account)
     // A resume list can lag a stop or an interrupted play. Use the same account-scoped
     // Rust decision as Play, including backwards seeks and newer remote completions.
-    entries.map { item ->
-        val remote = item.userData
-        val position = store.resumePosition(scope, item.id, remote)
-        val displayed = remote?.takeUnless { it.played }?.positionMs ?: 0L
-        if (position == displayed) return@map item
-        val at = store.lastPlayed(scope, item.id) ?: remote?.lastPlayedMs
-        item.copy(userData = UserData(position, false, remote?.favorite == true, at))
-    }
+    entries.map { item -> withLocalPlay(scope, item) }
 }
+
+internal fun EngineBrowser.withLocalPlay(scope: String, item: MediaItem): MediaItem =
+    store.localPlay(scope, item.id, item.userData)?.let { item.copy(userData = it) } ?: item
 
 private suspend fun EngineBrowser.newest(feed: ServerFeed): List<ServerItem> = withContext(Dispatchers.IO) {
     // Resolving a scope reads the server record and may open the credential store.
@@ -386,27 +382,69 @@ internal fun EngineBrowser.forgetSearches() = store.setSetting(RECENT, null)
 
 // ---- 详情: the same title on every server ----
 
-/** This movie or series on every saved server: by TMDB / IMDb id through the index, [home] itself first. */
-internal suspend fun EngineBrowser.copiesOf(home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?): List<ServerItem> = withContext(Dispatchers.IO) {
-    val visible = visibleServers()
-    val found = ArrayList<ServerItem>()
-    if (home != null && visible.any { it.id == home.serverId }) found += home
-    if (tmdbId.isNullOrBlank() && imdbId.isNullOrBlank()) return@withContext found
-    val ids = visible.filter { it.indexEnabled && it.aggregate }.map { it.id }.toSet()
-    val fresh = freshIndexes(ids, bindIndexes())
-    ids.map { id -> async { refreshIndex(id, fresh[id], signedIn(id)) } }.awaitAll()
-    for (copy in store.indexByTmdb(if (series) ItemKind.SERIES else ItemKind.MOVIE, tmdbId.orEmpty(), imdbId)) {
-        if (copy.serverId !in ids || accountOf(copy.serverId) == null) continue
-        if (found.none { it.serverId == copy.serverId && it.item.id == copy.item.id }) found += copy
-    }
-    found
+private fun detailProbe(home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?, card: TmdbCard?): TitleProbe {
+    val title = home?.item
+    return TitleProbe(if (series) ItemKind.SERIES else ItemKind.MOVIE, card?.title ?: title?.name.orEmpty(),
+        card?.originalTitle ?: title?.originalTitle, card?.year ?: title?.year, tmdbId ?: title?.tmdbId,
+        imdbId ?: title?.imdbId, title?.tvdbId)
 }
 
-/** What the indexes know already about a TMDB title: for the 「已有」 marks, without waiting for any server. */
-internal suspend fun EngineBrowser.knownCopy(card: TmdbCard): ServerItem? {
-    val owners = bindIndexes()
-    val visible = visibleServers().filter { it.id in owners && it.aggregate }.map { it.id }.toSet()
-    return store.indexByTmdb(if (card.isTv) ItemKind.SERIES else ItemKind.MOVIE, card.id.toString(), null).firstOrNull { it.serverId in visible }
+private suspend fun EngineBrowser.detailCopies(
+    home: ServerItem?, probe: TitleProbe, owners: Map<String, String>, live: Map<String, SearchReply.Live>,
+) = withContext(Dispatchers.IO) {
+    val visible = visibleServers().associateBy { it.id }
+    val local = store.indexCopies(probe).filter {
+        it.serverId in owners && visible[it.serverId]?.aggregate == true
+    }
+    val remote = visible.values.filter { it.aggregate }.flatMap { server ->
+        live[server.id]?.takeIf { it.account === accountOf(server.id) }?.items.orEmpty()
+    }
+    (listOfNotNull(home?.takeIf { it.serverId in visible }) + local + remote).distinctBy { it.serverId to it.item.id }
+}
+
+internal suspend fun EngineBrowser.localCopiesOf(home: ServerItem?, series: Boolean, card: TmdbCard?) =
+    detailCopies(home, detailProbe(home, series, card?.id?.toString(), null, card), bindIndexes(), emptyMap())
+
+/** Publish bound indexes first. Only aggregation controls live lookup, even without a local index. */
+internal suspend fun EngineBrowser.copiesOf(
+    home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?, card: TmdbCard? = null,
+    partial: (suspend (List<ServerItem>) -> Unit)? = null,
+): List<ServerItem> = coroutineScope {
+    val probe = detailProbe(home, series, tmdbId, imdbId, card)
+    val servers = visibleServers().filter { it.aggregate }
+    val bound = bindIndexes()
+    val live = mutableMapOf<String, SearchReply.Live>()
+    suspend fun read(owners: Map<String, String>) = detailCopies(home, probe, owners, live)
+    var shown = read(bound)
+    if (shown.isNotEmpty()) partial?.invoke(shown)
+    val fresh = freshIndexes(servers.filter { it.indexEnabled }.map { it.id }, bound)
+    val asked = buildList<Deferred<SearchReply>> {
+        for (server in servers) {
+            val login = async { quietly { signedIn(server.id) } }
+            if (server.id != home?.serverId && (probe.name.isNotBlank() || !probe.originalTitle.isNullOrBlank())) add(async {
+                val account = login.await()
+                val items = account?.let { quietly { it.searchCopies(probe) } }
+                SearchReply.Live(server, account, items?.map { ServerItem(server.id, it) })
+            })
+            if (server.indexEnabled) add(async(Dispatchers.IO) {
+                SearchReply.Index(server, quietly { refreshIndex(server.id, fresh[server.id], login.await()) } ?: IndexState.MISSED)
+            })
+        }
+    }
+    asked.receiveReplies({ reply ->
+        when (reply) {
+            is SearchReply.Live -> {
+                live[reply.server.id] = reply
+                !reply.items.isNullOrEmpty()
+            }
+            is SearchReply.Index -> reply.state == IndexState.UPDATED
+            is SearchReply.Aliases -> false
+        }
+    }, partial?.let { show -> {
+        val next = read(bindIndexes())
+        if (shown != next) { shown = next; show(next) }
+    } })
+    read(bindIndexes())
 }
 
 internal suspend fun EngineBrowser.episodesOf(series: ServerItem): List<MediaItem> = on(series.serverId).episodes(series.item.id, null)

@@ -414,6 +414,31 @@ impl FnosClient {
         })
     }
 
+    pub(crate) async fn library_page(
+        &self,
+        library: &MediaLibrary,
+        sort: crate::library::LibrarySort,
+        start: i32,
+        limit: i32,
+    ) -> Result<(Vec<MediaItem>, i32), Error> {
+        // fnOS accepts page numbers. For an unaligned start return the
+        // remainder of this page, so the following request is aligned again.
+        let page = start / limit + 1;
+        let (column, order) = sort.fnos();
+        let mut query = Self::list_query(Some(&library.id), page, limit);
+        query["sort_column"] = column.into();
+        query["sort_type"] = order.into();
+        let data = self.post("/item/list", query).await?;
+        let invalid = || Error::InvalidResponse("fnos: invalid library page".into());
+        let total = json_i32(&data["total"]).ok_or_else(invalid)?;
+        let rows = data["list"].as_array().ok_or_else(invalid)?;
+        if rows.len() > limit as usize || (page * limit < total && rows.len() != limit as usize) {
+            return Err(invalid());
+        }
+        let rows = rows.get((start % limit) as usize..).ok_or_else(invalid)?;
+        Ok((self.parse_all(rows).await?, total))
+    }
+
     /// Whole library, complete or an error. fnOS pages by page number.
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
         self.all_pages("/item/list", Some(library_id)).await

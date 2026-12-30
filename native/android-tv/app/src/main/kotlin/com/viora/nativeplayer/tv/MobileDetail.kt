@@ -99,7 +99,7 @@ private class MobileDetail(
             ratings.visibility = if (scores.isEmpty()) View.GONE else View.VISIBLE
         }
         request {
-            val first = home ?: card?.let { withContext(Dispatchers.IO) { browser.knownCopy(it) } }
+            val first = home
             if (first != null) addCopy(first)
             val episode = first?.item?.kind == ItemKind.EPISODE
             val parent = if (episode) {
@@ -108,20 +108,24 @@ private class MobileDetail(
                     picker.addView(row("查看全剧", it.item.name, Icon.FORMAT_LIST_NUMBERED) { detail(it) })
                 }
             } else first
-            val visible = browser.visibleServers().map { it.id }.toSet()
-            val copies = browser.copiesOf(parent, series || episode, card?.id?.toString() ?: parent?.item?.tmdbId, parent?.item?.imdbId)
-            for (copy in copies) {
-                if (copy.serverId !in visible || copy === parent) continue
-                if (episode) request {
-                    val target = selection.episode
-                    if (target?.number != null) {
-                        for (item in browser.episodesOf(copy)) {
-                            if (item.episodeNumber == target.number && (item.seasonNumber ?: 1) == target.season)
-                                loadSource(ServerItem(copy.serverId, item))
+            val seen = mutableSetOf<Pair<String, String>>()
+            if (parent != null) seen += parent.serverId to parent.item.id
+            fun add(batch: List<ServerItem>) {
+                for (copy in batch) {
+                    if (!seen.add(copy.serverId to copy.item.id)) continue
+                    if (episode) request {
+                        val target = selection.episode
+                        if (target?.number != null) {
+                            for (item in browser.episodesOf(copy)) {
+                                if (item.episodeNumber == target.number && (item.seasonNumber ?: 1) == target.season)
+                                    loadSource(ServerItem(copy.serverId, item))
+                            }
                         }
-                    }
-                } else addCopy(copy)
+                    } else addCopy(copy)
+                }
             }
+            add(browser.copiesOf(parent, series || episode, card?.id?.toString() ?: parent?.item?.tmdbId,
+                parent?.item?.imdbId ?: tmdb?.imdbId, (tmdb?.card ?: card).takeIf { parent == null }) { add(it) })
         }
     }
 

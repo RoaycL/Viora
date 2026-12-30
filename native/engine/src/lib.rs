@@ -15,6 +15,7 @@ pub mod index;
 pub mod lan_sync;
 mod legacy;
 mod legacy_media;
+pub mod library;
 pub mod lines;
 pub mod local_stream;
 pub mod log;

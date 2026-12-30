@@ -419,7 +419,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 else "进度已保存到本机，下次连接时会重试同步")
         }
         try {
-            if (!run.record(kind, at, paused, ended)) return
+            val flush = if (stop) run.recordStop(at, ended, player?.durationMs?.takeIf { it > 0 } ?: playback?.source?.runtimeMs ?: item?.runtimeMs)
+                else run.record(kind, at, paused, ended)
+            if (!flush) return
             CoroutineScope(engine.work.coroutineContext + sending).launch {
                 try {
                     run.flush()

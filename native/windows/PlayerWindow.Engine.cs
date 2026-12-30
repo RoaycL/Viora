@@ -218,10 +218,14 @@ public sealed partial class PlayerWindow
         _serverWatch?.Stop();
         ShowServerSkip(null);
         if (_serverDanmaku is { } layer) { layer.Clock = null; layer.Comments = []; }
-        long? position = null;
+        long? position = null, duration = null;
         if (player is not null && (ended || !Seeking && _progress is { Started: true }))
-            Release("serverPosition", () => position = (ended ? player.PlaybackSession.NaturalDuration : player.PlaybackSession.Position).Ticks / TimeSpan.TicksPerMillisecond);
-        _ = stream.Recorder.Stop(position, ended);
+            Release("serverPosition", () =>
+            {
+                position = (ended ? player.PlaybackSession.NaturalDuration : player.PlaybackSession.Position).Ticks / TimeSpan.TicksPerMillisecond;
+                duration = player.PlaybackSession.NaturalDuration.Ticks / TimeSpan.TicksPerMillisecond;
+            });
+        _ = stream.Recorder.Stop(position, ended, duration);
     }
 
     private long RecoveryPosition(ServerStream stream)

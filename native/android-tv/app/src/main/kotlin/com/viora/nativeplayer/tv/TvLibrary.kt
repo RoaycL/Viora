@@ -15,6 +15,8 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import java.text.Collator
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +28,8 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.viora_engine.ItemKind
+import uniffi.viora_engine.LibraryPage as LibraryBatch
+import uniffi.viora_engine.LibrarySort
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.ServerItem
@@ -342,15 +346,74 @@ internal suspend fun sortLibrary(items: List<MediaItem>, sort: Int): List<MediaI
     }
 }
 
-/** 一个媒体库: all of it as a wall, sorted. */
+/** Keep a small library for local reordering. A large one only retains the cards already shown. */
+internal class LibraryWallData<T>(
+    private val browser: EngineBrowser, private val server: String, private val library: MediaLibrary,
+    private val card: (ServerItem) -> T,
+) {
+    private var local: LibraryBatch? = null
+    private val ids = HashSet<String>()
+    private var owner: String? = null
+    var cards = emptyList<T>()
+        private set
+    var next: Int? = 0
+        private set
+    var total = 0
+        private set
+
+    val paged get() = local == null
+
+    fun reset() {
+        cards = emptyList()
+        ids.clear()
+        next = 0
+    }
+
+    suspend fun load(sort: Int) {
+        val start = next ?: return
+        val account = browser.on(server)
+        val scope = browser.scopeOf(server)
+        if (owner != null && owner != scope) throw FormException("服务器账号已切换，请重新打开媒体库")
+        val batch = local ?: account.libraryPage(library, LibrarySort.entries[sort], start, 100)
+        val fresh = batch.items.filterNot { it.id in ids }
+        val added = withContext(Dispatchers.Default) {
+            val rows = if (batch.paged) fresh else sortLibrary(fresh, sort)
+            rows.map {
+                ensureActive()
+                card(ServerItem(server, it))
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        browser.requireOwner(server, scope, account)
+        owner = scope
+        if (!batch.paged) local = batch
+        batch.items.mapTo(ids) { it.id }
+        cards = if (start == 0) added else cards + added
+        total = if (batch.paged) batch.total else cards.size
+        next = batch.nextStart
+    }
+}
+
+internal fun RecyclerView.onLibraryEnd(more: () -> Unit) {
+    val layout = layoutManager as GridLayoutManager
+    addOnScrollListener(object : RecyclerView.OnScrollListener() {
+        override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+            val last = layout.findLastVisibleItemPosition()
+            if (last >= 0 && last >= layout.itemCount - 2 * layout.spanCount) more()
+        }
+    })
+}
+
+/** 一个媒体库 */
 internal class WallPage(app: EngineTvActivity, private val server: String, private val library: MediaLibrary) : TvPage(app) {
     private val head = LineBox(app, block = true)
     private val heading = app.pageTitle(library.name, "加载中…")
     private val chips = LineBox(app)
     private var hint: View? = null
-    private var items: List<MediaItem> = emptyList()
+    private val data = LibraryWallData(browser, server, library) { app.cards.poster(it) }
     private var sort = 0
     private var sorting: Job? = null
+    private var failed = false
     override val view = wall(Shape.POSTER, head)
 
     override fun start() {
@@ -364,9 +427,15 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
                 if (sort != i) {
                     sort = i
                     for (n in SORTS.indices) (chips.getChildAt(n) as Chip).chosen = n == i
-                    show()
+                    sorting?.cancel()
+                    data.reset()
+                    if (data.paged) view.cards(emptyList())
+                    load()
                 }
             }, linear(start = 12))
+        }
+        view.onLibraryEnd {
+            if (data.next != null && data.next != 0 && !failed && hint == null && sorting?.isActive != true) load()
         }
         load()
     }
@@ -377,42 +446,34 @@ internal class WallPage(app: EngineTvActivity, private val server: String, priva
     private fun load() {
         hint?.let(head::removeView)
         hint = null
-        scope.launch {
+        val first = data.next == 0
+        failed = false
+        sorting = scope.launch {
             try {
-                items = browser.itemsOf(server, library.id)
+                data.load(sort)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                failed = true
+                if (!first) {
+                    view.cards(data.cards + Card("retry", "加载失败 · 重试", EngineBrowser.describe(failure)) {
+                        if (failed) load()
+                    })
+                    return@launch
+                }
                 heading.noteText("")
                 hint = app.hint(Icon.CLOUD_OFF, "加载失败", EngineBrowser.describe(failure), PillButton(app, "重试", Icon.REFRESH, onPress = ::load)).also { head.addView(it, linear(FILL, top = 80)) }
                 app.ready(this@WallPage)
                 return@launch
             }
-            heading.noteText("${items.size} 部")
-            if (items.isEmpty()) hint = app.hint(Icon.VIDEO_LIBRARY_OUTLINED, "这个媒体库是空的", "服务器扫描到影片以后会显示在这里").also { head.addView(it, linear(FILL, top = 80)) }
-            show {
-                view.post {
+            heading.noteText("${data.total} 部")
+            if (data.cards.isEmpty()) hint = app.hint(Icon.VIDEO_LIBRARY_OUTLINED, "这个媒体库是空的", "服务器扫描到影片以后会显示在这里").also { head.addView(it, linear(FILL, top = 80)) }
+            view.cards(data.cards) {
+                if (first) view.post {
                     if (app.top === this@WallPage && !stage.covered && (chips.hasFocus() || app.currentFocus == null))
                         view.focusCard()
                 }
             }
-        }
-    }
-
-    private fun show(then: (() -> Unit)? = null) {
-        sorting?.cancel()
-        val snapshot = items
-        val order = sort
-        val maker = app.cards
-        sorting = scope.launch {
-            // Collation and formatting for a large library must not block remote input.
-            val cards = withContext(Dispatchers.Default) {
-                sortLibrary(snapshot, order).map {
-                    ensureActive()
-                    maker.poster(ServerItem(server, it))
-                }
-            }
-            view.cards(cards, then)
         }
     }
 

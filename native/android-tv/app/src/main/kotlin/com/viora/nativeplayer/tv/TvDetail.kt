@@ -148,7 +148,9 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
 
     private suspend fun load() {
         val first = home
-        listOf(scope.launch { step { loadHome() } }, scope.launch { step { loadTmdb() } }).joinAll()
+        val metadata = listOf(scope.launch { step { loadHome() } }, scope.launch { step { loadTmdb() } })
+        if (!isEpisode) step { showCopies(browser.localCopiesOf(first, series, card)) }
+        metadata.joinAll()
         // Other servers are asked with TMDB's ids when the library had none.
         step { loadCopies() }
         step {
@@ -214,21 +216,25 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         }
     }
 
+    private fun showCopies(batch: List<ServerItem>) {
+        copies = batch
+        for (copy in copies) if (!episodes.containsKey(key(copy))) askEpisodes(copy)
+    }
+
     private suspend fun loadCopies() {
-        // The browsed server answers first; the others join when they are found.
-        val h = home
-        if (h != null) {
-            if (copies.isEmpty()) copies = listOf(parent?.takeIf { isEpisode }?.let { ServerItem(h.serverId, it) } ?: h)
-            copies.forEach(::askEpisodes)
-        }
+        val title = if (isEpisode) parent else item
+        val origin = home?.let { h -> title?.let { ServerItem(h.serverId, it) } }
         try {
-            val title = if (isEpisode) parent else item
+            if (home != null && origin == null) return
             val id = title?.tmdbId ?: (tmdb?.card?.id ?: card?.id)?.toString()
-            if (h == null || title != null) copies = browser.copiesOf(copies.firstOrNull().takeIf { h != null }, series || isEpisode, id, title?.imdbId ?: tmdb?.imdbId)
+            showCopies(browser.copiesOf(origin, series || isEpisode, id, title?.imdbId ?: tmdb?.imdbId,
+                (tmdb?.card ?: card).takeIf { home == null }) { batch ->
+                showCopies(batch)
+                showBelow()
+            })
         } finally {
             copiesKnown = true
         }
-        for (copy in copies) if (!episodes.containsKey(key(copy))) askEpisodes(copy)
         showTop()
     }
 

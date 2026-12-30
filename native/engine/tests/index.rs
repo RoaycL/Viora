@@ -8,7 +8,7 @@ use common::{identity, query, serve};
 use serde_json::{json, Value};
 use viora_engine::ffi::ServerAccount;
 use viora_engine::index::{
-    balanced_latest, group_titles, replace_for_test, sync_index, ServerItem,
+    balanced_latest, group_titles, replace_for_test, sync_index, ServerItem, TitleProbe,
 };
 use viora_engine::models::{ItemKind, MediaItem, ServerKind, UserData};
 use viora_engine::store::Store;
@@ -294,6 +294,43 @@ fn search_by_chinese_pinyin_and_initials() {
         hit.user_data.is_none(),
         "per-user progress stays out of the shared index"
     );
+}
+
+#[test]
+fn detail_copies_match_any_shared_id_or_normalized_alias_and_year() {
+    let store = seeded();
+    let movie = |id, name, year, tmdb| item(id, name, ItemKind::Movie, year, tmdb, 1);
+    let mut rows = vec![
+        movie("imdb", "Other", 1990, Some("conflict")),
+        movie("tvdb", "Another", 1980, None),
+        movie("alias", "別名", 2022, None),
+        movie("name", "時光！", 2024, None),
+        movie("old", "时光", 2021, None),
+        movie("wrong", "时光", 2023, Some("999")),
+        movie("tmdb", "Other", 2020, Some("42")),
+        item("series", "时光", ItemKind::Series, 2023, Some("42"), 1),
+    ];
+    rows[0].imdb_id = Some("tt1".into());
+    rows[1].tvdb_id = Some("90".into());
+    rows[2].original_title = Some("Time (2022)".into());
+    assert!(replace_for_test(&store, "a", &emby_scope("a"), &rows));
+    let probe = TitleProbe {
+        kind: ItemKind::Movie,
+        name: "时光".into(),
+        original_title: Some("ＴＩＭＥ".into()),
+        year: Some(2023),
+        tmdb_id: Some("42".into()),
+        imdb_id: Some("tt1".into()),
+        tvdb_id: Some(" 90 ".into()),
+    };
+    let mut result: Vec<_> = store
+        .index_copies(probe)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.item.id)
+        .collect();
+    result.sort();
+    assert_eq!(result, ["alias", "imdb", "name", "tmdb", "tvdb"]);
 }
 
 #[test]
@@ -794,6 +831,7 @@ fn upgrading_v9_keeps_copy_order_and_searchable_ids_after_replacement() {
         item("fourth", "World", ItemKind::Movie, 2021, None, 20),
         item("fifth", "Earth", ItemKind::Movie, 2021, None, 30),
     ];
+    rows[3].original_title = Some("地 球".into());
     rows[3].imdb_id = Some("tt42".into());
     rows[4].tvdb_id = Some("504".into());
     {
@@ -806,6 +844,16 @@ fn upgrading_v9_keeps_copy_order_and_searchable_ids_after_replacement() {
     common::older_schema(&rusqlite::Connection::open(&path).unwrap(), 9);
     {
         let store = open();
+        let alias = TitleProbe {
+            kind: ItemKind::Movie,
+            name: "地球".into(),
+            original_title: None,
+            year: None,
+            tmdb_id: None,
+            imdb_id: None,
+            tvdb_id: None,
+        };
+        assert_eq!(store.index_copies(alias).unwrap()[0].item.id, "fourth");
         let mut probe = item("q", "星球", ItemKind::Movie, 2021, Some("42"), 0);
         probe.imdb_id = rows[3].imdb_id.clone();
         probe.tvdb_id = rows[4].tvdb_id.clone();

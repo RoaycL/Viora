@@ -11,7 +11,10 @@ use viora_engine::ClientIdentity;
 pub fn older_schema(db: &rusqlite::Connection, version: u32) {
     assert!((7..=9).contains(&version));
     db.execute_batch(
-        "DROP INDEX index_items_search;
+        "ALTER TABLE play_history DROP COLUMN played;
+         DROP INDEX index_items_original;
+         ALTER TABLE index_items DROP COLUMN original_norm;
+         DROP INDEX index_items_search;
          DROP INDEX index_items_initials;
          DROP INDEX index_items_tmdb;
          DROP INDEX index_items_imdb;

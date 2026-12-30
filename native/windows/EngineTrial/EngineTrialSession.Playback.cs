@@ -73,19 +73,19 @@ internal sealed partial class EngineTrialSession
 
         public Task Sample(long actualMs, bool paused) => Record(LastPosition is null ? ReportKind.Start : ReportKind.Progress, actualMs, paused, false);
 
-        public Task Stop(long? actualMs, bool ended)
+        public Task Stop(long? actualMs, bool ended, long? durationMs = null)
         {
             // A failed open is not a view. During an unconfirmed seek keep the last measured
             // position rather than the target, a preview or a spurious shutdown zero.
             try
             {
                 var at = actualMs is > 0 ? actualMs : LastPosition ?? actualMs;
-                return at is long ms ? Record(ReportKind.Stopped, ms, false, ended) : Task.CompletedTask;
+                return at is long ms ? Record(ReportKind.Stopped, ms, false, ended, durationMs) : Task.CompletedTask;
             }
             finally { Dispose(); }
         }
 
-        private async Task Record(ReportKind kind, long ms, bool paused, bool ended)
+        private async Task Record(ReportKind kind, long ms, bool paused, bool ended, long? durationMs = null)
         {
             if (Closed) return;
             var started = Environment.TickCount64;
@@ -93,7 +93,7 @@ internal sealed partial class EngineTrialSession
             try
             {
                 if (!playback.Offline) engine.Owner(playback);
-                flush = run.Record(kind, ms, paused, ended);
+                flush = kind == ReportKind.Stopped ? run.RecordStop(ms, ended, durationMs) : run.Record(kind, ms, paused, ended);
                 LastPosition = ms;
                 if (!flush) return;
                 Interlocked.Increment(ref _references);

@@ -164,9 +164,10 @@ internal sealed partial class EngineTrialSession
             var item = items[i];
             var remote = item.UserData;
             if (_store.LastPlayed(scope, item.Id) is not { } at || remote?.LastPlayedMs > at) continue;
-            var position = _store.ResumePosition(scope, item.Id, remote);
-            if (position == (remote is { Played: false } ? remote.PositionMs : 0) && remote?.LastPlayedMs is not null) continue;
-            items[i] = item with { UserData = new UserData(position, position == 0 && remote?.Played == true, remote?.Favorite == true, at) };
+            if (_store.LocalPlay(scope, item.Id, remote) is { } local)
+                items[i] = item with { UserData = local };
+            else if (remote?.LastPlayedMs is null)
+                items[i] = item with { UserData = new UserData(remote?.PositionMs ?? 0, remote?.Played == true, remote?.Favorite == true, at) };
         }
     }
 

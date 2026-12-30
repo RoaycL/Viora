@@ -284,9 +284,22 @@ internal class MobileActivity : ComponentActivity() {
         }
     }
 
+    fun clearLibraryGrid() {
+        stack.last().anchor = null
+        grid?.submitPosters(emptyList())
+    }
+
     /** A large library needs one bounded, recycling viewport rather than a grid in a ScrollView. */
-    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false, complete: Boolean = true) {
+    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false, complete: Boolean = true, more: (() -> Unit)? = null) {
         val page = stack.last()
+        fun restore(list: RecyclerView) {
+            if (grid !== list) return
+            if (more != null && !complete && (page.anchor?.index ?: -1) >= cards.size) {
+                // Back from a detail beyond page one. Keep the anchor until
+                // enough rows arrive, unless the user starts scrolling.
+                list.post { if (grid === list && page.anchor != null) more() }
+            } else if (complete || more != null) restoreGrid(page, list)
+        }
         val parent = if (body.parent === scroll) {
             scroll.removeView(body)
             content.removeAllViews()
@@ -302,9 +315,7 @@ internal class MobileActivity : ComponentActivity() {
             if (panel.parent !== content) return
             val current = panel.getChildAt(1)
             if (incremental && current is RecyclerView && cards.isNotEmpty()) {
-                current.submitPosters(cards) {
-                    if (grid === current && complete) restoreGrid(page, current)
-                }
+                current.submitPosters(cards) { restore(current) }
                 return
             }
             panel.removeViewAt(1)
@@ -318,9 +329,10 @@ internal class MobileActivity : ComponentActivity() {
         } else {
             val list = posters(cards, horizontal = false)
             grid = list
+            if (more != null) list.onLibraryEnd { if (grid === list) more() }
             parent.addView(list, linear(FILL, 0, weight = 1f))
-            if (complete) restoreGrid(page, list)
-            else if (page.anchor != null) list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            restore(list)
+            if (!complete && page.anchor != null) list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_DRAGGING) page.anchor = null
                 }

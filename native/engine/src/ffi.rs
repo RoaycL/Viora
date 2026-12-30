@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::emby::EmbyClient;
 use crate::fnos::FnosClient;
+use crate::library::{LibraryPage, LibrarySort};
 use crate::log::{self, Level};
 use crate::models::{
     Chapter, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
@@ -212,6 +213,16 @@ impl Client {
         dispatch!(self, "libraries", c => c.libraries().await)
     }
 
+    async fn library_page(
+        &self,
+        library: &MediaLibrary,
+        sort: LibrarySort,
+        start: i32,
+        limit: i32,
+    ) -> Result<(Vec<MediaItem>, i32), Error> {
+        dispatch!(self, "library_page", c => c.library_page(library, sort, start, limit).await)
+    }
+
     /// The whole library without kids-mode filtering: the index keeps every
     /// title and filters when it is read.
     pub(crate) async fn library_items_unfiltered(
@@ -331,6 +342,42 @@ impl ServerAccount {
         let client = self.client.read().await;
         dispatch!(&*client, "library_items", c => c.library_items(&library_id).await)
             .map(|v| self.kids(v))
+    }
+
+    /// Start at zero. Small libraries return as one local-sort snapshot.
+    /// Continue larger ones with next_start and the same server sort.
+    pub async fn library_page(
+        &self,
+        library: MediaLibrary,
+        sort: LibrarySort,
+        start: i32,
+        limit: i32,
+    ) -> Result<LibraryPage, Error> {
+        id_arg("library_id", &library.id)?;
+        limit_arg(limit)?;
+        if !(0..viora_core::catalog::MAX_LIBRARY_ROWS).contains(&start) {
+            return Err(Error::InvalidArgument("invalid library offset".into()));
+        }
+        let client = self.client.read().await;
+        let result = crate::library::browse(
+            start,
+            limit,
+            |offset| client.library_page(&library, sort, offset, limit),
+            |items| self.kids(items),
+        )
+        .await;
+        // Unsupported ordering is a capability issue. Transport failures must
+        // remain retryable and must never trigger an unbounded fallback.
+        if start == 0 && matches!(result, Err(Error::Unsupported(_))) {
+            let items = client.library_items_unfiltered(&library).await?;
+            return Ok(LibraryPage {
+                total: items.len() as i32,
+                items: self.kids(items),
+                next_start: None,
+                paged: false,
+            });
+        }
+        result
     }
 
     pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
