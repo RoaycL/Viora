@@ -302,21 +302,21 @@ internal sealed partial class ShellWindow
 
         async Task Fill(string server, ServerItem[] batch)
         {
+            // Not answered, or answered after 首页 was left, is not "no quality": the next visit to 首页 asks again.
+            void Release() { foreach (var card in batch) owner.QualityAsked.Remove(KeyOf(card)); }
             try
             {
                 var versions = await Engine.VersionsOf(server, batch.Select(o => o.Item.Id).ToArray());
-                if (versions is null)
+                if (versions is null || !Alive())
                 {
-                    // Not answered is not "no quality": the next visit to 首页 asks again.
-                    foreach (var card in batch) owner.QualityAsked.Remove(KeyOf(card));
+                    Release();
                     return;
                 }
-                if (!Alive()) return;
                 // A detail or playback request may have filled the badge meanwhile.
                 foreach (var card in batch)
                     if (!owner.Quality.ContainsKey(KeyOf(card))) HomeQuality(owner, server, card.Item, versions);
             }
-            catch (Exception e) when (Expected(e)) { }
+            catch (Exception e) when (Expected(e)) { Release(); }
         }
     }
 
