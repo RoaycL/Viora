@@ -68,6 +68,8 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
     public ServerAccount Account => account;
     public MediaItem Item => item;
     public PlaybackInfo Info => info;
+    public bool InfoCacheHit { get; init; }
+    public long InfoReady { get; } = Environment.TickCount64;
     public MediaSource[] Sources => info.Sources;
     private readonly List<LocalStream> _relays = [];
     private volatile bool _closed;
@@ -1069,6 +1071,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         _others.TryRemove(id, out _);
         if (_account is { } previous && ServerId is { } previousId) _others[previousId] = (previous, _userId);
         else _account?.Dispose();
+        _playbackInfo.Clear();
         _account = next.Account;
         ServerId = id;
         _userId = next.UserId;
@@ -1084,11 +1087,19 @@ internal sealed partial class EngineTrialSession : IDisposable
         // A signed-in side can already serve results while the primary is offline.
         var account = await CardAccount(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var origin = _account;
-        var cached = nextEpisode && Options.Preload ? NextRequest(account, selected.Item.Id) : null;
-        if (nextEpisode) _nextInfo = null;
-        var info = await (cached ?? account.PlaybackInfo(selected.Item.Id, true));
+        var prepared = _playbackInfo.Take(account, selected.Item.Id, nextEpisode);
+        var cached = Options.Preload ? prepared : null;
+        PlaybackInfo? info = null;
+        if (cached is not null)
+        {
+            // A prepared answer that failed or came back empty is asked for again, never shown as an error.
+            try { info = await cached; }
+            catch (EngineException) { }
+            if (info is not { Sources.Length: > 0 }) (info, cached) = (null, null);
+        }
+        info ??= await account.PlaybackInfo(selected.Item.Id, true);
         if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
-        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin);
+        var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin) { InfoCacheHit = cached is not null };
         CheckCurrent(session);
         return session;
     }
@@ -1225,6 +1236,7 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public void SignOut()
     {
+        _playbackInfo.Clear();
         _loginScope = new();
         ResetSearch();
         lock (_feedWrites) _feedWrites.Clear();

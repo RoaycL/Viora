@@ -260,6 +260,7 @@ internal sealed partial class EngineTrialSession
     /// <summary>Forgets the open connection, not the sign-in: the next use opens it again as the server is saved now.</summary>
     private void Drop(string id)
     {
+        if (AccountOf(id) is { } previous) _playbackInfo.Clear(previous);
         _opening.TryRemove(id, out _);
         if (_others.TryRemove(id, out var side)) side.Account.Dispose();
         if (id != ServerId) return;

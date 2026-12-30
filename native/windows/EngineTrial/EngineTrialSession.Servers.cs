@@ -570,6 +570,7 @@ internal sealed partial class EngineTrialSession
 
     private void Take(string id, ServerAccount account, string? userId)
     {
+        if (AccountOf(id) is { } previous) _playbackInfo.Clear(previous);
         _opening.TryRemove(id, out _);
         if (id == ServerId || ServerId is null)
         {

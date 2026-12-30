@@ -98,6 +98,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private MpvPlayer? _mpv;
     private MpvRenderer? _renderer;
     private ServerStream? _stream;
+    private PlaybackStartup? _startup;
     private PlayerContext? _context;
     private bool _transcoded, _closed, _switching, _finished;
     private TaskCompletionSource<bool>? _openingMedia;
@@ -417,12 +418,19 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private async Task<SkipSegment?> StartupIntro(ServerStream stream)
     {
-        if (stream.StartMs != 0 || stream.Context is not { } context) return null;
-        try { return await _engine.StartupIntro(context.Playback); }
+        try
+        {
+            if (stream.StartMs != 0 || stream.Context is not { } context) return null;
+            return await _engine.StartupIntro(context.Playback);
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             MpvTrace.Write($"intro: {e.GetType().Name}");
             return null;
+        }
+        finally
+        {
+            if (stream.Recorder.Startup is { } startup) startup.IntroReady = Environment.TickCount64;
         }
     }
 
@@ -434,8 +442,10 @@ internal sealed partial class MpvPlayerPage : Grid
         Buffer(mpv);
         if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
         mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
-        mpv.Load(stream.Url.AbsoluteUri, stream.Context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null,
+        var issued = mpv.Load(stream.Url.AbsoluteUri, stream.Context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null,
             startMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri), paused);
+        _startup = stream.Recorder.Startup;
+        _startup?.Load(issued);
     }
 
     private void Buffer(MpvPlayer mpv)
@@ -679,8 +689,15 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.DurationChanged += s => Ui(() => { _durationS = s; _durationText.Text = PlayerRules.Clock(s); });
         mpv.CacheChanged += s => { if (ReferenceEquals(_mpv, mpv)) _cacheS = s; };
         mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); Report(); });
-        mpv.PlaybackRestarted += () => Ui(() =>
+        // Capture on mpv's event thread, before any dispatcher delay.
+        void Timed(Action<long> action)
         {
+            var at = Environment.TickCount64;
+            Ui(() => action(at));
+        }
+        mpv.PlaybackRestarted += () => Timed(at =>
+        {
+            _startup?.Restarted(at);
             if (_openingMedia is { } opening)
             {
                 if (_candidateLoaded) opening.TrySetResult(true);
@@ -696,8 +713,9 @@ internal sealed partial class MpvPlayerPage : Grid
             if (b) CancelPreload();
         });
         mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
-        mpv.FileLoaded += () => Ui(() =>
+        mpv.FileLoaded += () => Timed(at =>
         {
+            _startup?.FileLoaded(at);
             if (_openingMedia is null) LoadedMedia(mpv);
             else _candidateLoaded = true;
         });
@@ -931,6 +949,7 @@ internal sealed partial class MpvPlayerPage : Grid
             _loaded = _clockReady = false;
             _candidateLoaded = false;
             _openingMedia = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (sameTitle) candidate.Recorder.Startup = null; // Already timed by stage=switch.
             LoadMedia(mpv, candidate, sameTitle && paused, start);
             if (!await _openingMedia.Task.WaitAsync(TimeSpan.FromSeconds(30)))
                 throw new FormException("新片源无法播放");
