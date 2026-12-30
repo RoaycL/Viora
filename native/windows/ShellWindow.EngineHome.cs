@@ -440,6 +440,7 @@ internal sealed partial class ShellWindow
         var note = PlayerUi.Note(words, new Border { Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center, Child = PlayerUi.NoteMark(text, 22) }, 24);
         (note.HorizontalAlignment, note.VerticalAlignment, note.Margin, note.IsHitTestVisible) =
             (HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 60), false);
+        note.Tag = text;
         Motion.NoteIn(note, showing);
         Canvas.SetZIndex(note, 40);
         _homeNotice = note;
