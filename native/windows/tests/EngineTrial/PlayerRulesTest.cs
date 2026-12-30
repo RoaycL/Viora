@@ -27,6 +27,11 @@ internal static class PlayerRulesTest
 
         MediaItem[] all = [Item("s0", ItemKind.Episode, season: 0, episode: 1), Item("b1", ItemKind.Episode, season: 2, episode: 1),
             Item("a2", ItemKind.Episode, season: 1, episode: 2), Item("a1", ItemKind.Episode, season: 1, episode: 1)];
+        check(PlayerRules.EpisodeShort(all[2] with { Name = "开端" }, all[3]) == "第 2 集" &&
+            PlayerRules.EpisodeShort(all[1], null) == "第 1 集", "retry names just the episode");
+        check(PlayerRules.EpisodeShort(all[1], all[2]) == "第 2 季 第 1 集" &&
+            PlayerRules.EpisodeShort(all[0], all[2]) == "特别篇 第 1 集", "retry names a new season");
+        check(PlayerRules.EpisodeShort(all[1] with { EpisodeNumber = null }, all[2]) == "下一集", "retry without an episode number");
         check(PlayerRules.Neighbour(all, "a2", 1)?.Id == "b1" && PlayerRules.Neighbour(all, "a2", -1)?.Id == "a1", "next and previous cross seasons in order");
         check(PlayerRules.Neighbour(all, "b1", 1) is null && PlayerRules.Neighbour(all, "s0", 1) is null, "the last episode does not lead to the specials");
         check(PlayerRules.Seasons(all).SequenceEqual([1, 2, 0]), "specials come last");
@@ -105,6 +110,15 @@ internal static class PlayerRulesTest
         }
         check(At(6_000, all[2]) is { Automatic: true } && At(6_000, all[3]) is { Automatic: false }, "the first episode's intro is only offered");
         check(At(950_000, all[2]) is { NextEpisode: true } && At(950_000, all[2], next: false) is { NextEpisode: false }, "credits lead on when there is a next episode");
+        using (var session = modes.Session(all[2]))
+        {
+            session.SetSegments(merged.ToArray());
+            var credits = session.Poll(950_000, 1_000_000, true, 0, true).Action!;
+            session.Activate(credits, 0);
+            session.Start(953_000, null);
+            check(session.Poll(953_000, 1_000_000, true, 4_000, true).Action is null,
+                "reopening the same credits after a failed switch does not start another countdown");
+        }
         check(At(500_000, all[2]) is null, "nothing to skip in the middle");
         SkipSegment[] early = [new(SegmentType.Credits, 900_000, 950_000, "server", 1)];
         check(At(910_000, all[2], segments: early) is { NextEpisode: false }, "a scene after the credits is not lost");
