@@ -76,6 +76,16 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun episodeRetryNamesOnlyTheNumberAndAnyChangeOfSeason() {
+        val current = item(ItemKind.EPISODE, 1, 1)
+        assertEquals("第 2 集", PlayerRules.episodeShort(item(ItemKind.EPISODE, 1, 2).copy(name = "开端"), current))
+        assertEquals("第 2 季 第 1 集", PlayerRules.episodeShort(item(ItemKind.EPISODE, 2, 1), current))
+        assertEquals("特别篇 第 1 集", PlayerRules.episodeShort(item(ItemKind.EPISODE, 0, 1), current))
+        assertEquals("第 1 集", PlayerRules.episodeShort(item(ItemKind.EPISODE, 2, 1), null))
+        assertEquals("下一集", PlayerRules.episodeShort(item(ItemKind.EPISODE, 2), current))
+    }
+
+    @Test
     fun missingSeriesNamesCannotEraseUnrelatedContinueWatchingCards() {
         val a = item(ItemKind.EPISODE, 1, 1).copy(seriesName = null, seriesId = "same")
         val b = a.copy(id = "second", seriesName = "", seriesId = null)
