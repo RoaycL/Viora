@@ -193,7 +193,9 @@ internal sealed partial class EngineTrialSession
                     if (same is null) return [];
                     target = same;
                 }
-                var info = await account.PlaybackInfo(target.Id, true);
+                if (!ReferenceEquals(account, AccountOf(copy.ServerId))) return [];
+                var info = await _playbackInfo.Request(account, target.Id);
+                if (!ReferenceEquals(account, AccountOf(copy.ServerId))) return [];
                 return info.Sources.Select(s => new PlayerSource(copy.ServerId, ServerName(copy.ServerId), KindOf(copy.ServerId), target, s)).ToArray();
             }
             catch (EngineException) { return Array.Empty<PlayerSource>(); }
@@ -322,7 +324,8 @@ internal sealed partial class EngineTrialSession
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
     {
         if (await CardAccount(server) is not { } account) return [];
-        var info = await account.PlaybackInfo(item.Id, true);
+        var info = await _playbackInfo.Request(account, item.Id);
+        if (!ReferenceEquals(account, AccountOf(server))) return [];
         return info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), item, s)).ToArray();
     }
 

@@ -9,6 +9,37 @@ using uniffi.viora_engine;
 
 namespace Viora.WinUI.EngineTrial;
 
+// Monotonic milestones for one viewing. Report adjacent intervals so the stages
+// add up to total, including any waiting for the chooser or the renderer.
+internal sealed class PlaybackStartup(long started, long info, long stream, bool cacheHit, bool local, ServerKind? kind)
+{
+    public long IntroReady { get; set; }
+    private long _load;
+    private long? _loaded;
+    private bool _reported;
+
+    public void Load(long at)
+    {
+        _load = at;
+        _loaded = null;
+    }
+
+    public void FileLoaded(long at)
+    {
+        if (at >= _load) _loaded ??= at;
+    }
+
+    public void Restarted(long at)
+    {
+        if (_reported || _loaded is not { } loaded || at < loaded) return;
+        _reported = true;
+        var serverKind = kind switch { null => "unknown", ServerKind.Fnos => "fnOS", var k => k.ToString() };
+        AppLog.Write($"operation=playback stage=startup info={info - started} cache={(cacheHit ? "hit" : "miss")} " +
+            $"stream={stream - info} intro={IntroReady - stream} load={_load - IntroReady} loaded={loaded - _load} " +
+            $"firstFrame={at - loaded} total={at - started} local={(local ? "true" : "false")} serverKind={serverKind}");
+    }
+}
+
 internal sealed partial class EngineTrialSession
 {
     public event Action<string>? PlaybackWarning;
@@ -117,6 +148,7 @@ internal sealed partial class EngineTrialSession
     {
         private readonly string _id = Guid.NewGuid().ToString("N");
         private int _references = 1;
+        public PlaybackStartup? Startup { get; set; }
         public long? LastPosition { get; private set; }
         public bool Closed { get; private set; }
 
