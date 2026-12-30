@@ -450,6 +450,13 @@ internal sealed partial class ShellWindow
                 bool Current() => _open && ReferenceEquals(ticket, _asked.GetValueOrDefault(key));
                 _ = Run(async () =>
                 {
+                    var local = await Engine.DownloadedSource(server, item.Id);
+                    if (!Current()) return;
+                    if (local is not null)
+                    {
+                        _options.Add(local);
+                        ShowSelection();
+                    }
                     PlayerSource[] found = [];
                     try
                     {
@@ -464,6 +471,8 @@ internal sealed partial class ShellWindow
                         if (Current())
                         {
                             _asked[key] = null;
+                            if (local is not null && found.Any(o => o.VersionKey == local.VersionKey))
+                                _options.RemoveAll(o => o.VersionKey == local.VersionKey);
                             _options.AddRange(found);
                             if (_home is { } home && home.ServerId == server && home.Item.Id == item.Id) Renew(server, [home.Item]);
                         }

@@ -40,6 +40,9 @@ internal class CardMaker(private val app: EngineTvActivity) {
     fun play(o: ServerItem) {
         app.scope.launch {
             try {
+                browser.localCopy(o.serverId, o.item.id, browser.scopeOf(o.serverId))?.let {
+                    return@launch app.play(browser.downloadedSource(it))
+                }
                 val options = browser.ranked(browser.sourcesOf(o.serverId, o.item), o.serverId)
                 val best = options.firstOrNull() ?: throw FormException("没有可播放的版本")
                 app.play(best)

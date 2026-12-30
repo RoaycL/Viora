@@ -316,6 +316,12 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         pending++
         scope.launch {
             step {
+                val local = browser.localCopy(server, one.id, browser.scopeOf(server))?.let(browser::downloadedSource)
+                if (asked !== batch) return@step
+                if (local != null) {
+                    options += local
+                    showBelow()
+                }
                 var found: List<PlayerSource> = emptyList()
                 try {
                     // The index does not know how far a movie was watched.
@@ -326,6 +332,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
                         pending--
                         options.removeAll { it.serverId == server && it.item.id == one.id }
                         options += found
+                        if (local != null && found.none(local::sameVersion)) options += local
                     }
                 }
             }

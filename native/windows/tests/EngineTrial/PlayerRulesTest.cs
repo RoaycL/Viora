@@ -120,10 +120,11 @@ internal static class PlayerRulesTest
         session.SaveMark("A", episode, new ManualMark(null, 90_000, null));
         check(session.Mark("A", Item("e2", ItemKind.Episode, season: 1, episode: 2)).IntroEndMs == 90_000, "a mark serves the whole season");
         check(session.Mark("A", Item("e3", ItemKind.Episode, season: 2, episode: 1)).IsEmpty, "another season has its own");
-        check(session.Mark("B", episode).IsEmpty, "same series ID on another server does not reuse a local mark");
-        session.SaveMark("B", episode, new ManualMark(null, 30_000, null));
+        var copy = episode with { Id = "other", SeriesId = "show-b" };
+        check(session.Mark("B", copy).IntroEndMs == 90_000, "the same series on another server shares the mark");
+        session.SaveMark("B", copy, new ManualMark(null, 30_000, null));
+        check(session.Mark("A", episode).IntroEndMs == 30_000 && session.MarkCount == 1, "editing updates one shared mark");
         session.SaveMark("A", episode, new ManualMark());
-        check(session.Mark("A", episode).IsEmpty && session.Mark("B", episode).IntroEndMs == 30_000, "clearing a mark is scoped to the playback server");
-        session.SaveMark("B", episode, new ManualMark());
+        check(session.Mark("B", copy).IsEmpty && session.MarkCount == 0, "clearing the season removes its shared mark");
     }
 }

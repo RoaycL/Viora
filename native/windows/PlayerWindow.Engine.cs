@@ -29,13 +29,14 @@ internal sealed record ServerStream(
     public Func<Task<(uniffi.viora_engine.DanmakuComment[] Comments, long ShiftMs)?>>? Danmaku { get; init; }
     /// <summary>在线字幕 (OpenSubtitles / 射手网) for this title: the 字幕 menu offers a search.</summary>
     public Func<Task<ServerOnlineSubtitles>>? OnlineSubtitles { get; init; }
-    /// <summary>What the mpv player page also shows and switches; null for a downloaded file.</summary>
+    /// <summary>The title and controls shared by downloaded and streamed files.</summary>
     public PlayerContext? Context { get; init; }
 }
 
 /// <summary>The title behind a stream: its versions, episodes, danmaku and 片头片尾.</summary>
 internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string ServerId, uniffi.viora_engine.MediaSource Source)
 {
+    public required TrialPlayback Playback { get; init; }
     public string VersionKey => PlayerSource.KeyFor(ServerId, Item, Source);
     public IReadOnlyList<PlayerSource> Sources { get; init; } = [];
     /// <summary>What the open detail page lists for this version (every server): null when no page lists it.</summary>

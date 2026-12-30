@@ -301,9 +301,15 @@ private class MobileDetail(
 
     private fun loadSource(copy: ServerItem) {
         sourceJobs += request(source = true) {
+            val local = browser.localCopy(copy.serverId, copy.item.id, browser.scopeOf(copy.serverId))?.let(browser::downloadedSource)
+            if (local != null) {
+                sources += local
+                render()
+            }
             val found = browser.sourcesOf(copy.serverId, copy.item)
             currentCoroutineContext().ensureActive()
             val fresh = home?.takeIf { it.serverId == copy.serverId && it.item.id == copy.item.id }
+            if (local != null && found.any(local::sameVersion)) sources.removeAll(local::sameVersion)
             sources += if (fresh == null) found else found.map { it.copy(item = fresh.item) }
         }
     }
@@ -348,7 +354,8 @@ private class MobileDetail(
             }
             fun start(ms: Long?) {
                 work {
-                    browser.requireOwner(chosen.serverId, chosen.accountScope)
+                    if (browser.localCopy(chosen.serverId, chosen.item.id, chosen.accountScope, chosen.source.id) == null)
+                        browser.requireOwner(chosen.serverId, chosen.accountScope)
                     val start = ms ?: browser.resumeAcross(ranked, chosen)
                     browser.rememberServer(chosen.item, chosen.serverId)
                     play(EnginePlayerActivity.intent(app, chosen, start))
@@ -403,9 +410,8 @@ private class MobileDetail(
             if (!updatingDownload) work {
                 updatingDownload = true
                 try {
-                    browser.requireOwner(o.serverId, o.accountScope)
                     if (state == DownloadState.DONE) {
-                        val entry = withContext(Dispatchers.IO) { browser.downloads(downloadDir).playable(o.serverId, o.item.id, o.accountScope, o.source.id) }
+                        val entry = browser.localCopy(o.serverId, o.item.id, o.accountScope, o.source.id)
                         if (entry == null || entry.source.id != o.source.id) toast("离线文件不完整，请在下载页重新下载")
                         else play(EnginePlayerActivity.offline(app, entry))
                     } else {

@@ -147,8 +147,6 @@ internal sealed partial class EngineTrialSession
     /// <summary>What the player calls itself to the server: the user's own text, else Viora's.</summary>
     public string PlayerUserAgent(string server) => PlaybackUserAgent(_store.Server(server));
 
-    private const string MarksKey = "player.manualSegments";
-
     public PlayerPreferences Player => new(Settings);
 
     /// <summary>The versions already known, as the panel shows them.</summary>
@@ -166,9 +164,11 @@ internal sealed partial class EngineTrialSession
     /// Every version of this movie or episode on every saved server, through the local index:
     /// other copies on this server and copies elsewhere. A server that fails is left out.
     /// </summary>
-    public async Task<IReadOnlyList<PlayerSource>> SourcesEverywhere(MediaItem item)
+    public async Task<IReadOnlyList<PlayerSource>> SourcesEverywhere(TrialPlayback playback)
     {
-        if (ServerId is not { } here) return [];
+        if (!AllowsPlayback(playback)) return [];
+        var item = playback.Item;
+        var here = playback.ServerId;
         var episode = item.Kind == ItemKind.Episode;
         var titleId = episode ? item.SeriesId : item.Id;
         var name = episode ? item.SeriesName : item.Name;
@@ -183,7 +183,7 @@ internal sealed partial class EngineTrialSession
         {
             try
             {
-                var account = copy.ServerId == here ? Account : _others.TryGetValue(copy.ServerId, out var side) ? side.Account : null;
+                var account = AccountOf(copy.ServerId);
                 if (account is null) return [];
                 var target = copy.Item;
                 if (episode)
@@ -300,8 +300,23 @@ internal sealed partial class EngineTrialSession
 
     private ServerAccount? AccountOf(string server) => server == ServerId ? Account : _others.TryGetValue(server, out var side) ? side.Account : null;
 
-    public async Task<MediaItem[]> EpisodesOf(ServerItem series) =>
-        await CardAccount(series.ServerId) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+    public async Task<MediaItem[]> EpisodesOf(ServerItem series)
+    {
+        var server = series.ServerId;
+        var scope = ScopeOf(server);
+        var local = await Task.Run(() => _store.DownloadedEpisodes(server, scope, series.Item.Id));
+        async Task<MediaItem[]> Remote() =>
+            await CardAccount(server) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+        if (local.Length == 0) return await Remote();
+        try
+        {
+            var remote = await Remote().WaitAsync(TimeSpan.FromSeconds(3));
+            if (remote.Length > 0) return remote;
+        }
+        catch (Exception e) when (e is EngineException or TimeoutException or FormException) { }
+        return ScopeOf(server) == scope && _store.Server(server) is { } record && VioraEngineMethods.ParentalServerVisible(record)
+            ? local : [];
+    }
 
     /// <summary>The versions of one movie or episode on its server.</summary>
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
@@ -397,8 +412,25 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>A whole series' episodes, for 选集 and 下一集.</summary>
-    public Task<MediaItem[]> SeriesEpisodes(MediaItem episode) =>
-        episode.SeriesId is { } id ? Account.Episodes(id, null) : Task.FromResult<MediaItem[]>([]);
+    public async Task<MediaItem[]> SeriesEpisodes(TrialPlayback playback)
+    {
+        if (playback.Item.SeriesId is not { Length: > 0 } id) return [];
+        var account = PlaybackAccount(playback);
+        if (playback.Download is not { } entry)
+            return account is null ? [] : await account.Episodes(id, null);
+        if (!AllowsPlayback(playback)) return [];
+        if (account is not null)
+        {
+            try
+            {
+                var episodes = await account.Episodes(id, null).WaitAsync(TimeSpan.FromSeconds(3));
+                if (!AllowsPlayback(playback)) return [];
+                if (episodes.Any(e => e.Id == entry.Item.Id)) return episodes;
+            }
+            catch (Exception e) when (e is EngineException or TimeoutException) { }
+        }
+        return await Task.Run(() => _store.DownloadedEpisodes(entry.ServerId, entry.Account, id));
+    }
 
     // ---- 弹幕: search by hand, pick an episode, shift. ----
 
@@ -412,8 +444,6 @@ internal sealed partial class EngineTrialSession
     }
 
     public bool DanmakuReady => DanmakuSources() is not null;
-
-    public DanmakuTarget DanmakuTargetOf(MediaItem item) => VioraEngineMethods.DanmakuTarget(ServerId ?? "", item);
 
     public Task<DanmakuAnime[]> DanmakuFind(DanmakuTarget target, string keyword) => DanmakuSources() is { } config
         ? VioraEngineMethods.DanmakuSearch(config, keyword, target.Season, target.Movie) : Task.FromResult<DanmakuAnime[]>([]);
@@ -441,34 +471,12 @@ internal sealed partial class EngineTrialSession
 
     // ---- 片头片尾标记 (one per season or movie, on this device like the stable app). ----
 
-    private string MarkKey(string serverId, MediaItem item, JsonObject all)
-    {
-        var local = item.Kind == ItemKind.Episode
-            ? $"{serverId}/{item.SeriesId ?? item.Id}#s{item.SeasonNumber ?? 0}" : $"{serverId}/{item.Id}";
-        if (all.Count == 0 || all.ContainsKey(local)) return local;
-        return _store.LegacyMarkKey(serverId, item) is { } key && all.ContainsKey(key) ? key : local;
-    }
-
-    private JsonObject Marks()
-    {
-        try { return _store.Setting(MarksKey) is { } json && JsonNode.Parse(json) is JsonObject o ? o : new JsonObject(); }
-        catch (System.Text.Json.JsonException) { return new JsonObject(); }
-    }
-
     public ManualMark Mark(string serverId, MediaItem item)
     {
-        var all = Marks();
-        if (all[MarkKey(serverId, item, all)] is not JsonObject o) return new ManualMark();
-        long? Ms(string key) => o[key] is JsonValue v && v.TryGetValue<long>(out var ms) ? ms : null;
-        return new ManualMark(Ms("introStart"), Ms("introEnd"), Ms("creditsFromEnd"));
+        var mark = _store.SegmentMark(serverId, item);
+        return new ManualMark(mark.IntroStartMs, mark.IntroEndMs, mark.CreditsFromEndMs);
     }
 
-    public void SaveMark(string serverId, MediaItem item, ManualMark mark)
-    {
-        var all = Marks();
-        var key = MarkKey(serverId, item, all);
-        if (mark.IsEmpty && mark.IntroStartMs is null) all.Remove(key);
-        else all[key] = new JsonObject { ["introStart"] = mark.IntroStartMs, ["introEnd"] = mark.IntroEndMs, ["creditsFromEnd"] = mark.CreditsFromEndMs };
-        _store.SetSetting(MarksKey, all.ToJsonString());
-    }
+    public void SaveMark(string serverId, MediaItem item, ManualMark mark) =>
+        _store.SaveSegmentMark(serverId, item, new SegmentMark(mark.IntroStartMs, mark.IntroEndMs, mark.CreditsFromEndMs));
 }

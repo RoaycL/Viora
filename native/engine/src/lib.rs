@@ -41,6 +41,7 @@ pub mod webdav;
 uniffi::setup_scaffolding!("viora_engine");
 
 pub use error::EngineError;
+pub use legacy_media::SegmentMark;
 /// Short alias used inside the crate and by Rust callers.
 pub use error::EngineError as Error;
 

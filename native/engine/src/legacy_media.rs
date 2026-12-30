@@ -55,8 +55,45 @@ fn owner(db: &Connection, server: &str) -> Result<Option<String>, Error> {
     .map_err(storage)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, uniffi::Record)]
+pub struct SegmentMark {
+    pub intro_start_ms: Option<i64>,
+    pub intro_end_ms: Option<i64>,
+    pub credits_from_end_ms: Option<i64>,
+}
+
+fn marks(db: &Connection) -> Result<serde_json::Map<String, Value>, Error> {
+    Ok(Store::read_setting(db, MARKS.into())?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
+}
+
 // The stable player identified a series by *its* provider IDs, never by
 // those of an individual episode. A cold index must not match some other show.
+impl Store {
+    // Prefer the stable work key, then an edit made before the series was
+    // indexed, then the old native per-server key. Never use an episode ID
+    // or its air year as the identity of a whole series.
+    fn mark_keys(&self, server: String, item: MediaItem) -> Result<Vec<String>, Error> {
+        let mut keys = vec![];
+        if item.kind == ItemKind::Episode {
+            let season = item.season_number.unwrap_or(0);
+            let name = normalize_title(item.series_name.as_deref().unwrap_or_default());
+            if !name.is_empty() {
+                keys.push(format!("title:series:{name}:#s{season}"));
+            }
+            let id = item.series_id.as_ref().unwrap_or(&item.id);
+            keys.push(format!("{server}/{id}#s{season}"));
+        } else {
+            keys.push(format!("{server}/{}", item.id));
+        }
+        if let Some(key) = self.legacy_mark_key(server, item)? {
+            keys.insert(0, key);
+        }
+        Ok(keys)
+    }
+}
+
 #[uniffi::export]
 impl Store {
     pub fn legacy_mark_key(
@@ -90,13 +127,14 @@ impl Store {
             };
             serde_json::from_str(&raw)
                 .map_err(|_| Error::Storage("legacy mark: invalid series metadata".into()))?
+        } else if item.kind == ItemKind::Episode {
+            return Ok(None);
         } else {
             item
         };
         let kind = match title.kind {
             ItemKind::Movie => "movie",
             ItemKind::Series => "series",
-            ItemKind::Episode => "episode",
             _ => return Ok(None),
         };
         for (provider, id) in [
@@ -111,6 +149,57 @@ impl Store {
         let year = title.year.map(|n| n.to_string()).unwrap_or_default();
         let name = normalize_title(&title.name);
         Ok((!name.is_empty()).then(|| format!("title:{kind}:{name}:{year}{season}")))
+    }
+
+    pub fn segment_mark(&self, server_id: String, item: MediaItem) -> Result<SegmentMark, Error> {
+        let keys = self.mark_keys(server_id, item)?;
+        let all = marks(&self.conn())?;
+        let Some(mark) = keys
+            .iter()
+            .find_map(|k| all.get(k).filter(|v| v.is_object()))
+        else {
+            return Ok(SegmentMark::default());
+        };
+        Ok(SegmentMark {
+            intro_start_ms: mark["introStart"].as_i64(),
+            intro_end_ms: mark["introEnd"].as_i64(),
+            credits_from_end_ms: mark["creditsFromEnd"].as_i64(),
+        })
+    }
+
+    pub fn save_segment_mark(
+        &self,
+        server_id: String,
+        item: MediaItem,
+        mark: SegmentMark,
+    ) -> Result<(), Error> {
+        let keys = self.mark_keys(server_id, item)?;
+        let mut db = self.conn();
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let mut all = marks(&tx)?;
+        for key in &keys {
+            all.remove(key);
+        }
+        // A start alone is a valid in-progress edit.
+        if mark != SegmentMark::default() {
+            all.insert(
+                keys[0].clone(),
+                json!({"introStart":mark.intro_start_ms,
+                "introEnd":mark.intro_end_ms,"creditsFromEnd":mark.credits_from_end_ms}),
+            );
+        }
+        Store::write_setting(&tx, MARKS.into(), Some(Value::Object(all).to_string()))?;
+        tx.commit().map_err(storage)
+    }
+
+    pub fn segment_mark_count(&self) -> Result<i32, Error> {
+        Ok(marks(&self.conn())?.len() as i32)
+    }
+
+    pub fn clear_segment_marks(&self) -> Result<(), Error> {
+        self.set_setting(MARKS.into(), None)
     }
 
     pub fn import_legacy_media(

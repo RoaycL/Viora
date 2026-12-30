@@ -144,26 +144,23 @@ async fn downloads_plays_offline_and_never_stores_the_address() {
     let observer = Arc::new(Observer(Arc::downgrade(&d), Mutex::default()));
     d.set_listener(Some(observer.clone()));
     let offline = |account: &str| {
-        store
-            .clone()
-            .open_playback(
-                "srv".into(),
-                account.into(),
-                None,
-                hit.source.clone(),
-                None,
-                Some(hit.id.clone()),
-            )
-            .unwrap()
+        store.clone().open_playback(
+            "srv".into(),
+            account.into(),
+            None,
+            hit.source.clone(),
+            None,
+            Some(hit.id.clone()),
+        )
     };
     use viora_engine::models::ReportKind::*;
-    assert!(offline("other").record(Progress, 50, false, false).is_err());
-    let run = offline("acc");
+    assert!(offline("other").is_err());
+    let run = offline("acc").unwrap();
     assert!(!run.record(Start, 61_000, false, false).unwrap());
     assert!(!run.record(Progress, 32_000, true, false).unwrap());
     assert!(!run.record(Stopped, 79_000, false, true).unwrap());
     assert_eq!(*observer.1.lock().unwrap(), [(32_000, false), (0, true)]);
-    assert!(store.pending_reports().unwrap().is_empty());
+    assert_eq!(store.pending_reports().unwrap()[0].source_id, hit.source.id);
     drop(run);
     // Neither the token header nor the api_key ever reach the database.
     drop(d);

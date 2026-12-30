@@ -42,6 +42,7 @@ internal sealed partial class EngineTrialSession
     public async Task<PlayerSource[]> NextSources(string server, MediaItem episode, long needMs)
     {
         if (!Options.Preload || AccountOf(server) is not { } account) return [];
+        if (await LocalCopy(server, episode.Id, null) is not null) return [];
         var request = NextRequest(account, episode.Id, needMs);
         if (request is null)
         {
@@ -59,6 +60,7 @@ internal sealed partial class EngineTrialSession
         if (cancel.IsCancellationRequested) return;
         var options = Options;
         if (!options.Preload || AccountOf(o.ServerId) is not { } account) return;
+        if (await LocalCopy(o.ServerId, o.Item.Id, o.Source.Id) is not null || cancel.IsCancellationRequested) return;
         var key = o.VersionKey;
         var now = DateTime.UtcNow;
         foreach (var pair in _warmed)

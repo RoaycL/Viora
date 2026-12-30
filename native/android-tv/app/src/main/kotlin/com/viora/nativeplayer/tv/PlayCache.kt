@@ -123,7 +123,7 @@ internal object PlayCache {
 /** Preloads one version as 设置 → 播放 asks for. */
 internal suspend fun EngineBrowser.preload(context: Context, o: PlayerSource, atMs: Long) {
     val options = options
-    if (!options.preload) return
+    if (!options.preload || localCopy(o.serverId, o.item.id, o.accountScope, o.source.id) != null) return
     PlayCache.warm(context, PlayCache.key(o.accountScope, o.source), o.source, atMs, options.warmMb.toLong() shl 20) {
         val account = on(o.serverId)
         requireOwner(o.serverId, o.accountScope, account)

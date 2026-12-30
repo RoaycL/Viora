@@ -404,6 +404,7 @@ internal class HomePage(app: EngineTvActivity) : TvPage(app) {
             delay(800)
             if (!browser.options.preload) return@launch
             quietly {
+                if (browser.localCopy(o.serverId, o.item.id, browser.scopeOf(o.serverId)) != null) return@quietly
                 val best = browser.ranked(browser.sourcesOf(o.serverId, o.item), o.serverId).firstOrNull() ?: return@quietly
                 browser.preload(app.applicationContext, best, browser.resumePosition(best))
             }
