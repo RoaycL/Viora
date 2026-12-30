@@ -94,6 +94,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly TextBlock _errorText = PlayerUi.Text(22, color: 0xFFFF6B6B);
     private readonly Border _toast;
     private readonly TextBlock _toastText = PlayerUi.Text(20);
+    private readonly Border _toastMark = new() { Width = 24, Height = 24, VerticalAlignment = VerticalAlignment.Center };
     private readonly PlayerMenu _menu = new();
     private PlayerAdjuster? _adjuster;
 
@@ -163,7 +164,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _info = BuildInfo();
         _seekBar.InfoPanel = _info;
         _error = BuildError();
-        _toast = PlayerUi.Glass(30, new Thickness(32, 16, 32, 16), _toastText);
+        _toast = PlayerUi.Note(_toastText, _toastMark);
 
         DispatcherQueueTimer Timer(double ms, Action run, bool repeat)
         {
@@ -175,7 +176,7 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         _tick = Timer(250, Tick, true);
         _report = Timer(2_000, Report, true);
-        _toastTimer = Timer(2_000, () => _toast.Visibility = Visibility.Collapsed, false);
+        _toastTimer = Timer(2_000, () => Motion.NoteOut(_toast, () => _toast.Visibility = Visibility.Collapsed), false);
         _seekTimer = Timer(800, CommitSeek, false);
         _countdownTimer = Timer(1_000, Countdown, true);
         _volumeTimer = Timer(800, SaveVolume, false);
@@ -1603,8 +1604,11 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Toast(string message, double seconds = 2)
     {
+        var showing = _toast.Visibility == Visibility.Visible && _toast.Opacity > 0.5;
         _toastText.Text = message;
+        _toastMark.Child = PlayerUi.NoteMark(message, 24);
         _toast.Visibility = Visibility.Visible;
+        Motion.NoteIn(_toast, showing);
         _toastTimer.Stop();
         _toastTimer.Interval = TimeSpan.FromSeconds(seconds);
         _toastTimer.Start();

@@ -426,20 +426,21 @@ internal sealed partial class ShellWindow
     {
         _homeNoticeTimer?.Stop();
         _homeNoticeTimer = null;
-        if (!_exiting && _homeNotice is { } note) _root.Children.Remove(note);
+        if (!_exiting && _homeNotice is { } note) Motion.NoteOut(note, () => _root.Children.Remove(note));
         _homeNotice = null;
     }
 
     private void SayOnHome(string text, int seconds = 5)
     {
         if (_exiting) return;
-        ClearHomeNotice();
-        var words = new TextBlock { Text = text, FontFamily = BodyFont, FontSize = 18, Foreground = White, TextWrapping = TextWrapping.Wrap };
-        var note = new Border
-        {
-            Child = words, Background = Brush(0xE61C1E25), CornerRadius = new CornerRadius(20), Padding = new Thickness(24, 12, 24, 12), MaxWidth = 700,
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 60), IsHitTestVisible = false,
-        };
+        // A note already showing is replaced in place with a nudge; a new one rises in.
+        var showing = _homeNotice is not null;
+        if (_homeNotice is { } old) { _homeNoticeTimer?.Stop(); _homeNoticeTimer = null; _root.Children.Remove(old); _homeNotice = null; }
+        var words = new TextBlock { Text = text, FontFamily = BodyFont, FontSize = 18, Foreground = White, TextWrapping = TextWrapping.Wrap, MaxWidth = 620, VerticalAlignment = VerticalAlignment.Center };
+        var note = PlayerUi.Note(words, new Border { Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center, Child = PlayerUi.NoteMark(text, 22) }, 24);
+        (note.HorizontalAlignment, note.VerticalAlignment, note.Margin, note.IsHitTestVisible) =
+            (HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(0, 0, 0, 60), false);
+        Motion.NoteIn(note, showing);
         Canvas.SetZIndex(note, 40);
         _homeNotice = note;
         _root.Children.Add(note);

@@ -41,7 +41,12 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
     FocusBox(context, size / 2f, zoom = 1.06f, ring = false) {
     private val glyph = if (icon == null) DanmakuGlyph(context) else ImageView(context).apply { setImageDrawable(IconDrawable(icon, Tv.WHITE)) }
     private var touchFill: Int? = null
-    private val ink get() = if (isFocused || touchFill == Tv.ACCENT) Tv.INK else if (isEnabled) Tv.WHITE else Tv.TEXT3
+    private val ink get() = when {
+        touchFill != null -> if (isFocused || touchFill == Tv.ACCENT) Tv.INK else if (isEnabled) Tv.WHITE else Tv.TEXT3
+        !isEnabled -> Tv.TEXT3
+        // On a TV the white disc fades in under the icon and the icon turns dark with it.
+        else -> Motion.mix(Tv.WHITE, Tv.INK, level)
+    }
 
     init {
         glows = false
@@ -49,16 +54,20 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
         layoutParams = linear(size, size, start = 4, end = 4)
         addView(glyph, frame(if (icon == null) 34 else iconSize, if (icon == null) 34 else iconSize, Gravity.CENTER))
         onOpen = onPress
+        fill = Tv.WHITE
         paint = { repaint() }
+        shade = { tintGlyph() }
     }
+
+    private fun tintGlyph() { if (glyph is DanmakuGlyph) glyph.ink = ink else (glyph as ImageView).tint(ink) }
 
     private fun repaint() {
         val fill = touchFill
         if (fill != null) {
             background = touchCapsule(if (isFocused) Tv.WHITE else fill, if (fill == Tv.ACCENT) 4 else 10, circle = true)
             setPadding(0, 0, 0, 0)
-        } else background = if (isFocused) Tv.round(Tv.WHITE, radius) else null
-        if (glyph is DanmakuGlyph) glyph.ink = ink else (glyph as ImageView).tint(ink)
+        } else background = null
+        tintGlyph()
     }
 
     override fun setEnabled(enabled: Boolean) {
@@ -78,6 +87,7 @@ internal class OsdIcon(context: Context, icon: Icon?, name: String, size: Int = 
 
     fun forTouch(fill: Int = TOUCH_FILL) = apply {
         touchFill = fill
+        this.fill = 0
         layoutParams = linear(BUTTON, BUTTON)
         val scale = when {
             fill == Tv.ACCENT -> 1.1f
@@ -110,7 +120,7 @@ private class DanmakuGlyph(context: Context) : View(context) {
         canvas.drawText("弹", x, y - (word.ascent() + word.descent()) / 2, word)
         if (on) return
         line.strokeWidth = 4f
-        line.color = if (ink == Tv.INK) Tv.WHITE else Tv.INK
+        line.color = if (android.graphics.Color.red(ink) < 128) Tv.WHITE else Tv.INK
         canvas.drawLine(x - 12, y + 12, x + 12, y - 12, line)
         line.strokeWidth = 2.6f
         line.color = ink
@@ -137,10 +147,13 @@ internal class OsdText(context: Context, label: String, private val chosen: Bool
                 setPadding(0, 0, 0, 0)
                 words.setTextColor(if (focused || chosen) Tv.INK else Tv.WHITE)
             } else {
-                background = if (focused) Tv.round(Tv.WHITE, radius) else if (chosen) Tv.round(0x33FFFFFF, radius) else null
-                words.setTextColor(if (focused) Tv.INK else Tv.WHITE)
+                background = if (chosen) Tv.round(0x33FFFFFF, radius) else null
                 if (focused) words.setShadowLayer(0f, 0f, 0f, 0) else words.onPicture()
             }
+        }
+        if (!touch) {
+            fill = Tv.WHITE
+            shade = { words.setTextColor(Motion.mix(Tv.WHITE, Tv.INK, it)) }
         }
     }
 
@@ -396,7 +409,9 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
 /** 「跳过片头」 / 「下一集」: OK presses it wherever the focus is. */
 internal class SkipPill(context: Context, label: String, icon: Icon, private val total: Int = 0) : LinearLayout(context) {
     private val number = context.text(18, Tv.INK, Tv.BOLD)
-    private var left = total
+    /** What the ring shows, in seconds; it runs down smoothly between the whole seconds. */
+    private var left = total.toFloat()
+    private var running: android.animation.ValueAnimator? = null
 
     init {
         val touch = (context as? EnginePlayerActivity)?.stage?.touchPlayer == true
@@ -418,7 +433,7 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
                     ring.color = 0x260B0C10
                     canvas.drawOval(rect, ring)
                     ring.color = Tv.INK
-                    canvas.drawArc(rect, -90f, 360f * left / total, false, ring)
+                    canvas.drawArc(rect, -90f, 360f * left.coerceAtLeast(0f) / total, false, ring)
                 }
             }, linear(40, 40, end = 12))
         } else setPadding(30, 16, 22, 16)
@@ -433,9 +448,26 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
     }
 
     fun count(seconds: Int) {
-        left = seconds
         number.text = "$seconds"
-        if (childCount > 0) getChildAt(0).invalidate()
+        running?.cancel()
+        val dial = if (childCount > 0) getChildAt(0) else null
+        if (!Motion.on || dial == null) {
+            left = seconds.toFloat()
+            dial?.invalidate()
+            return
+        }
+        // From this second to the next one over a second, so the ring drains instead of ticking.
+        running = android.animation.ValueAnimator.ofFloat(seconds.toFloat(), seconds - 1f).apply {
+            duration = 1_000
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { left = it.animatedValue as Float; dial?.invalidate() }
+            start()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        running?.cancel()
+        super.onDetachedFromWindow()
     }
 }
 

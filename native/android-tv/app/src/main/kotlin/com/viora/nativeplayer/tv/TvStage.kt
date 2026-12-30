@@ -36,16 +36,9 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
     /** The pages. */
     val pages = FrameLayout(activity).apply { clipChildren = false }
     private val over = FrameLayout(activity).apply { clipChildren = false }
-    private val note = activity.text(if (touchPlayer) 28 else 20, lines = 3).apply {
-        setPadding(32, 16, 32, 16)
-        maxWidth = if (touchPlayer) 600 else 1400
-        background = Tv.round(0xF01C1E25.toInt(), 40f, 1, Tv.LINE)
-        alpha = 0f
-        isSingleLine = false
-        gravity = Gravity.CENTER
-    }
+    /** 提示 over everything. */
+    private val note = ToastView(activity, if (touchPlayer) 28 else 20, if (touchPlayer) 560 else 1340)
     private val layers = ArrayList<Layer>()
-    private val hideNote = Runnable { note.animate().alpha(0f).setDuration(Tv.FOCUS_MS).start() }
     val covered get() = layers.isNotEmpty()
 
     init {
@@ -76,17 +69,15 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
             else frame(gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, bottom = 72))
     }
 
-    fun toast(message: String) {
-        note.text = message
-        note.removeCallbacks(hideNote)
-        note.animate().alpha(1f).setDuration(Tv.FOCUS_MS).start()
-        note.postDelayed(hideNote, if (message.length > 16) 4_000 else 2_000)
-    }
+    fun toast(message: String) = note.show(message)
 
     /** Puts [view] over everything; [focus] is asked for the first focus. Back closes it unless [onBack] did something. */
     fun open(view: View, params: FrameLayout.LayoutParams, barrier: Int, enter: (View) -> Unit = ::fadeIn, leave: (View) -> Unit = {},
         onBack: (() -> Boolean)? = null, onClosed: (() -> Unit)? = null, focus: () -> View? = { firstFocusable(view) }) {
         val before = activity.currentFocus
+        // Opened again while it was still shrinking away.
+        (view.parent as? ViewGroup)?.let { view.animate().cancel(); it.removeView(view) }
+        view.isEnabled = true
         val shade = View(activity).apply {
             setBackgroundColor(barrier)
             if (touchPlayer) setOnClickListener { back() }
@@ -97,6 +88,7 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
         layers += layer
         if (touchPlayer) fitTouchSheet(layer, canvas.width)
         block()
+        Motion.fadeIn(shade, Motion.ENTER)
         enter(view)
         // The new layer has the focus before the next key arrives.
         if (focus()?.requestFocus() != true) view.post { focus()?.requestFocus() }
@@ -113,13 +105,7 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
         }
     }
 
-    private fun fadeIn(view: View) {
-        if (!FocusBox.animations) return
-        view.alpha = 0f
-        view.scaleX = 0.97f
-        view.scaleY = 0.97f
-        view.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(Tv.FOCUS_MS).start()
-    }
+    private fun fadeIn(view: View) = Motion.popIn(view)
 
     /** Only the top layer can take the focus. */
     private fun block() {
@@ -150,8 +136,13 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
         if (back == null || !back.isAttachedToWindow || !back.requestFocus()) onFocusLost?.invoke()
         for (layer in gone.asReversed()) {
             layer.leave(layer.view)
-            over.removeView(layer.view)
-            over.removeView(layer.barrier)
+            // It shrinks away while the page under it already has the focus back.
+            (layer.view as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            layer.view.isEnabled = false
+            Motion.popOut(layer.view) { over.removeView(layer.view) }
+            layer.barrier.animate().cancel()
+            if (Motion.on && layer.barrier.isAttachedToWindow) layer.barrier.animate().alpha(0f).setDuration(Motion.EXIT).withEndAction { over.removeView(layer.barrier) }.start()
+            else over.removeView(layer.barrier)
             layer.onClosed?.invoke()
         }
     }
@@ -194,7 +185,7 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
                 if (FocusBox.animations) {
                     it.translationX = 120f
                     it.alpha = 0f
-                    it.animate().translationX(0f).alpha(1f).setDuration(Tv.SCROLL_MS).setInterpolator(Tv.EASE).start()
+                    it.animate().translationX(0f).alpha(1f).setDuration(Motion.ENTER).setInterpolator(Motion.EASE).start()
                 }
             }, onClosed = onClosed) { panel.list.getChildAt(start.coerceAtLeast(0)) ?: firstFocusable(panel) }
     }
@@ -237,14 +228,15 @@ internal class Stage(val activity: Activity, val touchPlayer: Boolean = false) {
                 value?.let { it.maxWidth = 240; addView(it, linear(start = 12)) }
                 end?.let { addView(it, linear(24, 24, start = 12)) }
             }, frame(FILL))
-            paint = { focused ->
-                background = Tv.round(if (focused) Tv.WHITE else 0, 14f)
-                val ink = if (focused) Tv.INK else if (!item.enabled) Tv.MUTED else if (item.danger) Tv.BAD else Tv.WHITE
+            // The white bar fades in under the row and the words darken with it.
+            fill = Tv.WHITE
+            shade = { k ->
+                val ink = Motion.mix(if (!item.enabled) Tv.MUTED else if (item.danger) Tv.BAD else Tv.WHITE, Tv.INK, k)
                 name.setTextColor(ink)
                 glyph?.tint(ink)
                 end?.tint(ink)
-                detail?.setTextColor(if (focused) 0x990B0C10.toInt() else Tv.TEXT3)
-                value?.setTextColor(if (focused) 0x990B0C10.toInt() else Tv.TEXT3)
+                detail?.setTextColor(Motion.mix(Tv.TEXT3, 0x990B0C10.toInt(), k))
+                value?.setTextColor(Motion.mix(Tv.TEXT3, 0x990B0C10.toInt(), k))
             }
         }
     }
@@ -524,7 +516,8 @@ internal open class SettingLine(context: Context, title: String, note: String? =
         addView(line, frame(FILL))
         contentDescription = title
         note(note)
-        paint = { focused -> background = Tv.round(if (focused) 0x29FFFFFF else 0x0DFFFFFF, 14f) }
+        background = Tv.round(0x0DFFFFFF, 14f)
+        fill = 0x1CFFFFFF
     }
 
     fun note(value: String?) {
@@ -539,6 +532,8 @@ internal class SwitchLine(context: Context, private val title: String, on: Boole
     private val track = FrameLayout(context).apply { setPadding(4, 4, 4, 4) }
     var on = on
         set(value) { field = value; show() }
+    /** What the switch shows now; null until first drawn, so that only changes slide. */
+    private var drawn: Boolean? = null
 
     init {
         track.addView(knob, frame(28, 28))
@@ -548,9 +543,29 @@ internal class SwitchLine(context: Context, private val title: String, on: Boole
     }
 
     private fun show() {
-        track.background = Tv.round(if (on) 0xFF5B8CFF.toInt() else 0x33FFFFFF, 18f)
-        (knob.layoutParams as FrameLayout.LayoutParams).gravity = if (on) Gravity.END else Gravity.START
-        knob.requestLayout()
+        val off = 0x33FFFFFF
+        val lit = 0xFF5B8CFF.toInt()
+        val to = if (on) 28f else 0f
+        val animate = drawn != null && drawn != on && Motion.on && isAttachedToWindow
+        drawn = on
+        knob.animate().cancel()
+        if (animate) {
+            // The knob slides over with a small overshoot while the track changes colour.
+            val from = if (on) off else lit
+            val target = if (on) lit else off
+            val paint = Tv.round(from, 18f)
+            track.background = paint
+            android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = Motion.STANDARD
+                interpolator = Motion.EASE
+                addUpdateListener { paint.setColor(Motion.mix(from, target, it.animatedValue as Float)) }
+                start()
+            }
+            knob.animate().translationX(to).setDuration(Motion.SPRING).setInterpolator(Motion.SPRINGY).start()
+        } else {
+            track.background = Tv.round(if (on) lit else off, 18f)
+            knob.translationX = to
+        }
         contentDescription = "$title，${if (on) "开" else "关"}"
     }
 }

@@ -18,7 +18,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -150,6 +149,9 @@ internal class MobileActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    /** How the next page comes in: 1 from the right (opened), -1 from the left (back), 0 fading (another tab), null not at all. */
+    private var arriving: Int? = null
+
     private fun select(next: Tab) {
         tab = next
         settingsQuery = ""
@@ -180,6 +182,7 @@ internal class MobileActivity : ComponentActivity() {
             it.anchor = grid?.posterAnchor()
         }
         stack.add(Page(title, build))
+        if (arriving == null) arriving = if (stack.size == 1) 0 else 1
         render()
     }
 
@@ -192,12 +195,12 @@ internal class MobileActivity : ComponentActivity() {
     fun back() {
         when {
             splitRoot -> select(Tab.HOME)
-            stack.size > 1 -> { stack.removeAt(stack.lastIndex); render() }
+            stack.size > 1 -> { stack.removeAt(stack.lastIndex); arriving = -1; render() }
             tab != Tab.HOME -> select(Tab.HOME)
             SystemClock.uptimeMillis() - exitArmedAt < EXIT_CONFIRM_MS -> finish()
             else -> {
                 exitArmedAt = SystemClock.uptimeMillis()
-                Toast.makeText(this, "再返回一次退出 Viora", Toast.LENGTH_SHORT).show()
+                toast("再返回一次退出 Viora")
             }
         }
     }
@@ -276,6 +279,12 @@ internal class MobileActivity : ComponentActivity() {
         }
         val pageView = if (tab == Tab.SETTINGS) settingsPane.wrap(scroll, stack.getOrNull(1)?.title, stack.size) else scroll
         content.addView(pageView, FILL, FILL)
+        when (val way = arriving) {
+            null -> Unit
+            0 -> Motion.fadeIn(pageView)
+            else -> Motion.pageIn(pageView, dp(if (way > 0) 32 else -24).toFloat())
+        }
+        arriving = null
         val body = column {
             setPadding(dp(16), if (home) 0 else dp(6), dp(16), dp(24))
         }
@@ -413,7 +422,15 @@ internal class MobileActivity : ComponentActivity() {
     /** 资源库 itself is on screen, not a page opened from it. */
     val onLibraryRoot get() = tab == Tab.LIBRARY && stack.size == 1
 
-    fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    /** The app's own 提示 above the navigation bar, the same pill as on TV. */
+    private val note by lazy {
+        ToastView(this, dp(15), dp(320), pad = dp(14)).also {
+            findViewById<FrameLayout>(android.R.id.content).addView(it,
+                FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(104) })
+        }
+    }
+
+    fun toast(message: String) = note.show(message)
     fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
 
     fun label(value: String, size: Int = 15, color: Int = Tv.WHITE, bold: Boolean = false) = TextView(this).apply {
@@ -427,6 +444,7 @@ internal class MobileActivity : ComponentActivity() {
     fun View.touch(action: () -> Unit) {
         isFocusable = true
         foreground = RippleDrawable(ColorStateList.valueOf(Tv.GLASS_STRONG), null, Tv.round(Tv.WHITE, dp(12).toFloat()))
+        Motion.pressable(this)
         setOnClickListener { action() }
     }
 

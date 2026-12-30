@@ -151,6 +151,19 @@ internal static class PlayerUi
         return style;
     }
 
+    private static readonly System.Text.RegularExpressions.Regex Failed = new("失败|错误|无法|不能|不可用|没有|未能|出错|超时|不支持|断开|拒绝|请先|请检查");
+    private static readonly System.Text.RegularExpressions.Regex Done = new("^已|成功|完成");
+
+    /// <summary>提示's mark: a warning for what failed, a tick for what is done, else a plain note (as TvStage.kt's ToastView).</summary>
+    public static UIElement NoteMark(string message, double size) =>
+        Failed.IsMatch(message) ? PlayerIcons.Create(PlayerIcons.WarningCircle, size, Brush(Warn))
+        : Done.IsMatch(message) ? PlayerIcons.Create(PlayerIcons.CheckCircle, size, Brush(Ok))
+        : PlayerIcons.Create(PlayerIcons.InfoOutlined, size, Brush(TextSecondary));
+
+    /// <summary>The 提示 pill: popup glass, the mark, then the words.</summary>
+    public static Border Note(TextBlock words, Border mark, double radius = 30) =>
+        Popup(radius, new Thickness(22, 14, 30, 14), new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { mark, words } });
+
     /// <summary>「4K」 / 「HDR10」 in a thin frame.</summary>
     public static Border Badge(string text, uint color)
     {
@@ -194,7 +207,7 @@ internal static class PlayerUi
             CornerRadius = new CornerRadius(radius), MinWidth = 0, MinHeight = 0, UseSystemFocusVisuals = false,
             HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center, RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
-            RenderTransform = new ScaleTransform(),
+            RenderTransform = new CompositeTransform(),
         };
         AutomationProperties.SetName(button, name);
         Background(button, idle, 0xFFFFFFFF);
@@ -212,13 +225,15 @@ internal static class PlayerUi
     /// <summary>Calls <paramref name="paint"/> when the pointer comes and goes, and grows the button a little.</summary>
     private static void Hover(Button button, double scale, Action<bool> paint)
     {
+        var over = false;
         void Set(bool on)
         {
             on = on && button.IsEnabled;
-            var transform = (ScaleTransform)button.RenderTransform;
-            transform.ScaleX = transform.ScaleY = on ? scale : 1;
+            over = on;
+            Motion.Scale(button, on ? scale : 1);
             paint(on);
         }
+        Motion.Press(button, button, () => over ? scale : 1);
         button.PointerEntered += (_, _) => Set(true);
         button.PointerExited += (_, _) => Set(false);
         button.PointerCanceled += (_, _) => Set(false);

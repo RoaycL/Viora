@@ -142,6 +142,8 @@ internal sealed class PlayerMenu : Grid
         Children.Add(layer);
         if (panel is not null) panel.Relayout = () => { if (_levels.Contains(level)) Fill(level); };
         Fill(level);
+        // The first level drops from its button; a level beside it slides in from the side.
+        if (layer.Children.Count > 0) Motion.PopIn(layer.Children[0], rise: _levels.Count > 1 ? 0 : -10, originY: 0);
         if (panel is not null) { if (keyboard) panel.ShowKeyboard(); }
         else if (keyboard) Select(level, Step(level, -1, 1));
     }
@@ -311,10 +313,17 @@ internal sealed class PlayerMenu : Grid
     public void Pop()
     {
         if (_levels.Count == 0) return;
-        Children.Remove(_levels[^1].Layer);
+        var gone = _levels[^1].Layer;
         _levels.RemoveAt(_levels.Count - 1);
+        gone.IsHitTestVisible = false;
+        void Remove()
+        {
+            Children.Remove(gone);
+            if (_levels.Count == 0 && Children.Count == 0) Visibility = Visibility.Collapsed;
+        }
+        if (gone.Children.Count > 0) Motion.PopOut(gone.Children[0], Remove); else Remove();
         if (_levels.Count > 0) Fill(_levels[^1]);
-        else End();
+        else End(collapse: false);
     }
 
     public void CloseAll(bool notify = true)
@@ -325,9 +334,9 @@ internal sealed class PlayerMenu : Grid
         End(notify);
     }
 
-    private void End(bool notify = true)
+    private void End(bool notify = true, bool collapse = true)
     {
-        Visibility = Visibility.Collapsed;
+        if (collapse) Visibility = Visibility.Collapsed;
         if (notify) Closed?.Invoke();
     }
 

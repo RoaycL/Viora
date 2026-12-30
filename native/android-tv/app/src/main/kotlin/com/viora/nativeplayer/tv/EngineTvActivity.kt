@@ -261,8 +261,9 @@ class EngineTvActivity : ComponentActivity() {
         val page = roots[next]
         if (page != null) {
             page.view.visibility = View.VISIBLE
+            Motion.fadeIn(page.view)
             page.returned()
-        } else make(next).also { roots[next] = it; show(it) }
+        } else make(next).also { roots[next] = it; show(it); Motion.fadeIn(it.view) }
         restoreBar()
     }
 
@@ -298,6 +299,8 @@ class EngineTvActivity : ComponentActivity() {
         stack += Opened(page, currentFocus)
         bar.closed(true)
         show(page)
+        // In from the right: the page lies over the one it was opened from.
+        Motion.pageIn(page.view, 56f)
         under?.view?.visibility = View.GONE
         if (!page.focusFirst()) page.view.post { if (top === page && !stage.covered && currentFocus == null) page.focusFirst() }
         restoreBar()
@@ -310,12 +313,18 @@ class EngineTvActivity : ComponentActivity() {
             stage.pages.removeView(gone.page.view)
             return
         }
-        top?.view?.visibility = View.VISIBLE
+        top?.view?.let { under ->
+            under.visibility = View.VISIBLE
+            Motion.pageIn(under, -40f)
+        }
         val back = gone.back
         // Transfer focus before detaching the detail. Otherwise Android briefly focuses the
         // first filter on the wall and starts a scroll to the top behind the restored card.
         val restored = back != null && back.isShown && back.isAttachedToWindow && back.requestFocus()
-        stage.pages.removeView(gone.page.view)
+        // It slides back out to the right while the page under it is already usable.
+        val leaving = gone.page.view
+        (leaving as? android.view.ViewGroup)?.descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        Motion.pageOut(leaving, 56f) { stage.pages.removeView(leaving) }
         restoreBar()
         if (!restored) focusContent()
     }
@@ -453,11 +462,11 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
             addView(line, linear(22, 3, top = 4))
         }, frame(h = 52))
         glows = false
-        paint = { focused ->
-            background = Tv.round(if (focused) Tv.WHITE else 0, 26f)
-            words.setTextColor(if (focused) Tv.BG else if (t == active) Tv.WHITE else 0x9EFFFFFF.toInt())
-            words.typeface = if (focused || t == active) Tv.BOLD else Tv.REGULAR
-            line.alpha = if (t == active && !focused) 1f else 0f
+        fill = Tv.WHITE
+        paint = { focused -> words.typeface = if (focused || t == active) Tv.BOLD else Tv.REGULAR }
+        shade = { k ->
+            words.setTextColor(Motion.mix(if (t == active) Tv.WHITE else 0x9EFFFFFF.toInt(), Tv.BG, k))
+            line.alpha = if (t == active) 1f - k else 0f
         }
         listen(this, t)
     }
@@ -468,10 +477,9 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
         contentDescription = t.label
         addView(glyph, frame(30, 30, Gravity.CENTER))
         glows = false
-        paint = { focused ->
-            background = Tv.round(if (focused) Tv.WHITE else if (t == active) 0x33FFFFFF else 0x1AFFFFFF, 26f)
-            glyph.tint(if (focused) Tv.BG else if (t == active) Tv.WHITE else Tv.TEXT2)
-        }
+        fill = Tv.WHITE
+        paint = { background = Tv.round(if (t == active) 0x33FFFFFF else 0x1AFFFFFF, 26f) }
+        shade = { k -> glyph.tint(Motion.mix(if (t == active) Tv.WHITE else Tv.TEXT2, Tv.BG, k)) }
         listen(this, t)
     }
 
@@ -486,7 +494,7 @@ private class TabBar(private val app: EngineTvActivity) : FrameLayout(app) {
 
     fun show(t: EngineTvActivity.Tab) {
         active = t
-        tabs.values.forEach { it.paint = it.paint }
+        tabs.values.forEach { it.paint = it.paint; it.shade = it.shade }
     }
 
     fun target(): View = tabs.getValue(active)

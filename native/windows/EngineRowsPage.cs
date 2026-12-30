@@ -349,12 +349,25 @@ internal abstract class EngineRowsPage : Grid
     }
 
     /// <summary>Something over the whole page (a panel); null-safe to take away with <see cref="Uncover"/>.</summary>
-    protected void Cover(FrameworkElement view) => _design.Children.Add(view);
+    protected void Cover(FrameworkElement view)
+    {
+        // Covered again while it was still going away: it comes back from where it is.
+        if (!_design.Children.Contains(view)) _design.Children.Add(view);
+        view.IsHitTestVisible = true;
+        Surface(view).IsHitTestVisible = true;
+        Motion.PopIn(Surface(view), view);
+    }
+
+    /// <summary>The panel itself inside a cover: the last thing in it, over the dimmed page.</summary>
+    private static UIElement Surface(FrameworkElement view) => view is Panel { Children.Count: > 0 } p ? p.Children[^1] : view;
     /// <summary>Something under what the page scrolls.</summary>
     protected void Under(FrameworkElement view) => _design.Children.Insert(0, view);
     /// <summary>Keep the same legibility gradients and scrolling controls over a video as over a still.</summary>
     protected void OverBackdrop(FrameworkElement view) => _design.Children.Insert(_design.Children.IndexOf(_pictures[^1]) + 1, view);
-    protected void Uncover(FrameworkElement view) => _design.Children.Remove(view);
+    protected void Uncover(FrameworkElement view) => Motion.PopOut(Surface(view), () =>
+    {
+        if (!view.IsHitTestVisible) _design.Children.Remove(view);
+    }, view);
 
     // ---- focus ----
 
@@ -709,7 +722,9 @@ internal abstract class EngineRowsPage : Grid
         button.PointerExited += (_, _) => { over = false; Draw(); };
         button.GotFocus += (_, _) => Draw();
         button.LostFocus += (_, _) => Draw();
+        if (button.Content is Border face) Motion.Soften(face);
         Draw();
+        Motion.Press(button);
     }
 
     /// <summary>The stable pill button: 76 high for the main action, 68 for the others. Without an action it is dim but still takes the focus.</summary>
@@ -722,16 +737,17 @@ internal abstract class EngineRowsPage : Grid
         var mark = new Border { Width = glyph, Height = glyph };
         var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Children = { words } };
         if (icon is not null) line.Children.Insert(0, mark);
-        var pill = new Border
-        {
-            Height = height, CornerRadius = new CornerRadius(height / 2), BorderThickness = new Thickness(1),
-            Padding = new Thickness(icon is null ? 32 : 28, 0, large ? 40 : 32, 0), Child = line,
-        };
-        button.Content = pill;
+        var radius = new CornerRadius(height / 2);
+        // Glass below, a white face that fades in over it, the words on top.
+        var glass = new Border { CornerRadius = radius, BorderThickness = new Thickness(1) };
+        var face = Motion.Fading(new Border { CornerRadius = radius, Background = PlayerUi.Brush(0xFFFFFFFF), Opacity = 0 });
+        var pill = new Border { Height = height, Padding = new Thickness(icon is null ? 32 : 28, 0, large ? 40 : 32, 0), Child = line };
+        button.Content = new Grid { Height = height, Children = { glass, face, pill } };
         Watch(button, on =>
         {
-            pill.Background = on ? PlayerUi.Brush(run is null ? 0x33FFFFFFu : 0xFFFFFFFFu) : ShellWindow.ControlGlass;
-            pill.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
+            glass.Background = on && run is null ? PlayerUi.Brush(0x33FFFFFFu) : ShellWindow.ControlGlass;
+            glass.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
+            face.Opacity = on && run is not null ? 1 : 0;
             var ink = PlayerUi.Brush(run is null ? PlayerUi.TextTertiary : on ? PlayerUi.Ink : 0xFFFFFFFF);
             words.Foreground = ink;
             if (icon is not null) mark.Child = PlayerIcons.Create(icon, glyph, ink);
@@ -742,24 +758,29 @@ internal abstract class EngineRowsPage : Grid
 
     protected static void PillLabel(Button button, string text)
     {
-        var label = (TextBlock)((StackPanel)((Border)button.Content).Child).Children[^1];
+        var label = (TextBlock)PillLine(button).Children[^1];
         if (label.Text == text) return;
         label.Text = text;
         AutomationProperties.SetName(button, text);
     }
+
+    /// <summary>The icon and words of a <see cref="Pill"/>.</summary>
+    protected static StackPanel PillLine(Button button) => (StackPanel)((Border)((Grid)button.Content).Children[^1]).Child;
 
     /// <summary>The stable round button, 68 across.</summary>
     protected static Button Round(string name, string icon, Action run)
     {
         var button = Bare(name);
         ToolTipService.SetToolTip(button, name);
-        var disc = new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), BorderThickness = new Thickness(1) };
-        button.Content = disc;
+        var disc = new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), BorderThickness = new Thickness(1), Background = ShellWindow.ControlGlass };
+        var face = Motion.Fading(new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), Background = PlayerUi.Brush(0xFFFFFFFF), Opacity = 0 });
+        var mark = new Border { Width = 68, Height = 68 };
+        button.Content = new Grid { Width = 68, Height = 68, Children = { disc, face, mark } };
         Watch(button, on =>
         {
-            disc.Background = on ? PlayerUi.Brush(0xFFFFFFFFu) : ShellWindow.ControlGlass;
             disc.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFFu : 0x2EFFFFFFu);
-            disc.Child = PlayerIcons.Create(icon, 28, PlayerUi.Brush(on ? PlayerUi.Ink : 0xFFFFFFFF));
+            face.Opacity = on ? 1 : 0;
+            mark.Child = PlayerIcons.Create(icon, 28, PlayerUi.Brush(on ? PlayerUi.Ink : 0xFFFFFFFF));
         });
         button.Click += (_, _) => run();
         return button;
@@ -773,6 +794,7 @@ internal abstract class EngineRowsPage : Grid
         words.Text = label;
         words.MaxWidth = 268;
         var pill = new Border { Height = 56, CornerRadius = new CornerRadius(28), Padding = new Thickness(26, 0, 26, 0), Child = words };
+        Motion.Soften(pill);
         button.Content = pill;
         Watch(button, on =>
         {

@@ -81,7 +81,7 @@
     <Content Include="../../assets/images/app_icon.png;../../assets/images/emby_logo.png;../../assets/images/jellyfin_logo.png;../../assets/images/fnos_logo.png;../../assets/images/app_icon.ico;../../assets/images/app_icon_light.ico;../../assets/images/app_icon_light.png;../../assets/images/tray_icon.ico;../../assets/images/tmdb_logo.png"
              Link="Assets/Images/%(Filename)%(Extension)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../../assets/icons/MaterialIcons-LICENSE.txt" Link="Assets/Icons/MaterialIcons-LICENSE.txt"
+    <Content Include="../../assets/icons/Phosphor-LICENSE.txt" Link="Assets/Icons/Phosphor-LICENSE.txt"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
   </ItemGroup>

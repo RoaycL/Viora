@@ -45,6 +45,8 @@ internal sealed partial class ShellWindow
         _layers.Add(new Layer(view, under, focused, detail));
         _root.Children.Add(view);
         under.Visibility = Visibility.Collapsed;
+        // In from the right: the page lies over the one it was opened from.
+        Motion.PageIn(view, 64);
         UpdateCaption();
     }
 
@@ -58,6 +60,7 @@ internal sealed partial class ShellWindow
         AppLog.Page(top.Under.GetType().Name);
         top.Detail?.Close();
         top.Under.Visibility = Visibility.Visible;
+        Motion.PageIn(top.Under, -40);
         top.Under.UpdateLayout();
         var state = _keyboard ? FocusState.Keyboard : FocusState.Programmatic;
         // The row underneath can be rebuilt while the detail is on screen.
@@ -75,7 +78,9 @@ internal sealed partial class ShellWindow
                 if (top.Under is EngineRowsPage page) page.FocusFirst(state);
             }
         }
-        _root.Children.Remove(top.View);
+        // It slides back out to the right while the page under it is already usable.
+        var leaving = top.View;
+        Motion.PageOut(leaving, 64, () => _root.Children.Remove(leaving));
         UpdateCaption();
         return true;
     }
