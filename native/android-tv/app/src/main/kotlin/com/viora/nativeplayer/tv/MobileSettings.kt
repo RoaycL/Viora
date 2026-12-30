@@ -26,6 +26,7 @@ import uniffi.viora_engine.DanmakuConvert
 import uniffi.viora_engine.UpdateInfo
 import uniffi.viora_engine.danmakuBuiltinAvailable
 import uniffi.viora_engine.downloadSpeedLimits
+import uniffi.viora_engine.ratingNormalizeKey
 import uniffi.viora_engine.tmdbBuiltinAvailable
 
 internal const val MINT = 0xFF76D9BF.toInt()
@@ -291,17 +292,22 @@ private fun MobileForm.playback() {
     val p = options
     choice("快进和快退", PlaybackOptions.SEEKS.map { it to "$it 秒" }, p.seekSeconds) { p.seekSeconds = it }
     choice("播放缓冲上限", PlaybackOptions.BUFFERS.map { it to "$it MB" }, p.bufferMb) { p.bufferMb = it }
-    choice("资源排序", SourceOrder.entries.map { it to it.label }, p.order) { p.order = it }
+    choice("资源排序", SourceOrder.entries.map { it to it.label }, p.order) { p.order = it; app.refresh() }
     val servers = browser.visibleServers()
-    if (servers.isNotEmpty()) {
+    // Only 优先服务器 ordering uses a pinned server; the stable app showed the choice only then.
+    if (servers.isNotEmpty() && p.order == SourceOrder.SERVER) {
         choice("优先服务器", listOf("" to "自动") + servers.map { it.id to nameOf(it) }, p.pinnedServer.orEmpty()) {
             p.pinnedServer = it.ifEmpty { null }
         }
     }
     toggle("硬件解码", p.hardwareDecoding) { p.hardwareDecoding = it }
-    toggle("播放预加载", p.preload) { p.preload = it }
+    toggle("自动帧率切换", p.autoFrameRate) { p.autoFrameRate = it }
+    note("按片源帧率切换屏幕刷新率，减少画面顿挫；仅支持多刷新率的屏幕。")
+    toggle("隧道播放", p.tunneling) { p.tunneling = it }
+    note("部分设备音画同步更好；出现黑屏或卡顿时请关闭。")
+    toggle("播放预加载", p.preload) { p.preload = it; app.refresh() }
     note("预加载会额外使用流量。")
-    choice("预加载大小", PlaybackOptions.WARMS.map { it to "$it MB" }, p.warmMb) { p.warmMb = it }
+    if (p.preload) choice("预加载大小", PlaybackOptions.WARMS.map { it to "$it MB" }, p.warmMb) { p.warmMb = it }
     toggle("连续播放 3 集后询问是否继续", p.askStillWatching) { p.askStillWatching = it }
     toggle("退出播放后清除缓存", p.clearCacheOnExit) { p.clearCacheOnExit = it }
     action("立即清除播放缓存") {
@@ -341,10 +347,29 @@ private fun MobileForm.skips() {
     choice("片尾", modes, p.skips.credits) { p.skips = p.skips.copy(credits = it) }
     toggle("第一集不自动跳过片头", p.skips.firstEpisodeException) { p.skips = p.skips.copy(firstEpisodeException = it) }
     section("片段来源")
+    val marks = browser.markCount
+    if (marks == 0) {
+        entry("手动标记", "播放时在菜单「片头片尾标记」里标记，最优先使用", Icon.BOOKMARK_BORDER) {
+            app.toast("在播放时打开菜单「片头片尾标记」，以当前播放位置标记")
+        }
+    } else {
+        entry("手动标记 · 已标记 $marks 部", "点按全部清除", Icon.DELETE_OUTLINE, Tv.WARN) {
+            confirm("清除所有手动标记？", "已标记的 $marks 部剧集和电影需要重新标记。", "全部清除") {
+                browser.clearMarks()
+                app.toast("已清除所有手动标记")
+                app.refresh()
+            }
+        }
+    }
     toggle("使用媒体服务器标记", saved.segments().serverMarkers) { saved.saveSegments(saved.segments().copy(serverMarkers = it)) }
     toggle("按章节名称识别", saved.segments().chapterNames) { saved.saveSegments(saved.segments().copy(chapterNames = it)) }
     if (saved.parental().enabled) return
-    for (source in saved.segments().sources) {
+    section("片头片尾数据库（从上到下优先）")
+    val sources = saved.segments().sources
+    sources.forEachIndexed { i, source ->
+        ordered(source.label, i, sources.lastIndex) { by ->
+            saved.segments().let { s -> saved.saveSegments(s.copy(sources = s.sources.moved(i, by))) }
+        }
         open(source.label, if (source.enabled) "已启用" else "未启用", Icon.FAST_FORWARD_OUTLINED, PEACH) {
             val enabled = toggle("启用", source.enabled)
             val base = field("服务地址", source.baseUrl)
@@ -455,33 +480,47 @@ private fun MobileForm.network() {
             browser.reconnect()
         }
     }
-    open("TMDB 元数据", if (tmdbBuiltinAvailable()) "内置令牌或个人 Key" else "配置个人 Key", Icon.MOVIE_FILTER_OUTLINED, PEACH) {
-        val current = saved.tmdb
-        val key = field("API Key 或读取令牌", current.apiKey, secret = true)
-        val base = field("自定义 API 地址，可选", current.baseUrl, "https://api.themoviedb.org/3")
-        submit {
-            saved.tmdb = current.copy(apiKey = key.typed, baseUrl = mobileUrl(base.typed, true))
-        }
-    }
+    open("TMDB 元数据", if (tmdbBuiltinAvailable()) "内置令牌或个人 Key" else "配置个人 Key", Icon.MOVIE_FILTER_OUTLINED, PEACH) { tmdb() }
     open("在线字幕", "OpenSubtitles 与射手网", Icon.CLOSED_CAPTION_OUTLINED, MINT) {
         val current = saved.subtitles
         val user = field("OpenSubtitles 用户名", current.osUsername)
         val password = field("OpenSubtitles 密码", current.osPassword, secret = true)
         val token = field("射手网 Token", current.assrtToken, secret = true)
-        submit { saved.subtitles = EngineSettings.Subtitles(user.typed, password.typed, token.typed) }
+        submit("保存并测试", "正在测试…") {
+            saved.subtitles = EngineSettings.Subtitles(user.typed, password.typed, token.typed)
+            if (token.typed.isNotBlank()) tested("射手网（伪）连接失败：") {
+                browser.testAssrt()?.let { "射手网（伪）连接成功：每分钟可请求 $it 次" } ?: "射手网（伪）连接成功"
+            }
+            if (user.typed.isBlank() || password.typed.isEmpty()) app.toast("OpenSubtitles 将匿名使用")
+            else tested("OpenSubtitles 登录失败：") { browser.testOpenSubtitles(); "OpenSubtitles 登录成功" }
+        }
     }
-    section("外部评分")
-    for (service in saved.ratings()) {
-        open(service.id.uppercase(), if (service.enabled && service.configured) "已启用" else "未启用", Icon.STAR, PEACH) {
+    section("外部评分（从上到下优先）")
+    val services = saved.ratings()
+    services.forEachIndexed { i, service ->
+        val name = when (service.id) { "omdb" -> "OMDb"; "trakt" -> "Trakt"; else -> "MDBList" }
+        ordered(name, i, services.lastIndex) { by -> saved.saveRatings(saved.ratings().moved(i, by)) }
+        open(name, if (service.enabled && service.configured) "已启用" else "未启用", Icon.STAR, PEACH) {
             val enabled = toggle("启用", service.enabled)
-            val key = field("API Key", service.apiKey, secret = true)
+            val key = field(if (service.id == "trakt") "Trakt Client ID" else "API Key", service.apiKey, secret = true)
+            if (service.id == "omdb") note("可以直接粘贴 OMDb 申请邮件里的示例链接。")
             val base = field("自定义服务地址，可选", service.baseUrl)
-            submit {
-                val next = service.copy(enabled = enabled.isChecked, apiKey = key.typed.trim(), baseUrl = mobileUrl(base.typed, true))
+            submit("保存并测试", "正在测试…") {
+                val typed = key.typed.trim()
+                val normal = if (typed.isEmpty()) "" else runCatching { ratingNormalizeKey(service.provider, typed) }.getOrNull()
+                    ?: throw FormException("请检查 Key")
+                val next = service.copy(enabled = enabled.isChecked && (normal.isNotEmpty() || service.builtIn),
+                    apiKey = normal, baseUrl = mobileUrl(base.typed, true))
                 saved.saveRatings(saved.ratings().map { if (it.id == service.id) next else it })
+                if (!next.configured) app.toast("$name 凭据已清除")
+                else if (next.enabled) tested("配置已保存；连接测试暂不可用：") {
+                    browser.testRating(service.provider)?.let { "配置已保存；$it" } ?: "$name 连接成功"
+                }
             }
         }
     }
+    toggle("同步评分凭据", saved.ratingsSyncKeys()) { saved.setRatingsSyncKeys(it) }
+    note("开启后自行填写的 Key 和 Client ID 也会加入配置同步；默认只同步开关与地址。")
 }
 
 internal fun mobilePin(value: String): String = value.takeIf { it.length == 4 && it.all { c -> c in '0'..'9' } }
@@ -539,6 +578,7 @@ private fun MobileForm.about() {
         toggle("接收测试版", browser.updateBeta) { browser.updateBeta = it }
         action("检查更新", "正在检查…", primary = true) { app.runUpdateCheck(false) }
     }
+    action("导出日志") { app.shareLog() }
     note("音频解码使用 FFmpeg（LGPL 2.1+）。影视元数据、图片与推荐来自 TMDB。")
     note("This product uses the TMDB API but is not endorsed or certified by TMDB.")
 }
@@ -606,3 +646,57 @@ private fun MobileActivity.installUpdate(info: UpdateInfo) {
         }
     }
 }
+
+private fun <T> List<T>.moved(at: Int, by: Int) = toMutableList().apply { add(at + by, removeAt(at)) }
+
+/** 上移 and 下移 for an ordered list of services, as a row of two small buttons above its entry. */
+private fun MobileForm.ordered(name: String, at: Int, last: Int, move: (Int) -> Unit) {
+    if (last == 0) return
+    preference(app.row {
+        setPadding(app.dp(14), app.dp(4), app.dp(8), app.dp(4))
+        addView(app.label("${at + 1}. $name", 13, Tv.TEXT2, true), linear(0, weight = 1f))
+        for ((by, title) in listOf(-1 to "上移", 1 to "下移")) {
+            val enabled = at + by in 0..last
+            addView(app.button(title) { move(by); app.refresh() }.apply {
+                isEnabled = enabled
+                alpha = if (enabled) 1f else 0.38f
+                contentDescription = "$title$name"
+                minHeight = app.dp(40)
+            }, linear(start = app.dp(6)))
+        }
+    })
+}
+
+/** Runs the test after saving: what was typed is kept whatever the answer. */
+private suspend fun MobileForm.tested(failed: String, test: suspend () -> String) = app.toast(try {
+    test()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    failed + EngineBrowser.describe(failure).lineSequence().first()
+})
+
+/** 导出日志 on a phone: the system share sheet, so it can be saved or sent to the developer. */
+internal fun MobileActivity.shareLog() {
+    val text = AppLog.text("Viora ${browser.identity.appVersion}（原生版） · Android ${Build.VERSION.RELEASE} · ${Build.MODEL} · 服务器 ${browser.store.servers().size} 台")
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_SUBJECT, "Viora 日志")
+        putExtra(Intent.EXTRA_TEXT, text)
+    }
+    runCatching { startActivity(Intent.createChooser(send, "导出日志")) }.onFailure { toast("没有可以接收日志的应用") }
+}
+
+/** TMDB key and address; home's 「设置 TMDB」 opens this directly. */
+private fun MobileForm.tmdb() {
+    val current = saved.tmdb
+    val key = field("API Key 或读取令牌", current.apiKey, secret = true)
+    val base = field("自定义 API 地址，可选", current.baseUrl, "https://api.themoviedb.org/3")
+    submit("保存并测试", "正在测试…") {
+        saved.tmdb = current.copy(apiKey = key.typed, baseUrl = mobileUrl(base.typed, true))
+        if (key.typed.isBlank() && !tmdbBuiltinAvailable()) app.toast("已清除 TMDB 设置")
+        else tested("已保存，但 TMDB 连接失败：") { browser.testTmdb(); "TMDB 连接成功" }
+    }
+}
+
+internal fun MobileActivity.openTmdbSettings() = page("TMDB 元数据") { MobileForm(this, it).tmdb() }

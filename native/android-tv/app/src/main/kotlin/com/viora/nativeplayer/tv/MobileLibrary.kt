@@ -11,6 +11,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -84,7 +86,7 @@ internal fun MobileActivity.history(body: LinearLayout) {
     load(body, "观看记录") {
         val history = browser.history()
         unavailable(body, history.missed)
-        showGrid(body, (history.resume + history.played).map(::card))
+        showGrid(body, (history.resume + history.played).map { watchedCard(it) })
     }
 }
 
@@ -98,8 +100,25 @@ internal fun MobileActivity.library(body: LinearLayout) {
         if (!kids) addView(label("点右上角添加 Emby、Jellyfin、Plex 或飞牛影视服务器。添加后就能在这里浏览媒体库。", 14, Tv.TEXT2)
             .apply { setLineSpacing(dp(4).toFloat(), 1f) }, linear(FILL, top = dp(10)))
     }, linear(FILL, top = dp(8)))
-    else body.addView(label("我的服务器", 14, Tv.ACCENT, true), linear(FILL, start = dp(4), top = dp(2)))
-    for (record in servers) {
+    else body.addView(row {
+        addView(label("我的服务器", 14, Tv.ACCENT, true), linear(0, start = dp(4), weight = 1f))
+        addView(button(if (libraryProbing) "测速中…" else "测速全部") { probeAll(servers.map { it.id }, quiet = false) }.apply {
+            minHeight = dp(40)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        })
+    }, linear(FILL, top = dp(2)))
+    // The stable app measured every server quietly the first time 资源库 opened.
+    if (servers.isNotEmpty() && !libraryProbed) {
+        libraryProbed = true
+        probeAll(servers.map { it.id }, quiet = true)
+    }
+    servers.forEachIndexed { at, record ->
+        val fastest = record.lines.firstOrNull { it.id == record.activeLineId } ?: record.lines.filter { it.latencyMs != null }.minByOrNull { it.latencyMs!! }
+        val status = when {
+            record.lines.isNotEmpty() && record.lines.all { it.latencyMs == null } && libraryProbed && !libraryProbing -> "未连通"
+            fastest?.latencyMs != null -> "${fastest.name} · ${fastest.latencyMs} ms"
+            else -> null
+        }
         body.addView(row {
             background = surface()
             setPadding(0, dp(6), dp(6), dp(6))
@@ -107,20 +126,53 @@ internal fun MobileActivity.library(body: LinearLayout) {
                 addView(kindLogo(this@library, record.kind, dp(36)), linear(dp(36), dp(36), start = dp(14)))
                 addView(column {
                     addView(label(nameOf(record), 16, bold = true))
-                    addView(label(kindName(record.kind), 13, Tv.TEXT2), linear(top = dp(3)))
+                    addView(label(listOfNotNull(kindName(record.kind), status).joinToString("  ·  "), 13,
+                        if (status == "未连通") Tv.WARN else Tv.TEXT2), linear(top = dp(3)))
                 }, linear(0, start = dp(12), weight = 1f))
                 minimumHeight = dp(64)
                 if (kids) addView(icon(Icon.CHEVRON_RIGHT, dp(18), Tv.TEXT3))
                 touch { serverLibrary(record.id, nameOf(record)) }
+                // Long press moves the card, as the stable app's menu did.
+                if (!kids && servers.size > 1) setOnLongClickListener {
+                    val moves = listOfNotNull(
+                        ("向前移动" to -1).takeIf { at > 0 },
+                        ("向后移动" to 1).takeIf { at < servers.lastIndex },
+                    )
+                    AlertDialog.Builder(this@library).setTitle(nameOf(record))
+                        .setItems(moves.map { it.first }.toTypedArray()) { _, which ->
+                            browser.move(record.id, moves[which].second)
+                            refresh()
+                        }.show()
+                    true
+                }
             }, linear(0, weight = 1f))
             if (!kids) addView(tool(Icon.TUNE, "管理${nameOf(record)}") { manageServer(record.id) })
         }, linear(FILL, top = dp(10)))
     }
 }
 
+// Kept for the app's life: going back to 资源库 must not measure again, nor forget a run in progress.
+private var libraryProbed = false
+private var libraryProbing = false
+
+private fun MobileActivity.probeAll(ids: List<String>, quiet: Boolean) {
+    if (libraryProbing || ids.isEmpty()) return
+    libraryProbing = true
+    if (!quiet) toast("正在测速 ${ids.size} 台服务器…")
+    detached {
+        try {
+            coroutineScope { ids.forEach { id -> launch { runCatching { browser.probe(id) } } } }
+        } finally {
+            libraryProbing = false
+        }
+        if (!quiet) toast("测速完成")
+        if (onLibraryRoot) refresh()
+    }
+}
+
 private fun MobileActivity.serverLibrary(server: String, name: String) = page(name) { body ->
     load(body, "继续观看") { slot ->
-        shelf(slot, "继续观看", browser.resumeOf(server, 24).map { card(ServerItem(server, it)) })
+        shelf(slot, "继续观看", browser.resumeOf(server, 16).map { watchedCard(ServerItem(server, it), continueWatching = true) })
     }
     load(body, "媒体库") { slot ->
         val libraries = browser.librariesOf(server)
@@ -193,6 +245,18 @@ internal fun MobileActivity.search() {
             browser.rememberSearch(value)
             refresh()
         }
+        box.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(text: android.text.Editable?) {
+                // Clearing the box drops the old results and brings back recent searches, as the stable app did.
+                if (text.isNullOrEmpty() && query.isNotEmpty()) {
+                    query = ""
+                    filter = 0
+                    box.post(::refresh)
+                }
+            }
+        })
         box.setOnEditorActionListener { _, action, _ ->
             if (action == EditorInfo.IME_ACTION_SEARCH) { submit(box.text.toString()); true } else false
         }
@@ -213,17 +277,17 @@ internal fun MobileActivity.search() {
                 for (word in recent) form.entry(word, "", Icon.HISTORY) { submit(word) }
             }
         } else {
-            var entries = emptyList<ServerItem>()
+            var entries = emptyList<Pair<ServerItem, Int>>()
             var loading = true
             fun draw(reset: Boolean = false) {
-                val filtered = entries.filter {
+                val filtered = entries.filter { (it, _) ->
                     val tv = it.item.kind == ItemKind.SERIES || it.item.kind == ItemKind.EPISODE
                     filter == 0 || tv == (filter == 2)
                 }
                 if (loading && filtered.isEmpty() && !reset) return
                 // The final batch can equal the last partial list. Still commit it so a pending
                 // return position is resolved against the complete result, after ListAdapter's diff.
-                showGrid(body, filtered.map(::card), incremental = !reset, complete = !loading)
+                showGrid(body, filtered.map { (it, copies) -> card(it, copies) }, incremental = !reset, complete = !loading)
             }
             body.addView(row {
                 background = surface(16)
@@ -249,7 +313,7 @@ internal fun MobileActivity.search() {
                 loading = true
                 suspend fun display(groups: List<AggregatedTitle>) {
                     currentCoroutineContext().ensureActive()
-                    entries = groups.mapNotNull { it.copies.firstOrNull() }
+                    entries = groups.mapNotNull { group -> group.copies.firstOrNull()?.let { it to group.copies.size } }
                     draw()
                 }
                 val (found, missed) = browser.search(query, ::display)

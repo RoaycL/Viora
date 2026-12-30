@@ -13,6 +13,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlinx.coroutines.CancellationException
 import uniffi.viora_engine.PlaybackRequest
+import uniffi.viora_engine.StreamKind
 import uniffi.viora_engine.TmdbPerson
 
 /** Reflow the same views when the window changes. Never restart discovery on rotation. */
@@ -193,5 +194,95 @@ internal fun MobileActivity.card(person: TmdbPerson): MobileCard {
                 }
             }
         }
+    }
+}
+
+/**
+ * 切换播放版本 as its own page: the stable app grouped versions by 4K, 1080P and other, and each one
+ * could open what the server says about its video, sound, subtitles and when it was added.
+ */
+internal fun MobileActivity.versionPage(ranked: List<PlayerSource>, chosen: PlayerSource?, pick: (PlayerSource) -> Unit) =
+    page("切换播放版本") { body ->
+        val groups = listOf("4K", "1080P", "其他").filter { g -> ranked.any { PlayerRules.resolutionGroup(it.source) == g } }
+        var group = chosen?.let { PlayerRules.resolutionGroup(it.source) } ?: groups.first()
+        val list = column()
+        fun draw() {
+            list.removeAllViews()
+            for (o in ranked.filter { PlayerRules.resolutionGroup(it.source) == group }) list.addView(version(o, o == chosen, pick), linear(FILL, top = dp(8)))
+        }
+        if (groups.size > 1) body.addView(row {
+            background = surface(16)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            fun mark() {
+                for (i in 0 until childCount) (getChildAt(i) as TextView).apply {
+                    isSelected = groups[i] == group
+                    background = if (isSelected) Tv.round(0x33A9B6FF, dp(12).toFloat()) else null
+                    setTextColor(if (isSelected) Tv.ACCENT else Tv.TEXT2)
+                }
+            }
+            for (g in groups) addView(button("$g · ${ranked.count { PlayerRules.resolutionGroup(it.source) == g }}") {
+                if (group != g) { group = g; mark(); draw() }
+            }, linear(0, weight = 1f))
+            mark()
+        }, linear(FILL, bottom = dp(4)))
+        body.addView(list, linear(FILL))
+        draw()
+    }
+
+private fun MobileActivity.version(o: PlayerSource, current: Boolean, pick: (PlayerSource) -> Unit): View = column {
+    background = if (current) Tv.round(0x1AA9B6FF, dp(14).toFloat(), dp(1), Tv.ACCENT) else surface()
+    val facts = column { visibility = View.GONE; setPadding(dp(14), 0, dp(14), dp(12)) }
+    addView(row {
+        setPadding(dp(14), dp(12), dp(8), dp(12))
+        addView(column {
+            addView(label(o.serverName, 15, bold = true))
+            addView(label(EngineBrowser.versionCaption(o.source), 13, 0xFFACB5CB.toInt()).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }, linear(FILL, top = dp(4)))
+        }, linear(0, weight = 1f))
+        if (current) addView(icon(Icon.CHECK_CIRCLE, dp(20), Tv.ACCENT), linear(dp(20), dp(20), end = dp(6)))
+        addView(button("媒体信息") {
+            if (facts.childCount == 0) mediaFacts(o, facts)
+            facts.visibility = if (facts.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }.apply {
+            minHeight = dp(40)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = null
+        })
+        touch { pick(o) }
+    }, linear(FILL))
+    addView(facts, linear(FILL))
+}
+
+/** What the server says about one version, as the TV detail page shows it. */
+private fun MobileActivity.mediaFacts(o: PlayerSource, into: LinearLayout) {
+    val s = o.source
+    val video = PlayerRules.video(s)
+    val audio = s.streams.filter { it.kind == StreamKind.AUDIO }
+    val a = audio.firstOrNull { it.isDefault } ?: audio.firstOrNull()
+    val subtitles = s.streams.filter { it.kind == StreamKind.SUBTITLE }
+    fun block(title: String, vararg rows: Pair<String, String?>) {
+        val shown = rows.filter { !it.second.isNullOrBlank() }
+        if (shown.isEmpty()) return
+        into.addView(label(title, 13, Tv.ACCENT, true), linear(FILL, top = dp(10), bottom = dp(4)))
+        for ((name, value) in shown) into.addView(row {
+            gravity = Gravity.TOP
+            addView(label(name, 13, Tv.TEXT3), linear(dp(72)))
+            addView(label(value.orEmpty(), 13, Tv.TEXT2), linear(0, weight = 1f))
+        }, linear(FILL, top = dp(3)))
+    }
+    s.name?.takeIf { it.isNotBlank() }?.let { into.addView(label(it, 13, Tv.TEXT2), linear(FILL, top = dp(2))) }
+    if (video != null) block("视频", "分辨率" to video.width?.let { "$it × ${video.height ?: "?"}" }, "色彩范围" to PlayerRules.range(s),
+        "编码" to video.codec?.uppercase(), "帧率" to video.frameRate?.takeIf { it > 0 }?.let(PlayerRules::fps),
+        "码率" to s.bitrate?.takeIf { it > 0 }?.let(PlayerRules::bitrate), "深度" to video.bitDepth?.takeIf { it > 0 }?.let { "$it bit" },
+        "文件大小" to s.size?.takeIf { it > 0 }?.let(PlayerRules::size))
+    if (a != null) block(if (audio.size > 1) "音频 · 共 ${audio.size} 条" else "音频", "语言" to PlayerRules.language(a.language),
+        "编码" to a.codec?.uppercase(), "声道" to a.channels?.let(PlayerRules::channels), "标题" to a.title)
+    if (subtitles.isNotEmpty()) block("字幕 · 共 ${subtitles.size} 条", *subtitles.take(8).map { t ->
+        (if (t.isExternal) "外挂" else "内封") to (t.title ?: listOfNotNull(PlayerRules.language(t.language), t.codec?.uppercase()).joinToString(" · "))
+    }.toTypedArray())
+    o.item.addedMs?.let {
+        block("入库", "时间" to java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.ROOT).format(java.util.Date(it)))
     }
 }
