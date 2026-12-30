@@ -355,7 +355,7 @@ internal abstract class EngineRowsPage : Grid
         if (!_design.Children.Contains(view)) _design.Children.Add(view);
         view.IsHitTestVisible = true;
         Surface(view).IsHitTestVisible = true;
-        Motion.PopIn(Surface(view), view);
+        Mpv.Motion.PopIn(Surface(view), view);
     }
 
     /// <summary>The panel itself inside a cover: the last thing in it, over the dimmed page.</summary>
@@ -364,7 +364,7 @@ internal abstract class EngineRowsPage : Grid
     protected void Under(FrameworkElement view) => _design.Children.Insert(0, view);
     /// <summary>Keep the same legibility gradients and scrolling controls over a video as over a still.</summary>
     protected void OverBackdrop(FrameworkElement view) => _design.Children.Insert(_design.Children.IndexOf(_pictures[^1]) + 1, view);
-    protected void Uncover(FrameworkElement view) => Motion.PopOut(Surface(view), () =>
+    protected void Uncover(FrameworkElement view) => Mpv.Motion.PopOut(Surface(view), () =>
     {
         if (!view.IsHitTestVisible) _design.Children.Remove(view);
     }, view);
@@ -722,9 +722,9 @@ internal abstract class EngineRowsPage : Grid
         button.PointerExited += (_, _) => { over = false; Draw(); };
         button.GotFocus += (_, _) => Draw();
         button.LostFocus += (_, _) => Draw();
-        if (button.Content is Border face) Motion.Soften(face);
+        if (button.Content is Border face) Mpv.Motion.Soften(face);
         Draw();
-        Motion.Press(button);
+        Mpv.Motion.Press(button);
     }
 
     /// <summary>The stable pill button: 76 high for the main action, 68 for the others. Without an action it is dim but still takes the focus.</summary>
@@ -740,7 +740,7 @@ internal abstract class EngineRowsPage : Grid
         var radius = new CornerRadius(height / 2);
         // Glass below, a white face that fades in over it, the words on top.
         var glass = new Border { CornerRadius = radius, BorderThickness = new Thickness(1) };
-        var face = Motion.Fading(new Border { CornerRadius = radius, Background = PlayerUi.Brush(0xFFFFFFFF), Opacity = 0 });
+        var face = Mpv.Motion.Fading(new Border { CornerRadius = radius, Background = PlayerUi.Brush(0xFFFFFFFF), Opacity = 0 });
         var pill = new Border { Height = height, Padding = new Thickness(icon is null ? 32 : 28, 0, large ? 40 : 32, 0), Child = line };
         button.Content = new Grid { Height = height, Children = { glass, face, pill } };
         Watch(button, on =>
@@ -773,7 +773,7 @@ internal abstract class EngineRowsPage : Grid
         var button = Bare(name);
         ToolTipService.SetToolTip(button, name);
         var disc = new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), BorderThickness = new Thickness(1), Background = ShellWindow.ControlGlass };
-        var face = Motion.Fading(new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), Background = PlayerUi.Brush(0xFFFFFFFF), Opacity = 0 });
+        var face = Mpv.Motion.Fading(new Border { Width = 68, Height = 68, CornerRadius = new CornerRadius(34), Background = PlayerUi.Brush(0xFFFFFFFF), Opacity = 0 });
         var mark = new Border { Width = 68, Height = 68 };
         button.Content = new Grid { Width = 68, Height = 68, Children = { disc, face, mark } };
         Watch(button, on =>
@@ -794,7 +794,7 @@ internal abstract class EngineRowsPage : Grid
         words.Text = label;
         words.MaxWidth = 268;
         var pill = new Border { Height = 56, CornerRadius = new CornerRadius(28), Padding = new Thickness(26, 0, 26, 0), Child = words };
-        Motion.Soften(pill);
+        Mpv.Motion.Soften(pill);
         button.Content = pill;
         Watch(button, on =>
         {

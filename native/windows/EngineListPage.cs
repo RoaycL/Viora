@@ -187,7 +187,7 @@ internal abstract class EngineListPage : EngineRowsPage
         var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { words } };
         if (icon is not null) line.Children.Insert(0, mark);
         var pill = new Border { CornerRadius = new CornerRadius(22), Padding = new Thickness(18, 9, 18, 9), BorderThickness = new Thickness(1), Child = line };
-        Motion.Soften(pill);
+        Mpv.Motion.Soften(pill);
         button.Content = pill;
         Watch(button, on =>
         {
