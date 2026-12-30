@@ -70,6 +70,24 @@ internal static class PlayerRules
         }.Where(s => s.Length > 0));
     }
 
+    /// <summary>
+    /// The notice while the player moves to another episode: 「即将播放 第 3 集 · 集名」, with its
+    /// season when that changes (「第 2 季 第 1 集」, 「特别篇 第 1 集」).
+    /// </summary>
+    public static string Switching(MediaItem episode, MediaItem? current)
+    {
+        var name = episode.Name.Trim();
+        var plain = Regex.IsMatch(name, @"^第\s*\d+\s*[集话話]$");
+        var season = episode.SeasonNumber ?? 1;
+        var number = string.Join(" ", new[]
+        {
+            current is not null && (current.SeasonNumber ?? 1) != season ? SeasonLabel(season) : "",
+            episode.EpisodeNumber is { } e ? $"第 {e} 集" : "",
+        }.Where(s => s.Length > 0));
+        var label = string.Join(" · ", new[] { number, plain && number.Length > 0 ? "" : name }.Where(s => s.Length > 0));
+        return label.Length > 0 ? $"即将播放 {label}" : "正在打开视频…";
+    }
+
     public static string SeasonLabel(int season) => season == 0 ? "特别篇" : $"第 {season} 季";
 
     /// <summary>In order, 特别篇 last.</summary>
