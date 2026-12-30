@@ -68,6 +68,12 @@ internal sealed class PlayerMenu : Grid
     public event Action? Closed;
     public bool IsOpen => _levels.Count > 0;
 
+    public void RefreshPanel(Action<PlayerControlPanel> build)
+    {
+        if (_levels.Count != 0 && _levels[^1].Panel is PlayerControlPanel panel && panel.Builds(build))
+            panel.Refresh();
+    }
+
     public PlayerMenu()
     {
         Visibility = Visibility.Collapsed;
@@ -212,7 +218,6 @@ internal sealed class PlayerMenu : Grid
         var line = new Grid { ColumnSpacing = 12, IsHitTestVisible = false };
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(22) });
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         // Ticks and icons share one column, so every label starts at the same place.
         if (item.Ticked == true) line.Children.Add(PlayerIcons.Create(PlayerIcons.Check, 22, PlayerUi.Brush(0xFFFFFFFF)));
         else if (item.Ticked is null && item.Icon.Length > 0) line.Children.Add(PlayerIcons.Create(item.Icon, 21, PlayerUi.Brush(0xD9FFFFFF)));
@@ -227,18 +232,24 @@ internal sealed class PlayerMenu : Grid
         }
         Grid.SetColumn(words, 1);
         line.Children.Add(words);
-        var end = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        if (item.Value is { Length: > 0 } value)
+        // A zero-width third column still costs a 12 DIP gap. Simple pickers
+        // measure only the check and the longest label, including its bold weight.
+        if (item.Value is { Length: > 0 } || item.Items is not null || item.Opens)
         {
-            var now = PlayerUi.Text(16, color: 0x80FFFFFF);
-            now.Text = value;
-            now.MaxWidth = 170;
-            end.Children.Add(now);
+            line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var end = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            if (item.Value is { Length: > 0 } value)
+            {
+                var now = PlayerUi.Text(16, color: 0x80FFFFFF);
+                now.Text = value;
+                now.MaxWidth = 170;
+                end.Children.Add(now);
+            }
+            if (item.Items is not null || item.Opens)
+                end.Children.Add(PlayerIcons.Create(PlayerIcons.ChevronRight, 21, PlayerUi.Brush(0x66FFFFFF)));
+            Grid.SetColumn(end, 2);
+            line.Children.Add(end);
         }
-        if (item.Items is not null || item.Opens)
-            end.Children.Add(PlayerIcons.Create(PlayerIcons.ChevronRight, 21, PlayerUi.Brush(0x66FFFFFF)));
-        Grid.SetColumn(end, 2);
-        line.Children.Add(end);
         var row = new Border
         {
             Height = item.Detail is null ? 46 : 60, Padding = new Thickness(12, 0, 10, 0), CornerRadius = new CornerRadius(10),

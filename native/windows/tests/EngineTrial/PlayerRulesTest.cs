@@ -86,9 +86,12 @@ internal static class PlayerRulesTest
         check(PlayerRules.SeasonList([new TmdbSeason(0, "特别篇", 1, null, null), new TmdbSeason(1, "第 1 季", 2, null, null)], all).Select(s => s.Number).SequenceEqual([1, 2, 0]), "seasons from both, specials last");
         check(PlayerRules.Size(3L << 30) == "3.00 GB" && PlayerRules.Bitrate(24_500_000) == "24.5 Mbps" && PlayerRules.Channels(8) == "7.1", "sizes");
 
-        check(PlayerRules.NextPreload(850, 1000, null, false, true) == (true, 0), "warm at 85 percent");
-        check(PlayerRules.NextPreload(640, 1000, 700, false, true) == (true, 0), "warm one minute before long credits");
-        check(PlayerRules.NextPreload(700, 1000, 700, true, true) == (false, 120_000), "refresh in credits without reading bytes again");
+        check(PlayerRules.NextPreload(680, 800, null, false, true) == (true, 150_000), "warm at 85 percent with enough life for handoff");
+        check(PlayerRules.NextPreload(3060, 3600, null, false, true) == (false, 0), "a long episode cannot prefetch so early that the prepared stream expires");
+        check(PlayerRules.NextPreload(3360, 3600, null, false, true, 2) == (true, 150_000), "the handoff deadline uses wall time at double speed");
+        check(PlayerRules.NextPreload(640, 1000, 700, false, true) == (true, 150_000), "warm one minute before long credits");
+        check(PlayerRules.NextPreload(700, 1000, 700, true, true) == (false, 30_000), "preserve a usable head across an immediate credits skip");
+        check(PlayerRules.NextPreload(716, 1000, 700, true, true) == (false, 120_000), "refresh in credits without reading bytes again");
         check(PlayerRules.NextPreload(910, 1000, null, true, true) == (false, 120_000), "refresh with 90 seconds left");
         check(PlayerRules.NextPreload(960, 1000, null, true, false) == (false, 0), "wait for the next check");
 

@@ -42,6 +42,14 @@ macro_rules! dispatch {
 }
 
 impl Client {
+    fn subtitle(&self, source: &MediaSource, stream: &MediaStream) -> Option<PlaybackRequest> {
+        match self {
+            Client::Emby(c) => c.subtitle_request(source, stream),
+            Client::Plex(c) => c.subtitle_request(source, stream),
+            Client::Fnos(c) => c.subtitle_request(source, stream),
+        }
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Client::Emby(c) => c.provider(),
@@ -714,11 +722,23 @@ impl ServerAccount {
         source: MediaSource,
         stream: MediaStream,
     ) -> Option<PlaybackRequest> {
-        match &*self.client.read().await {
-            Client::Emby(c) => c.subtitle_request(&source, &stream),
-            Client::Plex(c) => c.subtitle_request(&source, &stream),
-            Client::Fnos(c) => c.subtitle_request(&source, &stream),
-        }
+        self.client.read().await.subtitle(&source, &stream)
+    }
+
+    /// One result per input track, in order. Track indices can be sparse or
+    /// repeated, and one missing delivery URL must not shift the other tracks.
+    pub async fn subtitle_requests(&self, source: MediaSource) -> Vec<Option<PlaybackRequest>> {
+        let client = self.client.read().await;
+        source
+            .streams
+            .iter()
+            .map(|stream| match stream.kind {
+                crate::models::StreamKind::Subtitle if stream.is_external => {
+                    client.subtitle(&source, stream)
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Err on Stopped means unconfirmed: keep it queued (`Store.save_pending_report`) and resend later.

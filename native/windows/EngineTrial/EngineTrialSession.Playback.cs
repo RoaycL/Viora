@@ -29,6 +29,14 @@ internal sealed class PlaybackStartup(long started, long info, long stream, bool
         if (at >= _load) _loaded ??= at;
     }
 
+    // The existing firstFrame field times MPV_EVENT_PLAYBACK_RESTART. Keep
+    // it comparable across versions and report DXGI presentation separately.
+    public void Presented(long at)
+    {
+        if (_loaded is not { } loaded || at < loaded) return;
+        AppLog.Write($"operation=playback stage=present afterLoadedMs={at - loaded} totalMs={at - started} loadTick={_load}");
+    }
+
     public void Restarted(long at)
     {
         if (_reported || _loaded is not { } loaded || at < loaded) return;
@@ -36,7 +44,7 @@ internal sealed class PlaybackStartup(long started, long info, long stream, bool
         var serverKind = kind switch { null => "unknown", ServerKind.Fnos => "fnOS", var k => k.ToString() };
         AppLog.Write($"operation=playback stage=startup info={info - started} cache={(cacheHit ? "hit" : "miss")} " +
             $"stream={stream - info} intro={IntroReady - stream} load={_load - IntroReady} loaded={loaded - _load} " +
-            $"firstFrame={at - loaded} total={at - started} local={(local ? "true" : "false")} serverKind={serverKind}");
+            $"firstFrame={at - loaded} total={at - started} local={(local ? "true" : "false")} serverKind={serverKind} loadTick={_load}");
     }
 }
 

@@ -94,6 +94,7 @@ import uniffi.viora_engine.DanmakuConvert
 import uniffi.viora_engine.DanmakuTrack
 import uniffi.viora_engine.danmakuBuiltinAvailable
 import uniffi.viora_engine.danmakuChoice
+import uniffi.viora_engine.danmakuRematch
 import uniffi.viora_engine.danmakuResolve
 import uniffi.viora_engine.danmakuTarget
 
@@ -939,12 +940,12 @@ internal class EngineBrowser(
     }
 
     /** One playing episode's danmaku and the viewer's time shift; null when off or nothing fits. */
-    suspend fun danmaku(playback: Playback): Pair<DanmakuTrack, Long>? {
+    suspend fun danmaku(playback: Playback, rematch: Boolean = false): Pair<DanmakuTrack, Long>? {
         val item = playback.item ?: return null
         val config = danmakuConfig() ?: return null
-        if (!settings.danmaku.enabled) return null
+        if (!rematch && !settings.danmaku.enabled) return null
         val target = danmakuTarget(playback.serverId, item)
-        val track = danmakuResolve(store, config, target) ?: return null
+        val track = (if (rematch) danmakuRematch(config, target) else danmakuResolve(store, config, target)) ?: return null
         return track to (danmakuChoice(store, target.key)?.shiftMs ?: 0L)
     }
 

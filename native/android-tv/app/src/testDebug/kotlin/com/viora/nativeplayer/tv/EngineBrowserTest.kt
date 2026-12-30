@@ -30,6 +30,8 @@ import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.SegmentType
 import uniffi.viora_engine.AggregatedTitle
 import uniffi.viora_engine.ServerItem
+import uniffi.viora_engine.DanmakuAnime
+import uniffi.viora_engine.DanmakuEpisode
 import uniffi.viora_engine.danmakuTarget
 import uniffi.viora_engine.SubtitleLanguage
 import uniffi.viora_engine.SyncSection
@@ -95,6 +97,9 @@ class EngineBrowserTest {
                 path == "/dtok/api/v2/match" ->
                     200 to """{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"流浪地球","episodeTitle":"电影"}]}"""
                 path == "/dtok/api/v2/comment/77" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"""
+                path == "/dtok/api/v2/bangumi/8" -> 200 to """{"bangumi":{"episodes":[{"episodeId":78,"episodeTitle":"手选"}]}}"""
+                path == "/dtok/api/v2/comment/78" -> 200 to """{"comments":[{"p":"1.5,1,16777215","m":"手选"}]}"""
+                path == "/dtok/api/v2/comment/79" -> 503 to "{}"
                 path.startsWith("/Videos/m1/stream") -> 200 to video
                 path == "/Users/u1/FavoriteItems/m1" || path == "/Users/u1/PlayedItems/m1" -> 200 to "{}"
                 path == "/System/Info/Public" -> 200 to """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}"""
@@ -327,6 +332,29 @@ class EngineBrowserTest {
             assertEquals(1_500L, browser.danmaku(playback)!!.second)
             browser.settings.danmaku = EngineSettings.Danmaku(false, listOf("$address/dtok"), false)
             assertEquals(null, browser.danmaku(browser.playback(version)))
+        }
+    }
+
+    @Test
+    fun danmakuRematchAndFailedDownloadsLeaveTheChosenSourceAndShiftAlone() = runBlocking {
+        browser().use { app ->
+            app.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val url = "$address/dtok"
+            app.settings.danmaku = EngineSettings.Danmaku(true, listOf(url), false)
+            val version = app.movie()[0]
+            val playback = app.playback(version)
+            val target = danmakuTarget(version.serverId, version.item)
+            val anime = DanmakuAnime(url, 8, "流浪地球", "电影", 1)
+            val episode = DanmakuEpisode(url, 78, "手选", 1)
+            assertEquals(78L, app.danmakuPick(anime, episode).episodeId)
+            assertEquals(77L, app.danmaku(playback)!!.first.episodeId)
+            app.rememberDanmakuPick(target, anime, episode, 0, 1_500L)
+            assertEquals(78L, app.danmaku(playback)!!.first.episodeId)
+            val (fresh, shift) = app.danmaku(playback, rematch = true)!!
+            assertEquals(77L, fresh.episodeId)
+            assertEquals(1_500L, shift)
+            assertTrue(runCatching { app.danmakuPick(anime, episode.copy(episodeId = 79)) }.exceptionOrNull() is EngineException)
+            assertEquals(78L, app.danmaku(playback)!!.first.episodeId)
         }
     }
 

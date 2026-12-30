@@ -28,6 +28,10 @@
     <Compile Include="../../EngineTrial/StableVault.cs" />
     <Compile Include="../../EngineTrial/DesktopNetwork.cs" />
     <Compile Include="../../EngineTrial/PlayerRules.cs" />
+    <Compile Include="../../EngineTrial/SubtitleTranslator.cs" />
+    <Compile Include="../../EngineTrial/DanmakuLoad.cs" />
+    <Compile Include="../../EngineTrial/DanmakuLayout.cs" />
+    <Compile Include="../../Mpv/SubtitleSession.cs" />
     <Compile Include="../../EngineTrial/EngineSettings.cs" />
     <Compile Include="../../EngineTrial/PosterCache.cs" />
   </ItemGroup>

@@ -116,6 +116,22 @@ internal static class PlayerRules
 
     public static MediaStream? Video(MediaSource source) => source.Streams.FirstOrDefault(s => s.Kind == StreamKind.Video);
 
+    // Episode-local IDs and filenames change. If no edition has the same
+    // resolution and dynamic range, let the server's default win.
+    public static string? EpisodeSourceId(MediaSource? previous, MediaSource[] choices)
+    {
+        if (previous is null || choices.Length < 2 || Video(previous) is not { Width: > 0 } video) return null;
+        var resolution = Resolution(previous);
+        MediaSource? best = null;
+        foreach (var source in choices)
+        {
+            if (Video(source) is not { } candidate || candidate.Range != video.Range || Resolution(source) != resolution) continue;
+            best ??= source;
+            if (string.Equals(video.Codec, candidate.Codec, StringComparison.OrdinalIgnoreCase)) return source.Id;
+        }
+        return best?.Id;
+    }
+
     public static string Resolution(MediaSource source)
     {
         if (Video(source) is not { Width: { } w } video) return "未知";
@@ -368,13 +384,20 @@ internal static class PlayerRules
 
     public static string SubtitleLift(int position) => Math.Clamp(100 - position, 0, 60) is > 0 and var lift ? $"上移 {lift}%" : "默认";
 
-    // Read bytes once. Near the end, keep playback info valid through handoff plus 30 seconds.
-    public static (bool Warm, long NeedMs) NextPreload(double position, double duration, double? credits, bool warmed, bool checkDue)
+    // Keep the prediction inside the three-minute PlaybackInfo lifetime,
+    // allowing for playback speed and a jump at the start of the credits.
+    public static (bool Warm, long NeedMs) NextPreload(double position, double duration, double? credits, bool warmed, bool checkDue, double rate = 1)
     {
-        var warm = !warmed && (position >= duration * 0.85 || position >= credits - 60);
-        var remaining = duration - position;
-        var check = checkDue && (remaining <= 90 || position >= credits);
-        return (warm, check ? (long)(Math.Clamp(remaining, 0, 90) * 1000) + 30_000 : 0);
+        if (!double.IsFinite(duration) || !double.IsFinite(position) || duration <= 0 || position < 0) return default;
+        if (!double.IsFinite(rate) || rate <= 0) rate = 1;
+        var remaining = (duration - position) / rate;
+        var toCredits = credits is > 0 && credits < duration ? (credits.Value - position) / rate : double.PositiveInfinity;
+        var warm = !warmed && (position >= duration * 0.85 && remaining <= 120 || toCredits <= 60);
+        if (!warm && (!checkDue || remaining > 90 && toCredits > 0)) return default;
+        // Don't evict a ready prefix at precisely the moment the player skips
+        // long credits. If the viewer stays, normal checks resume afterwards.
+        var need = toCredits is <= 0 and > -15 ? 0 : Math.Clamp(remaining, 0, warm ? 120 : 90);
+        return (warm, (long)(need * 1000) + 30_000);
     }
 
     public static string SegmentName(SegmentType kind) => kind switch
