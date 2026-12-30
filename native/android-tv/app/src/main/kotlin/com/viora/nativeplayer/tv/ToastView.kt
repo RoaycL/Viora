@@ -19,7 +19,11 @@ internal class ToastView(context: Context, size: Int, maxWidth: Int, pad: Int = 
     }
     private val mark = ImageView(context)
     private var shown = false
+    private var since = 0L
+    /** One message waiting while a fresh one is still being read; a later one takes its place. */
+    private var waiting: String? = null
     private val hide = Runnable {
+        waiting?.let { waiting = null; present(it); return@Runnable }
         shown = false
         animate().cancel()
         if (!Motion.on) { alpha = 0f; visibility = View.INVISIBLE; return@Runnable }
@@ -44,6 +48,18 @@ internal class ToastView(context: Context, size: Int, maxWidth: Int, pad: Int = 
     }
 
     fun show(message: String) {
+        // Two notices at once (an import report, then its follow-up): the second waits its turn
+        // rather than replacing words that have only just appeared.
+        if (shown && message != words.text.toString() && android.os.SystemClock.uptimeMillis() - since < READ) {
+            waiting = message
+            return
+        }
+        waiting = null
+        present(message)
+    }
+
+    private fun present(message: String) {
+        since = android.os.SystemClock.uptimeMillis()
         val (icon, tone) = markFor(message)
         words.text = message
         mark.setImageDrawable(IconDrawable(icon, tone))
@@ -69,10 +85,12 @@ internal class ToastView(context: Context, size: Int, maxWidth: Int, pad: Int = 
 
     override fun onDetachedFromWindow() {
         removeCallbacks(hide)
+        waiting = null
         super.onDetachedFromWindow()
     }
 
     companion object {
+        private const val READ = 1_500L
         private val FAILED = Regex("失败|错误|无法|不能|不可用|没有|未能|出错|超时|不支持|断开|拒绝|请先|请检查")
         private val DONE = Regex("^已|成功|完成")
 

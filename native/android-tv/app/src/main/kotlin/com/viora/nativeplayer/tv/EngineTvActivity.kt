@@ -38,14 +38,20 @@ internal object TvEngine {
             android.os.Build.MODEL ?: "Android", KeystoreVault(app), handheld = app.isTouchDevice(),
             stablePrefs = if (app.packageName == STABLE_PACKAGE) File(app.dataDir, "shared_prefs/FlutterSharedPreferences.xml") else null,
             stableVault = { StableVault.read(app) }) { message ->
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
-            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post { say(app, message) }
         }.also {
             browser = it
             AppLog.listen(app.filesDir)
             it.webDavSync.start()
         }
+    }
+
+    /** The screen in front, which shows the engine's notices in its own 提示 pill; null between screens. */
+    @Volatile var speaker: ((String) -> Unit)? = null
+
+    /** On the main thread: in the app's own pill when one of its screens is in front, else a system toast. */
+    fun say(context: Context, message: String) {
+        speaker?.invoke(message) ?: android.widget.Toast.makeText(context.applicationContext, message, android.widget.Toast.LENGTH_LONG).show()
     }
 
     fun downloadDir(context: Context) = File(context.getExternalFilesDir(android.os.Environment.DIRECTORY_MOVIES) ?: context.filesDir, "Viora")
@@ -212,6 +218,18 @@ class EngineTvActivity : ComponentActivity() {
     }
 
     private var away = false
+
+    private val speak: (String) -> Unit = { stage.toast(it) }
+
+    override fun onResume() {
+        super.onResume()
+        TvEngine.speaker = speak
+    }
+
+    override fun onPause() {
+        if (TvEngine.speaker === speak) TvEngine.speaker = null
+        super.onPause()
+    }
 
     override fun onStop() {
         away = true

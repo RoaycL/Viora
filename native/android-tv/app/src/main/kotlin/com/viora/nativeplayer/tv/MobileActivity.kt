@@ -142,6 +142,18 @@ internal class MobileActivity : ComponentActivity() {
     private val player = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { refresh() }
     fun play(intent: Intent) = player.launch(intent)
 
+    private val speak: (String) -> Unit = { toast(it) }
+
+    override fun onResume() {
+        super.onResume()
+        TvEngine.speaker = speak
+    }
+
+    override fun onPause() {
+        if (TvEngine.speaker === speak) TvEngine.speaker = null
+        super.onPause()
+    }
+
     override fun onDestroy() {
         if (::browser.isInitialized) browser.webDavSync.listeners.remove(synced)
         pageJob.cancel()
