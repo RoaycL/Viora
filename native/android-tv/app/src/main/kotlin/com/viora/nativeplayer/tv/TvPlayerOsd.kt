@@ -410,7 +410,7 @@ internal class PlayerOsd(context: Context, private val on: Actions, private val 
 internal class SkipPill(context: Context, label: String, icon: Icon, private val total: Int = 0) : LinearLayout(context) {
     private val number = context.text(18, Tv.INK, Tv.BOLD)
     /** What the ring shows, in seconds; it runs down smoothly between the whole seconds. */
-    private var left = total.toFloat()
+    private var remain = total.toFloat()
     private var running: android.animation.ValueAnimator? = null
 
     init {
@@ -433,7 +433,7 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
                     ring.color = 0x260B0C10
                     canvas.drawOval(rect, ring)
                     ring.color = Tv.INK
-                    canvas.drawArc(rect, -90f, 360f * left.coerceAtLeast(0f) / total, false, ring)
+                    canvas.drawArc(rect, -90f, 360f * remain.coerceAtLeast(0f) / total, false, ring)
                 }
             }, linear(40, 40, end = 12))
         } else setPadding(30, 16, 22, 16)
@@ -452,7 +452,7 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
         running?.cancel()
         val dial = if (childCount > 0) getChildAt(0) else null
         if (!Motion.on || dial == null) {
-            left = seconds.toFloat()
+            remain = seconds.toFloat()
             dial?.invalidate()
             return
         }
@@ -460,7 +460,7 @@ internal class SkipPill(context: Context, label: String, icon: Icon, private val
         running = android.animation.ValueAnimator.ofFloat(seconds.toFloat(), seconds - 1f).apply {
             duration = 1_000
             interpolator = android.view.animation.LinearInterpolator()
-            addUpdateListener { left = it.animatedValue as Float; dial?.invalidate() }
+            addUpdateListener { remain = it.animatedValue as Float; dial?.invalidate() }
             start()
         }
     }
