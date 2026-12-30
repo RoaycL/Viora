@@ -418,7 +418,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private async Task<SkipSegment?> StartupIntro(ServerStream stream)
     {
         if (stream.StartMs != 0 || stream.Context is not { } context) return null;
-        try { return await _engine.StartupIntro(context.ServerId, context.Item, context.Source); }
+        try { return await _engine.StartupIntro(context.Playback); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             MpvTrace.Write($"intro: {e.GetType().Name}");
@@ -571,10 +571,11 @@ internal sealed partial class MpvPlayerPage : Grid
     /// <summary>The whole series, once per series: 选集 opens at once and 下一集 knows where to go.</summary>
     private Task<MediaItem[]> Episodes(PlayerContext context)
     {
-        if (_episodes is null || _episodes.IsFaulted || _episodesOf != context.ServerId + context.Item.SeriesId)
+        var key = context.Playback.Download?.Account + "/" + context.ServerId + "/" + context.Item.SeriesId;
+        if (_episodes is null || _episodes.IsFaulted || _episodesOf != key)
         {
-            _episodesOf = context.ServerId + context.Item.SeriesId;
-            _episodes = _engine.SeriesEpisodes(context.Item);
+            _episodesOf = key;
+            _episodes = _engine.SeriesEpisodes(context.Playback);
         }
         return _episodes;
     }
@@ -841,7 +842,7 @@ internal sealed partial class MpvPlayerPage : Grid
         while (true)
         {
             IReadOnlyList<PlayerSource> more = [];
-            if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Item);
+            if (_elsewhere is null || _elsewhere.IsFaulted) _elsewhere = _engine.SourcesEverywhere(context.Playback);
             try { more = await _elsewhere.WaitAsync(TimeSpan.FromSeconds(OthersSeconds)); }
             // This server's own versions are known without the others.
             catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"other versions: {e.GetType().Name}"); }
@@ -983,7 +984,13 @@ internal sealed partial class MpvPlayerPage : Grid
         }
     }
 
-    private Task GoTo(MediaItem episode) => _context is { } context ? HandOver(() => context.PrepareEpisode(episode)) : Task.CompletedTask;
+    private async Task GoTo(MediaItem episode)
+    {
+        if (_context is not { } context) return;
+        var local = context.Playback.Offline;
+        if (!await HandOver(() => context.PrepareEpisode(episode), quiet: local) &&
+            local && !_closed && _finished && ReferenceEquals(context, _context)) Close();
+    }
 
     private void PlayNeighbour(int step)
     {

@@ -221,7 +221,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
     private val danmakuTitle get() = app.danmakuTrack?.let { "弹幕 · ${it.source}" } ?: "弹幕"
 
     fun danmaku(from: View?) = when {
-        app.source == null -> stage.toast("已下载的视频没有弹幕")
+        app.source == null -> Unit
         browser.danmakuConfig() == null -> stage.toast("还没有配置弹幕服务器：设置 → 弹幕")
         else -> menus.open(danmakuTitle, from, items = ::danmakuItems)
     }

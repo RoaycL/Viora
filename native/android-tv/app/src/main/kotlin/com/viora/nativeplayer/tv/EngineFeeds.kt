@@ -66,7 +66,6 @@ private const val LIVE_TIMEOUT_MS = 5_000L
 private const val RENAMED_LIMIT = 10
 private const val WATCHED_ON = "local.watched_on"
 private const val LAST_SERVERS_KEPT = 500
-private const val MARKS = "player.manualSegments"
 private const val RECENT = "search.recent"
 private const val RECENT_LIMIT = 10
 
@@ -407,7 +406,15 @@ internal suspend fun EngineBrowser.knownCopy(card: TmdbCard): ServerItem? {
     return store.indexByTmdb(if (card.isTv) ItemKind.SERIES else ItemKind.MOVIE, card.id.toString(), null).firstOrNull { it.serverId in visible }
 }
 
-internal suspend fun EngineBrowser.episodesOf(series: ServerItem): List<MediaItem> = on(series.serverId).episodes(series.item.id, null)
+internal suspend fun EngineBrowser.episodesOf(series: ServerItem): List<MediaItem> {
+    val server = series.serverId
+    val owner = scopeOf(server)
+    val local = withContext(Dispatchers.IO) { store.downloadedEpisodes(server, owner, series.item.id) }
+    if (local.isEmpty()) return on(server).episodes(series.item.id, null)
+    val remote = quietly { withTimeoutOrNull(3_000) { on(server).episodes(series.item.id, null) } }
+    if (!allowsDownload(server, owner, local.first())) return emptyList()
+    return remote?.takeIf { it.isNotEmpty() } ?: local
+}
 
 internal suspend fun EngineBrowser.item(server: String, id: String): MediaItem = on(server).item(id)
 
@@ -610,7 +617,7 @@ internal suspend fun EngineBrowser.resumeDownload(entry: DownloadEntry, dir: jav
 internal fun EngineBrowser.downloadsShown(dir: java.io.File): List<DownloadEntry> {
     val entries = downloads(dir).entries()
     if (entries.isEmpty()) return entries
-    val kids = settings.parental().enabled
+    val parental = settings.parental()
     // The queue updates several times per second. Resolve each server's account once
     // for this draw, and distinguish hidden (null) from removed (absent) servers.
     val wanted = entries.mapTo(HashSet()) { it.serverId }
@@ -618,9 +625,27 @@ internal fun EngineBrowser.downloadsShown(dir: java.io.File): List<DownloadEntry
         server.id to if (parentalServerVisible(server)) scopeOf(server) else null
     }
     return entries.filter { e ->
-        if (e.serverId in owners) owners[e.serverId] == e.account else !kids
+        if (e.serverId in owners) owners[e.serverId] == e.account &&
+            (!parental.enabled || uniffi.viora_engine.parentalAllowsItem(parental, e.item, null)) else !parental.enabled
     }.sortedByDescending { it.addedMs }
 }
+
+internal fun EngineBrowser.allowsDownload(server: String, owner: String, item: MediaItem): Boolean {
+    val parental = settings.parental()
+    val record = store.server(server) ?: return !parental.enabled
+    return parentalServerVisible(record) && owner == scopeOf(record) &&
+        (!parental.enabled || uniffi.viora_engine.parentalAllowsItem(parental, item, null))
+}
+
+internal fun EngineBrowser.downloadedSource(e: DownloadEntry) = PlayerSource(
+    e.serverId, serverName(e.serverId), store.server(e.serverId)?.kind ?: uniffi.viora_engine.ServerKind.EMBY,
+    e.item, e.source, e.account,
+)
+
+internal suspend fun EngineBrowser.localCopy(server: String, item: String, owner: String, version: String? = null) =
+    withContext(Dispatchers.IO) {
+        store.playableDownload(server, item, owner, version)?.takeIf { allowsDownload(server, owner, it.item) }
+    }
 
 /** Recheck visibility when acting on a row. The account may have changed since it was drawn. */
 internal fun EngineBrowser.currentDownload(id: String, dir: java.io.File): DownloadEntry =
@@ -653,28 +678,13 @@ internal fun EngineBrowser.setDanmakuShift(target: DanmakuTarget, ms: Long) = un
     uniffi.viora_engine.danmakuChoice(store, target.key)?.copy(shiftMs = ms) ?: DanmakuChoice(null, null, null, 0, ms))
 
 /** One mark per season or movie, on this device like the stable app. */
-private fun EngineBrowser.markKey(o: ServerItem, all: JSONObject): String {
-    val i = o.item
-    val local = if (i.kind == ItemKind.EPISODE) "${o.serverId}/${i.seriesId ?: i.id}#s${i.seasonNumber ?: 0}" else "${o.serverId}/${i.id}"
-    if (all.length() == 0 || all.has(local)) return local
-    return store.legacyMarkKey(o.serverId, i)?.takeIf(all::has) ?: local
+internal fun EngineBrowser.mark(o: ServerItem): ManualMark = store.segmentMark(o.serverId, o.item).let {
+    ManualMark(it.introStartMs, it.introEndMs, it.creditsFromEndMs)
 }
 
-internal fun EngineBrowser.mark(o: ServerItem): ManualMark {
-    val all = json(MARKS)
-    val saved = all.optJSONObject(markKey(o, all)) ?: return ManualMark()
-    fun ms(key: String) = if (saved.isNull(key)) null else saved.optLong(key)
-    return ManualMark(ms("introStart"), ms("introEnd"), ms("creditsFromEnd"))
-}
+internal fun EngineBrowser.saveMark(o: ServerItem, mark: ManualMark) = store.saveSegmentMark(
+    o.serverId, o.item, uniffi.viora_engine.SegmentMark(mark.introStartMs, mark.introEndMs, mark.creditsFromEndMs),
+)
 
-internal fun EngineBrowser.saveMark(o: ServerItem, mark: ManualMark) {
-    val all = json(MARKS)
-    val key = markKey(o, all)
-    if (mark.isEmpty) all.remove(key) else all.put(key, JSONObject()
-        .put("introStart", mark.introStartMs ?: JSONObject.NULL).put("introEnd", mark.introEndMs ?: JSONObject.NULL)
-        .put("creditsFromEnd", mark.creditsFromEndMs ?: JSONObject.NULL))
-    store.setSetting(MARKS, all.toString())
-}
-
-internal val EngineBrowser.markCount: Int get() = json(MARKS).length()
-internal fun EngineBrowser.clearMarks() = store.setSetting(MARKS, null)
+internal val EngineBrowser.markCount: Int get() = store.segmentMarkCount()
+internal fun EngineBrowser.clearMarks() = store.clearSegmentMarks()

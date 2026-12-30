@@ -400,15 +400,15 @@ internal sealed partial class MpvPlayerPage
 
     private void OpenDanmakuMenu()
     {
-        if (_context is null) Toast("已下载的视频没有弹幕");
-        else if (!_engine.DanmakuReady) Toast("还没有配置弹幕服务器：设置 → 接口与网络");
+        if (_context is null) return;
+        if (!_engine.DanmakuReady) Toast("还没有配置弹幕服务器：设置 → 接口与网络");
         else OpenMenu(DanmakuTitle, DanmakuItems, RectOf(_danmakuButton.View));
     }
 
     private IReadOnlyList<PlayerMenuItem> DanmakuItems()
     {
         if (_context is not { } context) return [];
-        var target = _engine.DanmakuTargetOf(context.Item);
+        var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
         var items = new List<PlayerMenuItem>();
         if (_danmakuTrack is not null)
             items.Add(new(DanmakuOn ? "隐藏弹幕" : "显示弹幕", DanmakuOn ? PlayerIcons.SpeakerNotesOffOutlined : PlayerIcons.SpeakerNotesOutlined, ToggleDanmaku));
@@ -623,7 +623,7 @@ internal sealed partial class MpvPlayerPage
         if (_panel is PlayerSourcesPanel) { ClosePanel(); return; }
         if (_context is not { } context || _stream is not { } stream || _switching) return;
         // Asked once per title: other servers may need signing in and an index update.
-        if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Item);
+        if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Playback);
         OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, RecoveryPosition(stream), Runtime(context), ClosePanel, option =>
         {
             ClosePanel();

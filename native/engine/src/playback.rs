@@ -48,13 +48,13 @@ struct State {
 // Two windows or two handles on the same file must share a delivery lock.
 // A stalled server never holds the SQLite mutex or another title's lock.
 struct Lane {
-    key: (String, String, String, bool),
+    key: (String, String, String),
     state: Mutex<State>,
     network: tokio::sync::Mutex<()>,
 }
 
 impl Lane {
-    fn get(store: &Store, scope: &str, item: &str, offline: bool) -> Arc<Self> {
+    fn get(store: &Store, scope: &str, item: &str) -> Arc<Self> {
         static LANES: Mutex<Vec<Weak<Lane>>> = Mutex::new(Vec::new());
         let path = store
             .conn()
@@ -62,7 +62,7 @@ impl Lane {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("memory:{store:p}"));
-        let key = (path, scope.to_owned(), item.to_owned(), offline);
+        let key = (path, scope.to_owned(), item.to_owned());
         let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
         lanes.retain(|lane| lane.strong_count() != 0);
         if let Some(lane) = lanes
@@ -177,22 +177,19 @@ impl Store {
         required("account_scope", &account_scope)?;
         required("source.item_id", &source.item_id)?;
         required("source.id", &source.id)?;
-        match (&account, &download_id) {
-            (Some(a), None) => a.playback_owner(&server_id, &account_scope)?,
-            (None, Some(id)) => required("download_id", id)?,
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "open_playback: supply either a signed-in account or a download_id".into(),
-                ))
-            }
+        if let Some(a) = &account {
+            a.playback_owner(&server_id, &account_scope)?;
+        } else if download_id.is_none() {
+            return Err(Error::InvalidArgument(
+                "open_playback: missing account or download".into(),
+            ));
+        }
+        if let Some(id) = &download_id {
+            required("download_id", id)?;
+            self.check_download(id, &server_id, &account_scope, &source)?;
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let lane = Lane::get(
-            &self,
-            &account_scope,
-            &source.item_id,
-            download_id.is_some(),
-        );
+        let lane = Lane::get(&self, &account_scope, &source.item_id);
         Ok(Arc::new(PlaybackRun {
             store: self,
             lane,
@@ -202,7 +199,7 @@ impl Store {
             scope: account_scope,
             account,
             source,
-            session: play_session_id,
+            session: play_session_id.or_else(|| download_id.as_ref().map(|_| random_hex(2))),
             download: download_id,
         }))
     }
@@ -301,47 +298,24 @@ impl PlaybackRun {
         state.active = !stop;
         let pause_changed = state.last.is_some_and(|(_, was)| was != paused);
         state.last = Some((position_ms, paused));
-        if self.download.is_some() {
-            drop(state);
-            // The host can re-enter the engine to redraw the download list.
-            if kind != ReportKind::Start {
-                let downloads = self
-                    .store
-                    .downloads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .upgrade();
-                if let Some(downloads) = downloads {
-                    downloads.notify();
-                }
+        // A detached download still has a durable stop. Replay owns delivery
+        // until an authenticated account is available again.
+        let flush = self.account.is_some()
+            && Self::enqueue(&mut state, kind, position, paused, revision, pause_changed);
+        drop(state);
+        if self.download.is_some() && kind != ReportKind::Start {
+            // Listeners may re-enter both playback and the downloader.
+            let downloads = self
+                .store
+                .downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upgrade();
+            if let Some(downloads) = downloads {
+                downloads.notify();
             }
-            return Ok(false);
         }
-        let progress = kind == ReportKind::Progress;
-        if progress
-            && !pause_changed
-            && state
-                .sent_at
-                .is_some_and(|at| at.elapsed() < REPORT_INTERVAL)
-        {
-            return Ok(false);
-        }
-        if progress
-            && state
-                .queue
-                .back()
-                .is_some_and(|e| e.kind == ReportKind::Progress)
-        {
-            state.queue.pop_back();
-        }
-        state.queue.push_back(Event {
-            kind,
-            position,
-            paused,
-            revision,
-        });
-        state.sent_at = Some(Instant::now());
-        Ok(true)
+        Ok(flush)
     }
 
     /// Drain in callback order even if host tasks started in reverse order.
@@ -424,6 +398,41 @@ impl PlaybackRun {
 }
 
 impl PlaybackRun {
+    fn enqueue(
+        state: &mut State,
+        kind: ReportKind,
+        position: i64,
+        paused: bool,
+        revision: String,
+        pause_changed: bool,
+    ) -> bool {
+        let progress = kind == ReportKind::Progress;
+        if progress
+            && !pause_changed
+            && state
+                .sent_at
+                .is_some_and(|at| at.elapsed() < REPORT_INTERVAL)
+        {
+            return false;
+        }
+        if progress
+            && state
+                .queue
+                .back()
+                .is_some_and(|e| e.kind == ReportKind::Progress)
+        {
+            state.queue.pop_back();
+        }
+        state.queue.push_back(Event {
+            kind,
+            position,
+            paused,
+            revision,
+        });
+        state.sent_at = Some(Instant::now());
+        true
+    }
+
     fn persist(
         &self,
         revision: &str,
@@ -435,12 +444,13 @@ impl PlaybackRun {
         let now = now_ms();
         let item = &self.source.item_id;
         let resume = if ended { 0 } else { position };
+        let tx = db.transaction().map_err(storage)?;
         if let Some(id) = &self.download {
             // Opening a downloaded file alone does not undo a completed viewing.
             if kind == ReportKind::Start {
                 return Ok(());
             }
-            let changed = db
+            let changed = tx
                 .execute(
                     "UPDATE downloads SET position_ms=?1, played=?2, progress_ms=?3
                  WHERE id=?4 AND account=?5 AND server_id=?6 AND state='done'
@@ -457,16 +467,13 @@ impl PlaybackRun {
                     ],
                 )
                 .map_err(storage)?;
-            return if changed == 1 {
-                Ok(())
-            } else {
-                Err(Error::ItemUnavailable(
+            if changed != 1 {
+                return Err(Error::ItemUnavailable(
                     "playback: download no longer matches this account, item and version".into(),
-                ))
-            };
+                ));
+            }
         }
 
-        let tx = db.transaction().map_err(storage)?;
         tx.execute(
             "INSERT INTO play_history(account,item_id,played_at_ms,resume_ms) VALUES (?1,?2,?3,?4)
              ON CONFLICT(account,item_id) DO UPDATE SET played_at_ms=excluded.played_at_ms,resume_ms=excluded.resume_ms",
@@ -637,7 +644,7 @@ impl Store {
         account: &ServerAccount,
         saved: &Saved,
     ) -> Result<&'static str, Error> {
-        let lane = Lane::get(self, scope, &saved.item, false);
+        let lane = Lane::get(self, scope, &saved.item);
         let _send = lane.network.lock().await;
         let current = || -> Result<bool, Error> {
             // A scheduled live stop still owns delivery until its flush starts.

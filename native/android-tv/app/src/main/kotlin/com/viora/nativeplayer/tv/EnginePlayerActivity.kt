@@ -86,7 +86,6 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         private set
     var player: TvPlayer? = null
         private set
-    private var entry: DownloadEntry? = null
     private var opening: Job? = null
     private var ready = false
     private var progress: PlaybackRun? = null
@@ -146,7 +145,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private class Prepared(val source: PlayerSource, val playback: EngineBrowser.Playback, val at: Long)
 
-    val item: MediaItem? get() = source?.item ?: entry?.item
+    val item: MediaItem? get() = source?.item
     val isEpisode get() = source?.item?.kind == ItemKind.EPISODE
     /** Only the on-screen clock may look ahead of Media3. */
     val positionMs get() = player?.takeIf { ready }?.positionMs ?: startAt
@@ -221,6 +220,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         savedInstanceState?.getBundle(RESUME)?.let { last ->
             // A launch position (including explicit restart) only applies to the original start.
             intent.removeExtra(START)
+            intent.removeExtra(DOWNLOAD)
             intent.putExtras(last)
         }
         begin()
@@ -237,8 +237,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             opening = scope.launch {
                 try {
                     val one = withContext(Dispatchers.IO) { browser.playableDownload(id, dir) }
-                    entry = one
-                    startOffline(one)
+                    open(browser.downloadedSource(one), if (one.played) 0L else one.positionMs, downloadId = one.id)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -255,6 +254,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             ?.let { return open(it, from) }
         opening = scope.launch {
             try {
+                browser.localCopy(server, id, owner, version)?.let { return@launch open(browser.downloadedSource(it), from) }
                 val account = browser.on(server)
                 browser.requireOwner(server, owner, account)
                 val all = browser.sourcesOf(server, account.item(id))
@@ -273,7 +273,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- opening ----
 
     /** Plays [o]: a new title, or another version of the same one ([same]). */
-    fun open(o: PlayerSource, atMs: Long?, same: Boolean = false) {
+    fun open(o: PlayerSource, atMs: Long?, same: Boolean = false, downloadId: String? = null,
+             resolvedEpisode: EngineBrowser.Playback? = null) {
         stopPlayer()
         broken = false
         val changed = !o.sameItem(source)
@@ -300,11 +301,15 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 startAt = atMs ?: browser.resumePosition(o)
                 val waiting = prepared?.takeIf { options.preload && it.source.sameVersion(o) && now - it.at < PREPARED_MS }
                 prepared = null
-                val next = waiting?.playback?.copy(startMs = startAt) ?: browser.playback(o, startAt)
-                if (waiting != null) browser.requireOwner(next.serverId, next.accountScope)
-                val intro = startupIntro(next, marks, session)
-                browser.requireOwner(next.serverId, next.accountScope)
-                run(if (intro == null) next else next.copy(startMs = intro.endMs), intro)
+                val resolved = browser.playback(o, startAt, resolvedEpisode ?: waiting?.playback, downloadId)
+                val next = resolved.copy(restored = browser.restoreForPlayback(resolved))
+                try {
+                    val intro = startupIntro(next, marks, session)
+                    browser.playbackAccount(next)
+                    run(if (intro == null) next else next.copy(startMs = intro.endMs), intro)
+                } finally {
+                    if (playback?.restored !== next.restored) next.restored?.close()
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -320,10 +325,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (what.startMs != 0L || options.skips.intro != SkipMode.AUTO ||
             (item.kind != ItemKind.EPISODE && item.kind != ItemKind.MOVIE)) return null
         val length = what.source.runtimeMs?.takeIf { it > 0 } ?: item.runtimeMs?.takeIf { it > 0 } ?: return null
-        val account = browser.accountOf(what.serverId) ?: return null
+        val account = browser.playbackAccount(what)
         // No network, and a slow local read must not block opening or mutate a later session.
         val cache = scope.async(Dispatchers.IO) {
-            quietly { account.cachedSegments(browser.store, item, what.source.id, length, browser.settings.segmentConfig()) }.orEmpty()
+            quietly { account?.cachedSegments(browser.store, item, what.source.id, length, browser.settings.segmentConfig()) }.orEmpty()
         }
         return try {
             withTimeoutOrNull(500) {
@@ -336,16 +341,6 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         } finally {
             cache.cancel()
         }
-    }
-
-    private fun startOffline(one: DownloadEntry) {
-        resetSegments(one.item)
-        val next = browser.offline(one)
-        broken = false
-        startAt = next.startMs
-        osd.title(PlayerRules.title(one.item))
-        showButtons()
-        run(next)
     }
 
     /** What belongs to one title is gone with it. */
@@ -376,7 +371,6 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         osd.panel(null)
         stage.closeAll()
         info.visibility = View.GONE
-        if (o.item.kind == ItemKind.EPISODE) findNeighbours(o)
     }
 
     private fun resetSegments(item: MediaItem?): SegmentSession {
@@ -394,10 +388,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun run(what: EngineBrowser.Playback, intro: SkipSegment? = null) {
         segmentSession?.start(what.startMs, intro)
         playback = what
+        if (neighboursPending) source?.let(::findNeighbours)
         startAt = what.startMs
         ready = false
         defaultSubtitle = null
-        val key = source?.let { PlayCache.key(it.accountScope, what.source) }
+        val key = source?.takeUnless { what.offline }?.let { PlayCache.key(it.accountScope, what.source) }
         val one = TvPlayer(this, options, key, this)
         player = one
         screen.removeAllViews()
@@ -421,7 +416,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val at = positionMs
         // Commit before release. When a decoder is changing, closing the page must still stop the run.
         if (changingDecoder) tell(ReportKind.PROGRESS, at, true)
-        else tell(ReportKind.STOPPED, at, false)
+        else {
+            tell(ReportKind.STOPPED, at, false)
+            playback?.restored?.close()
+        }
         val old = player ?: return
         player = null
         ready = false
@@ -441,12 +439,13 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         reportedPaused = paused
         val engine = browser
         val submitted = reportedAt
-        val trace = "operation=playback_report sessionId=$reportId event=$kind engine=${if (entry == null) "server" else "offline"}"
+        val local = playback?.offline == true
+        val trace = "operation=playback_report sessionId=$reportId event=$kind engine=${if (local) "offline" else "server"}"
         fun failed(stage: String, error: Exception) {
             val line = "$trace stage=$stage outcome=failed errorCode=${error.javaClass.simpleName} elapsedMs=${SystemClock.elapsedRealtime() - submitted}"
             Log.w(TAG, line)
             AppLog.write(line)
-            if (stop) engine.playbackWarning(if (stage == "record") "保存播放进度失败，续播位置可能不准确"
+            if (stop && (!local || stage == "record")) engine.playbackWarning(if (stage == "record") "保存播放进度失败，续播位置可能不准确"
                 else "进度已保存到本机，下次连接时会重试同步")
         }
         try {
@@ -481,7 +480,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val o = source
         val at = if (ready) positionMs else startAt
         val early = !ready
-        if (o == null) return fail(message)
+        if (o == null || what.offline) return fail(message)
         if (decoding && !what.transcoded) {
             stopPlayer(changingDecoder = true)
             startAt = at
@@ -584,7 +583,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     /** The timeline's pictures and the chapters, once it plays: neither may hold up the start. */
     private fun loadExtras(what: EngineBrowser.Playback) {
         val file = "${what.serverId}|${what.source.itemId}|${what.source.id}"
-        if (what.offline || extrasOf == file) return // the same one, transcoded or opened again
+        if (extrasOf == file) return // the same one, transcoded or opened again
         dropExtras()
         extrasOf = file
         fun ask(block: suspend () -> Unit) = scope.launch {
@@ -940,11 +939,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- the series ----
 
     fun episodeList(o: PlayerSource): Deferred<List<MediaItem>> {
-        val id = "${o.accountScope}/${o.item.seriesId}"
+        val local = playback?.takeIf { it.offline && it.accountScope == o.accountScope && it.item?.id == o.item.id }
+        val id = "${o.accountScope}/${o.item.seriesId}/${local != null}"
         episodes?.takeIf { id == series && !it.isCancelled }?.let { return it }
         series = id
         return scope.async {
             val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+            if (local != null) {
+                val remote = quietly { withTimeoutOrNull(3_000) { browser.playbackAccount(local)?.episodes(seriesId, null) } }
+                browser.playbackAccount(local)
+                if (remote != null && remote.any { it.id == o.item.id }) return@async remote
+                return@async withContext(Dispatchers.IO) { browser.store.downloadedEpisodes(o.serverId, o.accountScope, seriesId) }
+            }
             val account = browser.on(o.serverId)
             browser.requireOwner(o.serverId, o.accountScope, account)
             account.episodes(seriesId, null).also { browser.requireOwner(o.serverId, o.accountScope, account) }
@@ -970,7 +976,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     /** The episode's versions on the server that plays now, the present resolution first. */
     private suspend fun versionOf(o: PlayerSource, episode: MediaItem): PlayerSource {
-        browser.requireOwner(o.serverId, o.accountScope)
+        browser.localCopy(o.serverId, episode.id, o.accountScope)?.let { return browser.downloadedSource(it) }
+        prepared?.takeIf { options.preload && it.source.item.id == episode.id && it.source.accountScope == o.accountScope &&
+            !it.playback.offline && now - it.at < PREPARED_MS }?.let { return it.source }
+        browser.requireOwner(o.serverId, o.accountScope, browser.on(o.serverId))
         val all = browser.ranked(browser.sourcesOf(o.serverId, episode), o.serverId)
         browser.requireOwner(o.serverId, o.accountScope)
         val group = PlayerRules.resolutionGroup(o.source)
@@ -985,21 +994,29 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun play(episode: MediaItem) {
         val o = source ?: return
         stopCountdown()
-        prepared?.takeIf { options.preload && it.source.item.id == episode.id && it.source.accountScope == o.accountScope && now - it.at < PREPARED_MS }?.let { return open(it.source, null) }
         val on = goingOn
-        stopPlayer()
+        val local = playback?.offline == true
+        if (local) opening?.cancel() else stopPlayer()
         osd.title(PlayerRules.title(episode))
         osd.panel(null)
         opening = scope.launch {
             try {
                 val version = versionOf(o, episode)
+                // Keep the local player until an undownloaded episode has a usable request.
+                val resolved = if (local) browser.playback(version, prepared = prepared?.takeIf {
+                    options.preload && now - it.at < PREPARED_MS
+                }?.playback) else null
+                if (!o.sameItem(source)) return@launch
                 goingOn = on
-                open(version, null)
+                open(version, null, resolvedEpisode = resolved)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 osd.title(PlayerRules.title(o.item))
-                fail(EngineBrowser.describe(failure))
+                if (local) {
+                    goingOn = false
+                    if (on) finish()
+                } else fail(EngineBrowser.describe(failure))
             }
         }
     }

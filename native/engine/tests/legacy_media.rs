@@ -274,3 +274,168 @@ fn episode_resolves_its_indexed_series_and_season_and_never_another_users_index(
         .unwrap();
     assert_eq!(lookup(&episode), None);
 }
+
+#[test]
+fn marks_migrate_on_edit_and_share_by_work_and_season() {
+    use viora_engine::SegmentMark;
+    let app = Install::new();
+    app.write(json!([app.offline("1")]));
+    app.import().unwrap();
+    let mut item = app.queue().entries().unwrap().remove(0).item;
+    let db = &app.store;
+    db.set_setting(
+        "player.manualSegments".into(),
+        Some(
+            json!({
+                "s/show#s1":{"introEnd":12000}, "s/1":{"creditsFromEnd":10000}
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    let mark = SegmentMark {
+        intro_start_ms: Some(0),
+        ..Default::default()
+    };
+    let get = |server: &str, i: &MediaItem| db.segment_mark(server.into(), i.clone()).unwrap();
+    assert_eq!(get("s", &item).credits_from_end_ms, Some(10000));
+    db.save_segment_mark("s".into(), item.clone(), mark.clone())
+        .unwrap();
+    assert_eq!(app.marks()["tmdb:movie:123"]["introStart"], 0);
+    assert_eq!(db.segment_mark_count().unwrap(), 2);
+    item.id = "other".into();
+    assert_eq!(get("b", &item), mark);
+    item.kind = ItemKind::Episode;
+    item.series_id = Some("show".into());
+    item.series_name = Some("Ｌｏｋｉ Season 1".into());
+    item.season_number = Some(1);
+    assert_eq!(get("s", &item).intro_end_ms, Some(12000));
+    db.save_segment_mark("s".into(), item.clone(), mark.clone())
+        .unwrap();
+    assert!(app.marks().get("s/show#s1").is_none());
+    item.series_id = Some("other-show".into());
+    item.series_name = Some("Loki".into());
+    item.year = Some(2022);
+    item.tmdb_id = Some("456".into());
+    assert_eq!(get("b", &item), mark);
+    item.season_number = Some(2);
+    assert_eq!(get("b", &item), SegmentMark::default());
+    let mut mixed = app.marks();
+    mixed["old/server-item"] = json!({"introEnd":1000});
+    db.set_setting("player.manualSegments".into(), Some(mixed.to_string()))
+        .unwrap();
+    assert_eq!(db.segment_mark_count().unwrap(), 3);
+    db.clear_segment_marks().unwrap();
+    assert_eq!(db.segment_mark_count().unwrap(), 0);
+}
+
+#[test]
+fn movie_key_provider_priority_and_title_year() {
+    let app = Install::new();
+    app.write(json!([app.offline("1")]));
+    app.import().unwrap();
+    let mut item = app.queue().entries().unwrap().remove(0).item;
+    let key = |i: &MediaItem| {
+        app.store
+            .legacy_mark_key("s".into(), i.clone())
+            .unwrap()
+            .unwrap()
+    };
+    item.imdb_id = Some("tt1".into());
+    item.tvdb_id = Some("2".into());
+    assert_eq!(key(&item), "tmdb:movie:123");
+    item.tmdb_id = None;
+    assert_eq!(key(&item), "imdb:movie:tt1");
+    item.imdb_id = None;
+    assert_eq!(key(&item), "tvdb:movie:2");
+    item.tvdb_id = None;
+    assert_eq!(key(&item), "title:movie:film:2021");
+}
+
+#[tokio::test]
+async fn local_stop_survives_no_account_and_failed_delivery() {
+    use viora_engine::{ffi::ServerAccount, models::ReportKind::*, ClientIdentity};
+    let app = Install::new();
+    app.write(json!([app.offline("1")]));
+    app.import().unwrap();
+    let db = &app.store;
+    let find =
+        |scope: &str, source| db.playable_download("s".into(), "1".into(), scope.into(), source);
+    assert!(find("wrong", None).is_none());
+    assert!(find(&app.scope, Some("wrong".into())).is_none());
+    let entry = find(&app.scope, None).unwrap();
+    let open = |account| {
+        db.clone().open_playback(
+            "s".into(),
+            app.scope.clone(),
+            account,
+            entry.source.clone(),
+            None,
+            Some(entry.id.clone()),
+        )
+    };
+    let run = open(None).unwrap();
+    assert!(!run.record(Progress, 12345, false, false).unwrap());
+    assert!(!run.record(Stopped, 23000, false, false).unwrap());
+    assert_eq!(find(&app.scope, None).unwrap().position_ms, 23000);
+    assert_eq!(db.pending_reports().unwrap()[0].position_ms, 23000);
+    assert!(db
+        .last_played(app.scope.clone(), "1".into())
+        .unwrap()
+        .is_some());
+    let account = ServerAccount::new(
+        ServerKind::Emby,
+        "http://127.0.0.1:1".into(),
+        "alice".into(),
+        ClientIdentity::new("install", "tv", "1"),
+    )
+    .unwrap();
+    account
+        .restore("alice-id".into(), "token".into())
+        .await
+        .unwrap();
+    let next = open(Some(account)).unwrap();
+    assert!(next.record(Stopped, 84000, false, true).unwrap());
+    assert!(next.flush().await.is_err());
+    assert!(find(&app.scope, None).unwrap().played);
+    let pending = db.pending_reports().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].position_ms, 85000);
+    assert_eq!(pending[0].source_id, "version");
+    assert!(pending[0].play_session_id.is_some());
+    fs::write(&entry.path, b"x").unwrap();
+    assert!(find(&app.scope, None).is_none());
+    app.queue().remove(entry.id.clone()).unwrap();
+    assert!(open(None).is_err());
+}
+
+#[test]
+fn offline_episode_list_is_scoped_deduplicated_and_skips_incomplete_files() {
+    let app = Install::new();
+    let episode = |id: &str, series: &str, source: &str| {
+        let mut row = app.offline(id);
+        row["item"]["k"] = json!(3);
+        row["item"]["si"] = json!(series);
+        row["source"]["id"] = json!(source);
+        row
+    };
+    let last = episode("3", "show", "hd");
+    app.write(json!([
+        episode("1", "show", "hd"),
+        episode("1", "show", "sd"),
+        episode("2", "another", "hd"),
+        last
+    ]));
+    app.import().unwrap();
+    fs::write(last["path"].as_str().unwrap(), b"x").unwrap();
+    let episodes = |server: &str, scope: &str| {
+        app.store
+            .downloaded_episodes(server.into(), scope.into(), "show".into())
+            .unwrap()
+    };
+    assert!(episodes("s", "other").is_empty());
+    assert!(episodes("other", &app.scope).is_empty());
+    let found = episodes("s", &app.scope);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "1");
+}

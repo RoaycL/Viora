@@ -19,11 +19,11 @@ private const val SUBTITLES_PER_SOURCE = 30
 
 /** The timeline's pictures for what is playing; null when its server made none. */
 internal suspend fun EngineBrowser.previews(playback: EngineBrowser.Playback): Previews? =
-    if (playback.offline) null else accountOf(playback.serverId)?.previews(playback.source.itemId, playback.source.id)
+    playbackAccount(playback)?.previews(playback.source.itemId, playback.source.id)
 
 /** The chapters its server knows; empty when fewer than two. */
 internal suspend fun EngineBrowser.chapters(playback: EngineBrowser.Playback): List<Chapter> =
-    if (playback.offline) emptyList() else accountOf(playback.serverId)?.chapters(playback.source.itemId).orEmpty()
+    playbackAccount(playback)?.chapters(playback.source.itemId).orEmpty()
 
 /** One subtitle a search found. [fetch] gives it ready for the player; null when the server has it but doesn't list it yet. */
 internal class FoundSubtitle(val name: String, val detail: String, val fetch: suspend (File) -> EngineBrowser.Subtitle?)

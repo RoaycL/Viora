@@ -53,9 +53,10 @@ internal sealed record SavedServer(ServerKind Kind, string Address, string Usern
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
     MediaSource Source, string? PlaySessionId, MediaItem Item, PlaybackSession? Session, DownloadEntry? Download = null,
-    IReadOnlyList<ServerSubtitle>? Subtitles = null)
+    IReadOnlyList<ServerSubtitle>? Subtitles = null, ServerAccount? Restored = null)
 {
-    public bool Offline => Session is null;
+    public bool Offline => Download is not null;
+    public string ServerId => Download?.ServerId ?? Session?.ServerId ?? throw new FormException("播放来源已失效");
 }
 
 /// <summary>One version selection. Switching the shell's server cannot redirect its requests
@@ -418,8 +419,8 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>One playing episode's danmaku and the viewer's time shift; null when off or nothing fits.</summary>
     public async Task<(DanmakuTrack Track, long ShiftMs)?> Danmaku(TrialPlayback playback)
     {
-        if (playback.Session?.ServerId is not { } server || !Settings.Danmaku.Enabled || DanmakuSources() is not { } config) return null;
-        var target = VioraEngineMethods.DanmakuTarget(server, playback.Item);
+        if (!Settings.Danmaku.Enabled || DanmakuSources() is not { } config) return null;
+        var target = VioraEngineMethods.DanmakuTarget(playback.ServerId, playback.Item);
         if (await VioraEngineMethods.DanmakuResolve(_store, config, target) is not { } track) return null;
         return (track, VioraEngineMethods.DanmakuChoice(_store, target.Key)?.ShiftMs ?? 0);
     }
@@ -509,17 +510,19 @@ internal sealed partial class EngineTrialSession : IDisposable
         codec?.ToLowerInvariant() is "srt" or "subrip" or "vtt" or "webvtt" or "ttml";
 
     // Local only. A slow store must not delay opening the file.
-    public async Task<SkipSegment?> StartupIntro(string server, MediaItem item, MediaSource source)
+    public async Task<SkipSegment?> StartupIntro(TrialPlayback playback)
     {
+        var (server, item, source) = (playback.ServerId, playback.Item, playback.Source);
         var length = source.RuntimeMs is > 0 ? source.RuntimeMs : item.RuntimeMs;
         if (length is not > 0 || item.Kind is not (ItemKind.Movie or ItemKind.Episode)) return null;
         var modes = Player.Skips;
-        if (modes.Intro != SkipMode.Auto || AccountOf(server) is not { } account) return null;
+        if (modes.Intro != SkipMode.Auto) return null;
+        var account = PlaybackAccount(playback);
         return await Task.Run(async () =>
         {
             var mark = Mark(server, item);
             SkipSegment[] cached = [];
-            try { cached = await account.CachedSegments(_store, item, source.Id, length.Value, Settings.SegmentLookup()); }
+            try { if (account is not null) cached = await account.CachedSegments(_store, item, source.Id, length.Value, Settings.SegmentLookup()); }
             catch (EngineException) { /* Manual marks still apply. */ }
             using var session = modes.Session(item);
             session.SetSegments(mark.Over(cached, length.Value).ToArray());
@@ -530,8 +533,14 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>Intro / recap / credits / preview for what is playing (server markers, intro databases, chapter names).</summary>
     public async Task<SkipSegment[]> Segments(TrialPlayback playback, long durationMs)
     {
-        if (playback.Offline) return [];
-        var result = await Owner(playback).Segments(_store, playback.Item, playback.Source.Id, durationMs, Settings.SegmentLookup());
+        if (PlaybackAccount(playback) is not { } account) return [];
+        var config = Settings.SegmentLookup();
+        if (playback.Offline)
+        {
+            var cached = await account.CachedSegments(_store, playback.Item, playback.Source.Id, durationMs, config);
+            if (cached.Length > 0) return cached;
+        }
+        var result = await account.Segments(_store, playback.Item, playback.Source.Id, durationMs, config);
         return result.Segments;
     }
 
@@ -543,7 +552,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         _ => "跳过预告",
     };
 
-    /// <summary>A finished download as a local playback (nothing reported to the server).</summary>
+    /// <summary>A local file keeps the original server, item and version for reporting.</summary>
     public static TrialPlayback Offline(DownloadEntry entry) => new(
         Caption(entry.Item) + " · 已下载", new Uri(entry.Path).AbsoluteUri, new Dictionary<string, string>(),
         entry.Played ? 0 : entry.PositionMs, entry.Source, null, entry.Item, Session: null, Download: entry);

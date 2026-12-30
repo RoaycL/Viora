@@ -314,8 +314,8 @@ internal sealed partial class EngineTrialSession
 
     // ---- 手动标记 ----
 
-    public int MarkCount => Marks().Count;
-    public void ClearMarks() => _store.SetSetting(MarksKey, null);
+    public int MarkCount => _store.SegmentMarkCount();
+    public void ClearMarks() => _store.ClearSegmentMarks();
 
     // ---- WebDAV ----
 

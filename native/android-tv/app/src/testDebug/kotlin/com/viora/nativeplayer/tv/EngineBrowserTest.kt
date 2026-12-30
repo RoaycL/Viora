@@ -414,7 +414,7 @@ class EngineBrowserTest {
     }
 
     @Test
-    fun downloadFinishesAndPlaysOfflineWithoutReports() = runBlocking {
+    fun downloadFinishesAndPlaysLocallyWithReports() = runBlocking {
         // The stream is a small real payload; only the caption test uses the synthetic 4.2 GB size.
         videoSize = video.toByteArray().size.toLong()
         browser().use { browser ->
@@ -443,20 +443,32 @@ class EngineBrowserTest {
             assertEquals(entry.error, uniffi.viora_engine.DownloadState.DONE, entry.state)
             assertEquals("VIDEO-BYTES-0123456789", File(entry.path).readText())
             assertEquals(entry.id, browser.downloadOf(version, target)?.id)
-            val offline = browser.offline(entry)
+            seen.clear()
+            val offline = browser.playback(version)
+            assertEquals(entry.id, offline.downloadId)
+            assertTrue(seen.none { it.contains("PlaybackInfo") })
+            assertEquals(0L, browser.playback(version, 0).startMs)
+            browser.settings.enableParental(12, "1234", blockUnrated = true)
+            try {
+                assertTrue(browser.downloadsShown(target).isEmpty())
+                assertTrue(runCatching { browser.openPlayback(offline) }.exceptionOrNull() is FormException)
+            } finally {
+                browser.settings.disableParental("1234")
+            }
             assertTrue(offline.url.startsWith("file:"))
             assertTrue(runCatching { browser.resumeDownload(entry.copy(account = "different"), target) }.exceptionOrNull() is FormException)
             seen.clear()
             browser.openPlayback(offline).use { run ->
-                assertFalse(run.record(ReportKind.START, 0, false, false))
-                assertFalse(run.record(ReportKind.PROGRESS, 12_345, true, false))
+                assertTrue(run.record(ReportKind.START, 0, false, false))
+                assertTrue(run.record(ReportKind.PROGRESS, 12_345, true, false))
                 assertEquals(12_345L, browser.downloads(target).entries().single().positionMs)
-                assertFalse(run.record(ReportKind.STOPPED, 15_000, false, true))
+                assertTrue(run.record(ReportKind.STOPPED, 15_000, false, true))
+                run.flush()
                 val finished = browser.downloads(target).entries().single()
                 assertTrue(finished.played)
                 assertEquals(0L, finished.positionMs)
             }
-            assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
+            assertTrue(seen.any { it.contains("Sessions/Playing/Stopped") })
             assertEquals(entry.id, browser.playableDownload(entry.id, target).id)
             File(entry.path).writeText("truncated")
             val truncated = runCatching { browser.playableDownload(entry.id, target) }.exceptionOrNull()
@@ -465,6 +477,7 @@ class EngineBrowserTest {
             val record = browser.record(entry.serverId)!!
             browser.store.saveServer(record.copy(username = "new-user"))
             assertTrue(browser.downloadsShown(target).isEmpty())
+            assertTrue(runCatching { browser.openPlayback(offline) }.exceptionOrNull() is FormException)
             assertTrue(runCatching { browser.currentDownload(entry.id, target) }.exceptionOrNull() is FormException)
             browser.store.saveServer(record)
             assertEquals(entry.id, browser.currentDownload(entry.id, target).id)
