@@ -593,6 +593,7 @@ async fn download_lookup_isolates_unrelated_bad_rows_and_slash_delimited_ids() {
             .position_ms,
         0
     );
+    drop(run);
     drop(db);
     drop(d);
     drop(store);
