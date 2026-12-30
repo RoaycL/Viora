@@ -71,6 +71,7 @@ internal sealed partial class ShellWindow
         public IReadOnlyList<ServerItem> Recent { get; set; } = [];
         // Keep only display text, scoped to this set of signed-in accounts.
         public Dictionary<string, string> Quality { get; } = [];
+        public HashSet<string> QualityAsked { get; } = [];
         public Dictionary<TmdbRow, TmdbCard[]> Titles { get; } = [];
         public TmdbPerson[] People { get; set; } = [];
     }
@@ -204,9 +205,15 @@ internal sealed partial class ShellWindow
         {
             // Both rows start immediately, but only one may restore the account.
             // A later visit or post-playback refresh checks its own session.
+            // Each row asks for its badges as soon as it is final, not after the slower one.
             var ready = Engine.HomeReady();
-            _ = FillResume(home, kept, ready);
-            _ = FillRecent(ready);
+            _ = ThenBadges(FillResume(home, kept, ready));
+            _ = ThenBadges(FillRecent(ready));
+        }
+        async Task ThenBadges(Task row)
+        {
+            await row;
+            FillHomeQuality(home, kept);
         }
         if (tmdb)
         {
@@ -261,7 +268,9 @@ internal sealed partial class ShellWindow
         if (_engineHome is not { } home || _homeKept is not { } kept) return;
         var turn = ++_resumeTurn;
         await Task.Delay(TimeSpan.FromSeconds(1.5));
-        if (turn == _resumeTurn && ReferenceEquals(_engineHome, home) && !_exiting) await FillResume(home, kept);
+        if (turn != _resumeTurn || !ReferenceEquals(_engineHome, home) || _exiting) return;
+        await FillResume(home, kept);
+        FillHomeQuality(home, kept);
     }
 
     /// <summary>观看记录's card, with the title at the top of the page while it is in focus. A finished one opens at what comes next.</summary>
@@ -273,8 +282,46 @@ internal sealed partial class ShellWindow
 
     private CancellationTokenSource? _homeWarm;
 
-    // Reuse responses already requested by the player, detail page or preloader.
-    // Do not resolve a stream, query a server, or infer quality from a title or poster.
+    private void FillHomeQuality(EngineHomeSurface home, HomeKept owner)
+    {
+        bool Alive() => ReferenceEquals(_engineHome, home) && ReferenceEquals(_homeKept, owner) && !_exiting;
+        if (!Alive()) return;
+        bool Ask(ServerItem card)
+        {
+            var key = KeyOf(card);
+            return !owner.Quality.ContainsKey(key) && owner.QualityAsked.Add(key);
+        }
+
+        // Leave room for both rows even when one server fills all of 继续观看.
+        var cards = owner.Resume.Take(20).Concat(owner.Recent).Concat(owner.Resume.Skip(20));
+        foreach (var group in cards.Where(o => o.Item.Kind is ItemKind.Movie or ItemKind.Episode).GroupBy(o => o.ServerId))
+        {
+            var batch = group.Where(Ask).Take(40).ToArray();
+            if (batch.Length > 0) _ = Fill(group.Key, batch);
+        }
+
+        async Task Fill(string server, ServerItem[] batch)
+        {
+            try
+            {
+                var versions = await Engine.VersionsOf(server, batch.Select(o => o.Item.Id).ToArray());
+                if (versions is null)
+                {
+                    // Not answered is not "no quality": the next visit to 首页 asks again.
+                    foreach (var card in batch) owner.QualityAsked.Remove(KeyOf(card));
+                    return;
+                }
+                if (!Alive()) return;
+                // A detail or playback request may have filled the badge meanwhile.
+                foreach (var card in batch)
+                    if (!owner.Quality.ContainsKey(KeyOf(card))) HomeQuality(owner, server, card.Item, versions);
+            }
+            catch (Exception e) when (Expected(e)) { }
+        }
+    }
+
+    // 首页 reads one metadata batch per server. Player, detail and preload responses can update it too.
+    // Never resolve a stream or infer quality from a title or poster.
     private static string? HomeQualityLabel(string itemId, IEnumerable<MediaSource> versions)
     {
         // The highest-width version and its own range, never a mix of two files.

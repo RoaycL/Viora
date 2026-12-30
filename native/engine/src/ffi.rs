@@ -582,6 +582,36 @@ impl ServerAccount {
         traced(client.name(), "local_trailer", result)
     }
 
+    /// One metadata read for a shelf. Never prepare playback or open live streams.
+    pub async fn versions_of(&self, item_ids: Vec<String>) -> Result<Vec<MediaSource>, Error> {
+        if item_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        if item_ids.len() > 50 {
+            return Err(Error::InvalidArgument("at most 50 item_ids".into()));
+        }
+        for id in &item_ids {
+            id_arg("item_id", id)?;
+            if id.contains(',') {
+                return Err(Error::InvalidArgument("item_id contains a comma".into()));
+            }
+        }
+        let client = self.client.read().await;
+        let result = match &*client {
+            Client::Emby(c) => c.versions_of(&item_ids).await,
+            Client::Plex(c) => c.versions_of(&item_ids).await,
+            // fnOS would need a separate stream/list read for every card.
+            Client::Fnos(_) => return Err(Error::Unsupported("fnos batch versions".into())),
+        };
+        let (items, mut sources) = match result {
+            Err(Error::ItemUnavailable(_)) => return Ok(vec![]),
+            other => traced(client.name(), "versions_of", other)?,
+        };
+        let allowed: HashSet<_> = self.kids(items).into_iter().map(|i| i.id).collect();
+        sources.retain(|s| allowed.contains(&s.item_id));
+        Ok(sources)
+    }
+
     pub async fn playback_info(
         &self,
         item_id: String,
