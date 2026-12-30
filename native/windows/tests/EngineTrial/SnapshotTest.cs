@@ -128,6 +128,7 @@ internal sealed class SnapshotTest
         using (var seed = Open())
         {
             await seed.SaveServer(seed.Draft(null) with { Name = "Snapshot", Lines = [("", address)], Username = "viewer", Password = "first" });
+            seed.SetAggregate(seed.ServerId!, false);
             check(await seed.ContinueWatching() is [{ Item.Id: "watching" }, { Item.Id: "finished" }] &&
                 (await seed.FavoritesEverywhere()).Titles is [{ Copies: [{ Item.Id: "favorite" }] }],
                 "home and favorites read independent lists on the same server");

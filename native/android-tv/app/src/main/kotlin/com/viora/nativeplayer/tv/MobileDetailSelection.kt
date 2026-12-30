@@ -24,9 +24,11 @@ internal class MobileDetailSelection(first: ServerItem?) {
     private var version: PlayerSource.Version? = null
 
     /** Run the progress rule on a single server's IDs. A late reply must not move the picker. */
-    fun suggest(server: String, items: List<MediaItem>, fallback: MobileEpisode) {
+    fun suggest(server: String, items: List<MediaItem>, fallback: MobileEpisode, nextUp: MediaItem? = null) {
         if (episode != null) return
-        episode = PlayerRules.startEpisode(items, singleServer = true)?.let { MobileEpisode.of(ServerItem(server, it)) } ?: fallback
+        // The server's NextUp wins when it names a numbered episode it has.
+        val next = nextUp?.takeIf { it.episodeNumber != null }?.let { MobileEpisode(it.seasonNumber ?: 1, it.episodeNumber) }
+        episode = next ?: PlayerRules.startEpisode(items, singleServer = true)?.let { MobileEpisode.of(ServerItem(server, it)) } ?: fallback
     }
 
     fun select(at: MobileEpisode) {

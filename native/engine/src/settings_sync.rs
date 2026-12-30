@@ -133,6 +133,12 @@ fn load(db: &rusqlite::Connection, section: SettingsSection) -> Result<Map<Strin
     object(Store::read_setting(db, setting_key(section))?, section)
 }
 
+pub(crate) fn kids_mode(db: &rusqlite::Connection) -> Result<bool, Error> {
+    // The host saves the setting before it updates the running engine.
+    Ok(crate::parental::active().is_some()
+        || load(db, SettingsSection::Parental)?.get("enabled") == Some(&Value::Bool(true)))
+}
+
 /// The section's JSON (the stable app's shape), without secrets; None if never set.
 #[uniffi::export]
 pub fn settings_get(store: Arc<Store>, section: SettingsSection) -> Result<Option<String>, Error> {
@@ -728,6 +734,60 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn kids_mode_excludes_hidden_servers_and_preserves_them_on_replace() {
+        let store = Store::in_memory().unwrap();
+        let mut hidden = json!({"lines":[{"url":"private"}],"username":"adult","password":"secret","adult":true});
+        let visible = json!({"lines":[{"url":"home"}],"password":"public"});
+        let initial = json!({"viora":1,"servers":[hidden, visible]});
+        let vault = sync_apply_payload(store.clone(), initial.to_string(), HashMap::new(), true)
+            .unwrap()
+            .secrets;
+        let before = store.servers().unwrap();
+        let export = || {
+            let text = sync_build_payload(
+                store.clone(),
+                vec![SyncSection::Servers],
+                vault.clone(),
+                String::new(),
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()["servers"].clone()
+        };
+        let all = export();
+        assert_eq!(all[0]["password"], "secret");
+        assert_eq!(all[1]["password"], "public");
+        settings_set(
+            store.clone(),
+            SettingsSection::Parental,
+            json!({"enabled":true}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(export(), json!([all[1]]));
+
+        hidden["adult"] = json!(false);
+        hidden["password"] = json!("changed");
+        let legacy = json!({"viora":1,"servers":[hidden]});
+        let merged =
+            sync_apply_payload(store.clone(), legacy.to_string(), vault.clone(), false).unwrap();
+        assert!(merged.secrets.is_empty());
+        assert_eq!(store.servers().unwrap(), before);
+
+        let empty = json!({"viora":1,"servers":[]});
+        let replaced =
+            sync_apply_payload(store.clone(), empty.to_string(), vault.clone(), true).unwrap();
+        assert_eq!(
+            replaced.servers.unwrap().removed_ids,
+            [before[1].id.clone()]
+        );
+        assert_eq!(
+            replaced.secrets,
+            HashMap::from([(format!("server.{}", before[1].id), String::new())])
+        );
+        assert_eq!(store.servers().unwrap(), before[..1]);
+        assert_eq!(export(), json!([]));
     }
 
     #[test]

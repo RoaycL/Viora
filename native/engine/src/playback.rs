@@ -16,6 +16,11 @@ use crate::Error;
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_REPLAY_AGE: i64 = 3 * 24 * 60 * 60 * 1000;
 
+fn played_after_pending(last_played_ms: i64, pending_ms: i64) -> bool {
+    // Allow two minutes of clock skew between the device and the server.
+    last_played_ms.saturating_sub(pending_ms) > 2 * 60 * 1000
+}
+
 pub(crate) struct Delivery<'a> {
     pub server: &'a str,
     pub scope: &'a str,
@@ -31,6 +36,7 @@ pub(crate) struct Delivery<'a> {
 struct Event {
     kind: ReportKind,
     position: i64,
+    duration: Option<i64>,
     paused: bool,
     revision: String,
 }
@@ -48,13 +54,13 @@ struct State {
 // Two windows or two handles on the same file must share a delivery lock.
 // A stalled server never holds the SQLite mutex or another title's lock.
 struct Lane {
-    key: (String, String, String, bool),
+    key: (String, String, String),
     state: Mutex<State>,
     network: tokio::sync::Mutex<()>,
 }
 
 impl Lane {
-    fn get(store: &Store, scope: &str, item: &str, offline: bool) -> Arc<Self> {
+    fn get(store: &Store, scope: &str, item: &str) -> Arc<Self> {
         static LANES: Mutex<Vec<Weak<Lane>>> = Mutex::new(Vec::new());
         let path = store
             .conn()
@@ -62,7 +68,7 @@ impl Lane {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| format!("memory:{store:p}"));
-        let key = (path, scope.to_owned(), item.to_owned(), offline);
+        let key = (path, scope.to_owned(), item.to_owned());
         let mut lanes = LANES.lock().unwrap_or_else(|e| e.into_inner());
         lanes.retain(|lane| lane.strong_count() != 0);
         if let Some(lane) = lanes
@@ -177,22 +183,19 @@ impl Store {
         required("account_scope", &account_scope)?;
         required("source.item_id", &source.item_id)?;
         required("source.id", &source.id)?;
-        match (&account, &download_id) {
-            (Some(a), None) => a.playback_owner(&server_id, &account_scope)?,
-            (None, Some(id)) => required("download_id", id)?,
-            _ => {
-                return Err(Error::InvalidArgument(
-                    "open_playback: supply either a signed-in account or a download_id".into(),
-                ))
-            }
+        if let Some(a) = &account {
+            a.playback_owner(&server_id, &account_scope)?;
+        } else if download_id.is_none() {
+            return Err(Error::InvalidArgument(
+                "open_playback: missing account or download".into(),
+            ));
+        }
+        if let Some(id) = &download_id {
+            required("download_id", id)?;
+            self.check_download(id, &server_id, &account_scope, &source)?;
         }
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let lane = Lane::get(
-            &self,
-            &account_scope,
-            &source.item_id,
-            download_id.is_some(),
-        );
+        let lane = Lane::get(&self, &account_scope, &source.item_id);
         Ok(Arc::new(PlaybackRun {
             store: self,
             lane,
@@ -202,7 +205,7 @@ impl Store {
             scope: account_scope,
             account,
             source,
-            session: play_session_id,
+            session: play_session_id.or_else(|| download_id.as_ref().map(|_| random_hex(2))),
             download: download_id,
         }))
     }
@@ -218,6 +221,24 @@ impl Store {
             .map(|p| p.0)
     }
 
+    /// Overlay an unconfirmed or newer local play on a history/resume feed.
+    /// Zero alone is not evidence that the viewer completed the item.
+    pub fn local_play(
+        &self,
+        account_scope: String,
+        item_id: String,
+        remote: Option<UserData>,
+    ) -> Result<Option<UserData>, Error> {
+        let (position_ms, at, _, local) =
+            self.resume_point(&account_scope, &item_id, remote.as_ref())?;
+        Ok(local.map(|played| UserData {
+            position_ms,
+            played,
+            favorite: remote.is_some_and(|r| r.favorite),
+            last_played_ms: Some(at),
+        }))
+    }
+
     /// Among compatible versions use the freshest viewing, then the selected
     /// copy, then the furthest. An empty, undated item is not a completed play.
     pub fn resume_across(&self, copies: Vec<ResumeCopy>) -> Result<i64, Error> {
@@ -227,7 +248,7 @@ impl Store {
             .and_then(|c| c.runtime_ms);
         let mut best = (0, false, 0);
         for copy in copies {
-            let (position, at, recorded_runtime) =
+            let (position, at, recorded_runtime, _) =
                 self.resume_point(&copy.account_scope, &copy.item_id, copy.remote.as_ref())?;
             if !compatible_resume(position, recorded_runtime.or(copy.runtime_ms), target) {
                 continue;
@@ -251,7 +272,7 @@ impl Store {
     }
 }
 
-#[uniffi::export(async_runtime = "tokio")]
+#[uniffi::export]
 impl PlaybackRun {
     /// Commit before returning. True asks the host to schedule flush without delaying playback.
     pub fn record(
@@ -260,6 +281,34 @@ impl PlaybackRun {
         position_ms: i64,
         paused: bool,
         ended: bool,
+    ) -> Result<bool, Error> {
+        self.record_sample(kind, position_ms, paused, ended, None)
+    }
+
+    /// Prefer the actual file length measured by the decoder over catalog metadata.
+    pub fn record_stop(
+        &self,
+        position_ms: i64,
+        ended: bool,
+        duration_ms: Option<i64>,
+    ) -> Result<bool, Error> {
+        self.record_sample(ReportKind::Stopped, position_ms, false, ended, duration_ms)
+    }
+}
+
+fn watched(position: i64, duration: Option<i64>) -> bool {
+    // ceil(0.9 * duration), without floating-point rounding or overflow.
+    duration.is_some_and(|ms| ms > 0 && position >= ms - ms / 10)
+}
+
+impl PlaybackRun {
+    fn record_sample(
+        &self,
+        kind: ReportKind,
+        position_ms: i64,
+        paused: bool,
+        ended: bool,
+        measured: Option<i64>,
     ) -> Result<bool, Error> {
         valid_position(position_ms)?;
         let stop = kind == ReportKind::Stopped;
@@ -282,16 +331,18 @@ impl PlaybackRun {
             return Ok(false);
         }
         let revision = random_hex(2);
+        let duration = measured
+            .filter(|&ms| ms > 0)
+            .or(self.source.runtime_ms)
+            .filter(|&ms| ms > 0);
+        let ended = ended || (stop && watched(position_ms, duration));
         let position = if ended {
-            self.source
-                .runtime_ms
-                .filter(|&ms| ms > 0)
-                .unwrap_or(position_ms)
+            duration.unwrap_or(position_ms)
         } else {
             position_ms
         };
         valid_position(position)?;
-        self.persist(&revision, position, ended, kind)?;
+        let downloads_changed = self.persist(&revision, position, ended, kind, duration)?;
         if first {
             *state = State {
                 owner: self.order,
@@ -301,49 +352,39 @@ impl PlaybackRun {
         state.active = !stop;
         let pause_changed = state.last.is_some_and(|(_, was)| was != paused);
         state.last = Some((position_ms, paused));
-        if self.download.is_some() {
-            drop(state);
-            // The host can re-enter the engine to redraw the download list.
-            if kind != ReportKind::Start {
-                let downloads = self
-                    .store
-                    .downloads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .upgrade();
-                if let Some(downloads) = downloads {
-                    downloads.notify();
-                }
+        // A detached download still has a durable stop. Replay owns delivery
+        // until an authenticated account is available again.
+        let flush = self.account.is_some()
+            && Self::enqueue(
+                &mut state,
+                Event {
+                    kind,
+                    position,
+                    duration,
+                    paused,
+                    revision,
+                },
+                pause_changed,
+            );
+        drop(state);
+        if downloads_changed {
+            // Listeners may re-enter both playback and the downloader.
+            let downloads = self
+                .store
+                .downloads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upgrade();
+            if let Some(downloads) = downloads {
+                downloads.notify();
             }
-            return Ok(false);
         }
-        let progress = kind == ReportKind::Progress;
-        if progress
-            && !pause_changed
-            && state
-                .sent_at
-                .is_some_and(|at| at.elapsed() < REPORT_INTERVAL)
-        {
-            return Ok(false);
-        }
-        if progress
-            && state
-                .queue
-                .back()
-                .is_some_and(|e| e.kind == ReportKind::Progress)
-        {
-            state.queue.pop_back();
-        }
-        state.queue.push_back(Event {
-            kind,
-            position,
-            paused,
-            revision,
-        });
-        state.sent_at = Some(Instant::now());
-        Ok(true)
+        Ok(flush)
     }
+}
 
+#[uniffi::export(async_runtime = "tokio")]
+impl PlaybackRun {
     /// Drain in callback order even if host tasks started in reverse order.
     pub async fn flush(&self) -> Result<(), Error> {
         let Some(account) = &self.account else {
@@ -369,11 +410,19 @@ impl PlaybackRun {
             };
             let began = Instant::now();
             let stop = event.kind == ReportKind::Stopped;
+            let mut measured;
+            let source = if event.duration == self.source.runtime_ms {
+                &self.source
+            } else {
+                measured = self.source.clone();
+                measured.runtime_ms = event.duration;
+                &measured
+            };
             let result = account
                 .deliver(&Delivery {
                     server: &self.server,
                     scope: &self.scope,
-                    source: &self.source,
+                    source,
                     session: self.session.as_deref(),
                     kind: event.kind,
                     position_ms: event.position,
@@ -424,23 +473,48 @@ impl PlaybackRun {
 }
 
 impl PlaybackRun {
+    fn enqueue(state: &mut State, event: Event, pause_changed: bool) -> bool {
+        let progress = event.kind == ReportKind::Progress;
+        if progress
+            && !pause_changed
+            && state
+                .sent_at
+                .is_some_and(|at| at.elapsed() < REPORT_INTERVAL)
+        {
+            return false;
+        }
+        if progress
+            && state
+                .queue
+                .back()
+                .is_some_and(|e| e.kind == ReportKind::Progress)
+        {
+            state.queue.pop_back();
+        }
+        state.queue.push_back(event);
+        state.sent_at = Some(Instant::now());
+        true
+    }
+
     fn persist(
         &self,
         revision: &str,
         position: i64,
         ended: bool,
         kind: ReportKind,
-    ) -> Result<(), Error> {
+        duration: Option<i64>,
+    ) -> Result<bool, Error> {
         let mut db = self.store.conn();
         let now = now_ms();
         let item = &self.source.item_id;
         let resume = if ended { 0 } else { position };
+        let tx = db.transaction().map_err(storage)?;
         if let Some(id) = &self.download {
             // Opening a downloaded file alone does not undo a completed viewing.
             if kind == ReportKind::Start {
-                return Ok(());
+                return Ok(false);
             }
-            let changed = db
+            let changed = tx
                 .execute(
                     "UPDATE downloads SET position_ms=?1, played=?2, progress_ms=?3
                  WHERE id=?4 AND account=?5 AND server_id=?6 AND state='done'
@@ -457,31 +531,52 @@ impl PlaybackRun {
                     ],
                 )
                 .map_err(storage)?;
-            return if changed == 1 {
-                Ok(())
-            } else {
-                Err(Error::ItemUnavailable(
+            if changed != 1 {
+                return Err(Error::ItemUnavailable(
                     "playback: download no longer matches this account, item and version".into(),
-                ))
-            };
+                ));
+            }
         }
 
-        let tx = db.transaction().map_err(storage)?;
         tx.execute(
-            "INSERT INTO play_history(account,item_id,played_at_ms,resume_ms) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(account,item_id) DO UPDATE SET played_at_ms=excluded.played_at_ms,resume_ms=excluded.resume_ms",
-            params![self.scope, item, now, resume],
+            "INSERT INTO play_history(account,item_id,played_at_ms,resume_ms,played) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(account,item_id) DO UPDATE SET played_at_ms=excluded.played_at_ms,resume_ms=excluded.resume_ms,played=excluded.played",
+            params![self.scope, item, now, resume, ended],
         ).map_err(storage)?;
         tx.execute(
             "INSERT OR REPLACE INTO pending_reports(account,item_id,server_id,source_id,position_ms,at_ms,
              play_session_id,revision,duration_ms,ended) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![self.scope, item, self.server, self.source.id, position, now, self.session,
-                    revision, self.source.runtime_ms, ended],
+                    revision, duration, ended],
         ).map_err(storage)?;
         if kind != ReportKind::Progress {
             Store::trim_history(&tx).map_err(storage)?;
         }
-        tx.commit().map_err(storage)
+        // A local file updated its exact version above. Only streaming stops
+        // propagate the item bookmark to all of its downloaded versions.
+        let changed = self.download.is_none()
+            && kind == ReportKind::Stopped
+            && crate::downloads::save_progress(
+                &tx,
+                &self.server,
+                item,
+                &self.scope,
+                resume,
+                ended,
+            )?;
+        tx.commit().map_err(storage)?;
+        Ok(self.download.is_some() || changed)
+    }
+}
+
+#[test]
+fn completion_boundary_requires_a_known_positive_duration() {
+    assert!(!watched(899, Some(1000)));
+    assert!(watched(900, Some(1000)));
+    assert!(!watched(900, Some(1001)));
+    assert!(watched(901, Some(1001)));
+    for unknown in [None, Some(0), Some(-1)] {
+        assert!(!watched(999, unknown));
     }
 }
 
@@ -501,7 +596,7 @@ impl Store {
         account_scope: &str,
         item_id: &str,
         remote: Option<&UserData>,
-    ) -> Result<(i64, i64, Option<i64>), Error> {
+    ) -> Result<(i64, i64, Option<i64>, Option<bool>), Error> {
         required("account_scope", account_scope)?;
         required("item_id", item_id)?;
         // A history row may only have a timestamp, especially after an import.
@@ -509,9 +604,9 @@ impl Store {
         let local = self
             .conn()
             .query_row(
-                "SELECT CASE WHEN ended THEN 0 ELSE position_ms END, at_ms, 1, duration_ms FROM pending_reports
+                "SELECT CASE WHEN ended THEN 0 ELSE position_ms END, at_ms, 1, duration_ms, ended FROM pending_reports
              WHERE account=?1 AND item_id=?2
-             UNION ALL SELECT resume_ms, played_at_ms, 0, NULL FROM play_history
+             UNION ALL SELECT resume_ms, played_at_ms, 0, NULL, played FROM play_history
              WHERE account=?1 AND item_id=?2 LIMIT 1",
                 params![account_scope, item_id],
                 |r| {
@@ -520,6 +615,7 @@ impl Store {
                         r.get::<_, i64>(1)?,
                         r.get::<_, bool>(2)?,
                         r.get::<_, Option<i64>>(3)?.filter(|&ms| ms > 0),
+                        r.get::<_, bool>(4)?,
                     ))
                 },
             )
@@ -528,7 +624,7 @@ impl Store {
         let remote_ms = remote
             .filter(|r| !r.played)
             .map_or(0, |r| r.position_ms.max(0));
-        if let Some((Some(ms), at, pending, runtime)) = local {
+        if let Some((Some(ms), at, pending, runtime, played)) = local {
             let prefer = match remote.and_then(|r| r.last_played_ms) {
                 Some(time) => time <= at,
                 // Servers without a last-played time can return an empty
@@ -541,16 +637,16 @@ impl Store {
             };
             if prefer {
                 valid_position(ms)?;
-                return Ok((ms, at, runtime));
+                return Ok((ms, at, runtime, Some(played)));
             }
         }
         valid_position(remote_ms)?;
         let time = match remote.and_then(|r| r.last_played_ms) {
             Some(at) => at,
-            None if remote_ms > 0 => local.map_or(0, |(_, at, _, _)| at),
+            None if remote_ms > 0 => local.map_or(0, |(_, at, _, _, _)| at),
             _ => 0,
         };
-        Ok((remote_ms, time, None))
+        Ok((remote_ms, time, None, None))
     }
 
     fn ack(&self, scope: &str, item: &str, revision: &str, superseded: bool) -> Result<(), Error> {
@@ -564,7 +660,7 @@ impl Store {
             .map_err(storage)?;
         if superseded && removed == 1 {
             tx.execute(
-                "UPDATE play_history SET resume_ms=NULL WHERE account=?1 AND item_id=?2",
+                "UPDATE play_history SET resume_ms=NULL, played=0 WHERE account=?1 AND item_id=?2",
                 params![scope, item],
             )
             .map_err(storage)?;
@@ -637,7 +733,7 @@ impl Store {
         account: &ServerAccount,
         saved: &Saved,
     ) -> Result<&'static str, Error> {
-        let lane = Lane::get(self, scope, &saved.item, false);
+        let lane = Lane::get(self, scope, &saved.item);
         let _send = lane.network.lock().await;
         let current = || -> Result<bool, Error> {
             // A scheduled live stop still owns delivery until its flush starts.
@@ -674,7 +770,7 @@ impl Store {
             .user_data
             .as_ref()
             .and_then(|u| u.last_played_ms)
-            .is_some_and(|t| t > saved.at)
+            .is_some_and(|t| played_after_pending(t, saved.at))
         {
             self.ack(scope, &saved.item, &saved.revision, true)?;
             return Ok("remote_newer");
@@ -707,4 +803,13 @@ impl Store {
         self.ack(scope, &saved.item, &saved.revision, false)?;
         Ok("confirmed")
     }
+}
+
+#[test]
+fn replay_tolerates_up_to_two_minutes_of_clock_skew() {
+    let pending = 1_000_000;
+    assert!(!played_after_pending(pending - 1, pending));
+    assert!(!played_after_pending(pending + 1, pending));
+    assert!(!played_after_pending(pending + 120_000, pending));
+    assert!(played_after_pending(pending + 120_001, pending));
 }

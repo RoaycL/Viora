@@ -147,8 +147,6 @@ internal sealed partial class EngineTrialSession
     /// <summary>What the player calls itself to the server: the user's own text, else Viora's.</summary>
     public string PlayerUserAgent(string server) => PlaybackUserAgent(_store.Server(server));
 
-    private const string MarksKey = "player.manualSegments";
-
     public PlayerPreferences Player => new(Settings);
 
     /// <summary>The versions already known, as the panel shows them.</summary>
@@ -166,9 +164,11 @@ internal sealed partial class EngineTrialSession
     /// Every version of this movie or episode on every saved server, through the local index:
     /// other copies on this server and copies elsewhere. A server that fails is left out.
     /// </summary>
-    public async Task<IReadOnlyList<PlayerSource>> SourcesEverywhere(MediaItem item)
+    public async Task<IReadOnlyList<PlayerSource>> SourcesEverywhere(TrialPlayback playback)
     {
-        if (ServerId is not { } here) return [];
+        if (!AllowsPlayback(playback)) return [];
+        var item = playback.Item;
+        var here = playback.ServerId;
         var episode = item.Kind == ItemKind.Episode;
         var titleId = episode ? item.SeriesId : item.Id;
         var name = episode ? item.SeriesName : item.Name;
@@ -183,7 +183,7 @@ internal sealed partial class EngineTrialSession
         {
             try
             {
-                var account = copy.ServerId == here ? Account : _others.TryGetValue(copy.ServerId, out var side) ? side.Account : null;
+                var account = AccountOf(copy.ServerId);
                 if (account is null) return [];
                 var target = copy.Item;
                 if (episode)
@@ -231,37 +231,64 @@ internal sealed partial class EngineTrialSession
         return tmdb is null ? [] : await tmdb.Season(id, season);
     }
 
-    /// <summary>Match only indexes bound to the current accounts. Keep the browsed copy first.</summary>
-    internal IReadOnlyList<ServerItem> LocalCopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId)
+    internal static TitleProbe DetailProbe(ServerItem? home, bool series, string? tmdbId, string? imdbId, TmdbCard? card)
+    {
+        var item = home?.Item;
+        return new(series ? ItemKind.Series : ItemKind.Movie, card?.Title ?? item?.Name ?? "",
+            card?.OriginalTitle ?? item?.OriginalTitle, card?.Year ?? item?.Year,
+            tmdbId ?? item?.TmdbId, imdbId ?? item?.ImdbId, item?.TvdbId);
+    }
+
+    internal IReadOnlyList<ServerItem> LocalCopiesOf(ServerItem? home, TitleProbe probe)
     {
         var visible = VisibleServers();
         var found = new List<ServerItem>();
         if (home is not null && visible.Any(r => r.Id == home.ServerId)) found.Add(home);
-        if (string.IsNullOrWhiteSpace(tmdbId) && string.IsNullOrWhiteSpace(imdbId)) return found;
         var owners = BoundVisibleIndexes();
         var eligible = visible.Where(r => r.Aggregate && owners.ContainsKey(r.Id) && !Offline(r.Id)).Select(r => r.Id).ToHashSet();
-        foreach (var copy in _store.IndexByTmdb(series ? ItemKind.Series : ItemKind.Movie, tmdbId ?? "", imdbId))
-            if (eligible.Contains(copy.ServerId) &&
-                !found.Any(f => f.ServerId == copy.ServerId && f.Item.Id == copy.Item.Id)) found.Add(copy);
+        foreach (var copy in _store.IndexCopies(probe))
+            if (eligible.Contains(copy.ServerId) && (home is null || copy.ServerId != home.ServerId || copy.Item.Id != home.Item.Id))
+                found.Add(copy);
         return found;
     }
 
     public async Task<IReadOnlyList<ServerItem>> CopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId,
-        Action<IReadOnlyList<ServerItem>>? partial = null)
+        Action<IReadOnlyList<ServerItem>>? partial = null, TmdbCard? card = null)
     {
-        IReadOnlyList<ServerItem> Read() => LocalCopiesOf(home, series, tmdbId, imdbId);
-        if (string.IsNullOrWhiteSpace(tmdbId) && string.IsNullOrWhiteSpace(imdbId)) return Read();
+        var probe = DetailProbe(home, series, tmdbId, imdbId, card);
         var offline = OfflineServers();
-        var ready = Ready(offline);
-        var pending = RefreshIndexes(ready, _primaryId, offline, all: false);
+        var servers = VisibleServers().Where(r => r.Aggregate && !offline.Contains(r.Id)).ToArray();
+        var live = new Dictionary<string, ServerReply>();
+        ServerItem[] Read()
+        {
+            var remote = servers.Where(r => live.TryGetValue(r.Id, out var reply) && Current(reply) &&
+                Record(r.Id) is { Aggregate: true } current && VioraEngineMethods.ParentalServerVisible(current))
+                .SelectMany(r => live[r.Id].Items!.Select(item => new ServerItem(r.Id, item)));
+            return LocalCopiesOf(home, probe).Concat(remote).DistinctBy(c => (c.ServerId, c.Item.Id)).ToArray();
+        }
         var shown = Read();
-        if (shown.Count > 0) partial?.Invoke(shown);
+        if (shown.Length > 0) partial?.Invoke(shown);
+        var ready = Ready(offline);
+        var primary = _primaryId;
+        var pending = new List<Task>(RefreshIndexes(ready, primary, offline, all: false));
+        if (!string.IsNullOrWhiteSpace(probe.Name) || !string.IsNullOrWhiteSpace(probe.OriginalTitle))
+            pending.AddRange(servers.Where(r => r.Id != home?.ServerId)
+                .Select(r => ReadServer(r, a => a.SearchCopies(probe), SideTimeout + TimeSpan.FromSeconds(1), r.Id == primary ? ready : null)));
         await foreach (var task in Task.WhenEach(pending))
         {
-            try { if (!(await task).Changed) continue; }
-            catch (EngineException e)
+            try
             {
-                AppLog.Write($"operation=detailCopies stage=index errorCode={e.GetType().Name}");
+                if (task is Task<ServerReply> reply)
+                {
+                    var result = await reply;
+                    if (!Current(result) || result.Items!.Length == 0) continue;
+                    live[result.Id] = result;
+                }
+                else if (!(await (Task<IndexReply>)task).Changed) continue;
+            }
+            catch (Exception e) when (e is EngineException or InvalidOperationException or TimeoutException)
+            {
+                AppLog.Write($"operation=detailCopies errorCode={e.GetType().Name}");
                 continue;
             }
             if (partial is null || !pending.Any(t => !t.IsCompleted)) continue;
@@ -273,8 +300,23 @@ internal sealed partial class EngineTrialSession
 
     private ServerAccount? AccountOf(string server) => server == ServerId ? Account : _others.TryGetValue(server, out var side) ? side.Account : null;
 
-    public async Task<MediaItem[]> EpisodesOf(ServerItem series) =>
-        await CardAccount(series.ServerId) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+    public async Task<MediaItem[]> EpisodesOf(ServerItem series)
+    {
+        var server = series.ServerId;
+        var scope = ScopeOf(server);
+        var local = await Task.Run(() => _store.DownloadedEpisodes(server, scope, series.Item.Id));
+        async Task<MediaItem[]> Remote() =>
+            await CardAccount(server) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+        if (local.Length == 0) return await Remote();
+        try
+        {
+            var remote = await Remote().WaitAsync(TimeSpan.FromSeconds(3));
+            if (remote.Length > 0) return remote;
+        }
+        catch (Exception e) when (e is EngineException or TimeoutException or FormException) { }
+        return ScopeOf(server) == scope && _store.Server(server) is { } record && VioraEngineMethods.ParentalServerVisible(record)
+            ? local : [];
+    }
 
     /// <summary>The versions of one movie or episode on its server.</summary>
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
@@ -370,8 +412,25 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>A whole series' episodes, for 选集 and 下一集.</summary>
-    public Task<MediaItem[]> SeriesEpisodes(MediaItem episode) =>
-        episode.SeriesId is { } id ? Account.Episodes(id, null) : Task.FromResult<MediaItem[]>([]);
+    public async Task<MediaItem[]> SeriesEpisodes(TrialPlayback playback)
+    {
+        if (playback.Item.SeriesId is not { Length: > 0 } id) return [];
+        var account = PlaybackAccount(playback);
+        if (playback.Download is not { } entry)
+            return account is null ? [] : await account.Episodes(id, null);
+        if (!AllowsPlayback(playback)) return [];
+        if (account is not null)
+        {
+            try
+            {
+                var episodes = await account.Episodes(id, null).WaitAsync(TimeSpan.FromSeconds(3));
+                if (!AllowsPlayback(playback)) return [];
+                if (episodes.Any(e => e.Id == entry.Item.Id)) return episodes;
+            }
+            catch (Exception e) when (e is EngineException or TimeoutException) { }
+        }
+        return await Task.Run(() => _store.DownloadedEpisodes(entry.ServerId, entry.Account, id));
+    }
 
     // ---- 弹幕: search by hand, pick an episode, shift. ----
 
@@ -385,8 +444,6 @@ internal sealed partial class EngineTrialSession
     }
 
     public bool DanmakuReady => DanmakuSources() is not null;
-
-    public DanmakuTarget DanmakuTargetOf(MediaItem item) => VioraEngineMethods.DanmakuTarget(ServerId ?? "", item);
 
     public Task<DanmakuAnime[]> DanmakuFind(DanmakuTarget target, string keyword) => DanmakuSources() is { } config
         ? VioraEngineMethods.DanmakuSearch(config, keyword, target.Season, target.Movie) : Task.FromResult<DanmakuAnime[]>([]);
@@ -414,34 +471,12 @@ internal sealed partial class EngineTrialSession
 
     // ---- 片头片尾标记 (one per season or movie, on this device like the stable app). ----
 
-    private string MarkKey(string serverId, MediaItem item, JsonObject all)
-    {
-        var local = item.Kind == ItemKind.Episode
-            ? $"{serverId}/{item.SeriesId ?? item.Id}#s{item.SeasonNumber ?? 0}" : $"{serverId}/{item.Id}";
-        if (all.Count == 0 || all.ContainsKey(local)) return local;
-        return _store.LegacyMarkKey(serverId, item) is { } key && all.ContainsKey(key) ? key : local;
-    }
-
-    private JsonObject Marks()
-    {
-        try { return _store.Setting(MarksKey) is { } json && JsonNode.Parse(json) is JsonObject o ? o : new JsonObject(); }
-        catch (System.Text.Json.JsonException) { return new JsonObject(); }
-    }
-
     public ManualMark Mark(string serverId, MediaItem item)
     {
-        var all = Marks();
-        if (all[MarkKey(serverId, item, all)] is not JsonObject o) return new ManualMark();
-        long? Ms(string key) => o[key] is JsonValue v && v.TryGetValue<long>(out var ms) ? ms : null;
-        return new ManualMark(Ms("introStart"), Ms("introEnd"), Ms("creditsFromEnd"));
+        var mark = _store.SegmentMark(serverId, item);
+        return new ManualMark(mark.IntroStartMs, mark.IntroEndMs, mark.CreditsFromEndMs);
     }
 
-    public void SaveMark(string serverId, MediaItem item, ManualMark mark)
-    {
-        var all = Marks();
-        var key = MarkKey(serverId, item, all);
-        if (mark.IsEmpty && mark.IntroStartMs is null) all.Remove(key);
-        else all[key] = new JsonObject { ["introStart"] = mark.IntroStartMs, ["introEnd"] = mark.IntroEndMs, ["creditsFromEnd"] = mark.CreditsFromEndMs };
-        _store.SetSetting(MarksKey, all.ToJsonString());
-    }
+    public void SaveMark(string serverId, MediaItem item, ManualMark mark) =>
+        _store.SaveSegmentMark(serverId, item, new SegmentMark(mark.IntroStartMs, mark.IntroEndMs, mark.CreditsFromEndMs));
 }

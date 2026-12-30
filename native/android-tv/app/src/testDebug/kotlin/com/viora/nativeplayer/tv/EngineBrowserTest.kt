@@ -37,6 +37,7 @@ import uniffi.viora_engine.segmentConfigDefaults
 import uniffi.viora_engine.WebDavConfig
 import uniffi.viora_engine.ServerAccount
 import uniffi.viora_engine.ServerKind
+import uniffi.viora_engine.TmdbCard
 import java.io.File
 import java.net.InetSocketAddress
 import java.nio.file.Files
@@ -58,6 +59,8 @@ class EngineBrowserTest {
     private val video = "VIDEO-BYTES-0123456789"
     @Volatile private var videoSize = 4_200_000_000L
     @Volatile private var refuseStop = false
+    private val wallQueries = Collections.synchronizedList(mutableListOf<String>())
+    @Volatile private var refusePage = false
     private val stoppedTicks = Collections.synchronizedList(mutableListOf<Long>())
 
     @Before
@@ -97,6 +100,14 @@ class EngineBrowserTest {
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
+                path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("ParentId=large") -> {
+                    val query = exchange.requestURI.query
+                    wallQueries += query
+                    val start = query.substringAfter("StartIndex=").substringBefore('&').toInt()
+                    val rows = (start until start + 100).joinToString(",") { """{"Id":"m$it","Name":"Movie $it","Type":"Movie"}""" }
+                    if (refusePage) 503 to "{}"
+                    else 200 to """{"Items":[$rows],"TotalRecordCount":1001,"StartIndex":$start}"""
+                }
                 path == "/Users/u1/Items" && exchange.requestURI.query.orEmpty().contains("ParentId=lib1") ->
                     200 to """{"Items":[
                         {"Id":"m1","Name":"流浪地球","Type":"Movie","ProductionYear":2019,"ProviderIds":{"Tmdb":"900001"},
@@ -414,7 +425,7 @@ class EngineBrowserTest {
     }
 
     @Test
-    fun downloadFinishesAndPlaysOfflineWithoutReports() = runBlocking {
+    fun downloadFinishesAndPlaysLocallyWithReports() = runBlocking {
         // The stream is a small real payload; only the caption test uses the synthetic 4.2 GB size.
         videoSize = video.toByteArray().size.toLong()
         browser().use { browser ->
@@ -443,21 +454,41 @@ class EngineBrowserTest {
             assertEquals(entry.error, uniffi.viora_engine.DownloadState.DONE, entry.state)
             assertEquals("VIDEO-BYTES-0123456789", File(entry.path).readText())
             assertEquals(entry.id, browser.downloadOf(version, target)?.id)
-            val offline = browser.offline(entry)
+            seen.clear()
+            val offline = browser.playback(version)
+            assertEquals(entry.id, offline.downloadId)
+            assertTrue(seen.none { it.contains("PlaybackInfo") })
+            assertEquals(0L, browser.playback(version, 0).startMs)
+            browser.settings.enableParental(12, "1234", blockUnrated = true)
+            try {
+                assertTrue(browser.downloadsShown(target).isEmpty())
+                assertTrue(runCatching { browser.openPlayback(offline) }.exceptionOrNull() is FormException)
+            } finally {
+                browser.settings.disableParental("1234")
+            }
             assertTrue(offline.url.startsWith("file:"))
             assertTrue(runCatching { browser.resumeDownload(entry.copy(account = "different"), target) }.exceptionOrNull() is FormException)
             seen.clear()
             browser.openPlayback(offline).use { run ->
-                assertFalse(run.record(ReportKind.START, 0, false, false))
-                assertFalse(run.record(ReportKind.PROGRESS, 12_345, true, false))
+                assertTrue(run.record(ReportKind.START, 0, false, false))
+                assertTrue(run.record(ReportKind.PROGRESS, 12_345, true, false))
                 assertEquals(12_345L, browser.downloads(target).entries().single().positionMs)
-                assertFalse(run.record(ReportKind.STOPPED, 15_000, false, true))
+                assertTrue(run.record(ReportKind.STOPPED, 15_000, false, true))
+                run.flush()
                 val finished = browser.downloads(target).entries().single()
                 assertTrue(finished.played)
                 assertEquals(0L, finished.positionMs)
             }
-            assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
+            assertTrue(seen.any { it.contains("Sessions/Playing/Stopped") })
             assertEquals(entry.id, browser.playableDownload(entry.id, target).id)
+            try {
+                browser.settings.enableParental(12, "1234", blockUnrated = true)
+                assertTrue(browser.downloadsShown(target).isEmpty())
+                assertTrue(runCatching { browser.playableDownload(entry.id, target) }.exceptionOrNull() is FormException)
+                assertTrue(runCatching { browser.openPlayback(offline).close() }.exceptionOrNull() is FormException)
+            } finally {
+                browser.settings.disableParental("1234")
+            }
             File(entry.path).writeText("truncated")
             val truncated = runCatching { browser.playableDownload(entry.id, target) }.exceptionOrNull()
             assertTrue(truncated is FormException && truncated.message!!.contains("不完整"))
@@ -465,6 +496,7 @@ class EngineBrowserTest {
             val record = browser.record(entry.serverId)!!
             browser.store.saveServer(record.copy(username = "new-user"))
             assertTrue(browser.downloadsShown(target).isEmpty())
+            assertTrue(runCatching { browser.openPlayback(offline) }.exceptionOrNull() is FormException)
             assertTrue(runCatching { browser.currentDownload(entry.id, target) }.exceptionOrNull() is FormException)
             browser.store.saveServer(record)
             assertEquals(entry.id, browser.currentDownload(entry.id, target).id)
@@ -664,6 +696,59 @@ class EngineBrowserTest {
             }
         } finally {
             other.stop(0)
+        }
+    }
+
+    @Test
+    fun detailSearchesByOriginalTitleWithoutAnIndexAndHonorsAggregation() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val server = browser.serverId!!
+            val card = TmdbCard(900001L, false, "流浪地球", "地球", "", null, 2020, null, null, null, emptyList(), emptyList())
+            browser.setIndexed(server, false)
+            val live = browser.copiesOf(null, false, "900001", null, card)
+            assertEquals(listOf("m1"), live.map { it.item.id })
+            browser.setAggregate(server, false)
+            seen.clear()
+            assertTrue(browser.copiesOf(null, false, "900001", null, card).isEmpty())
+            assertTrue(seen.isEmpty())
+            browser.setAggregate(server, true)
+            browser.setIndexed(server, true)
+            var early = false
+            val merged = browser.copiesOf(null, false, "900001", null, card) { early = it.single().item.id == "m1" }
+            assertTrue(early)
+            assertEquals(listOf("m1"), merged.map { it.item.id })
+        }
+    }
+
+    @Test
+    fun wallRetriesTheSameOffsetAndOnlyRequeriesLargeLibrariesOnSort() = runBlocking {
+        browser().use { browser ->
+            val library = browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw").single()
+            val small = LibraryWallData(browser, browser.serverId!!, library) { it.item.id }
+            small.load(0)
+            val requests = seen.size
+            small.reset()
+            small.load(1)
+            assertEquals(requests, seen.size)
+            assertNull(small.next)
+            val wall = LibraryWallData(browser, browser.serverId!!, library.copy(id = "large")) { it.item.id }
+            wall.load(0)
+            assertEquals(100, wall.cards.size)
+            assertEquals(1001, wall.total)
+            assertTrue(wallQueries.single().contains("Limit=100"))
+            refusePage = true
+            assertTrue(runCatching { wall.load(0) }.isFailure)
+            assertEquals(100, wall.next)
+            refusePage = false
+            wall.load(0)
+            assertEquals(200, wall.cards.size)
+            assertTrue(wallQueries.last().contains("StartIndex=100"))
+            wall.reset()
+            wall.load(3)
+            assertEquals(100, wall.cards.size)
+            assertTrue(wallQueries.last().contains("StartIndex=0"))
+            assertTrue(wallQueries.last().contains("SortBy=CommunityRating,SortName"))
         }
     }
 
@@ -1123,6 +1208,7 @@ class EngineBrowserTest {
         browser().use { browser ->
             browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.setAggregate(browser.serverId!!, false)
             // What is still being watched, then what was finished.
             val history = browser.history()
             assertEquals(listOf("m1") to listOf("m2"), history.resume.map { it.item.id } to history.played.map { it.item.id })
@@ -1200,6 +1286,21 @@ class EngineBrowserTest {
             assertEquals("所选版本已不可用，请重新选择版本", play?.message)
             assertEquals(play?.message, download?.message)
             assertTrue(browser.downloads(target).entries().isEmpty())
+        }
+    }
+
+    @Test
+    fun stopAtNinetyPercentOverridesStaleResumeAndReportsFullLength() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.openPlayback(browser.playback(browser.movie().first())).use { run ->
+                assertTrue(run.recordStop(90_000L, false, 100_000L))
+                run.flush()
+            }
+            assertEquals(listOf(1_000_000_000L), stoppedTicks.toList())
+            val data = browser.continueWatching().single { it.item.id == "m1" }.item.userData!!
+            assertTrue(data.played)
+            assertEquals(0L, data.positionMs)
         }
     }
 

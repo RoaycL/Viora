@@ -400,15 +400,15 @@ internal sealed partial class MpvPlayerPage
 
     private void OpenDanmakuMenu()
     {
-        if (_context is null) Toast("已下载的视频没有弹幕");
-        else if (!_engine.DanmakuReady) Toast("还没有配置弹幕服务器：设置 → 接口与网络");
+        if (_context is null) return;
+        if (!_engine.DanmakuReady) Toast("还没有配置弹幕服务器：设置 → 接口与网络");
         else OpenMenu(DanmakuTitle, DanmakuItems, RectOf(_danmakuButton.View));
     }
 
     private IReadOnlyList<PlayerMenuItem> DanmakuItems()
     {
         if (_context is not { } context) return [];
-        var target = _engine.DanmakuTargetOf(context.Item);
+        var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
         var items = new List<PlayerMenuItem>();
         if (_danmakuTrack is not null)
             items.Add(new(DanmakuOn ? "隐藏弹幕" : "显示弹幕", DanmakuOn ? PlayerIcons.SpeakerNotesOffOutlined : PlayerIcons.SpeakerNotesOutlined, ToggleDanmaku));
@@ -544,7 +544,7 @@ internal sealed partial class MpvPlayerPage
             _engine.SaveMark(context.ServerId, context.Item, mark);
             // What was just marked is not skipped in this viewing: the position is right on its edge.
             MergeSegments();
-            foreach (var s in _segments.Where(s => s.Provider == "manual" && at >= s.StartMs - 1000 && at < s.EndMs)) _handled.Add(Key(s));
+            foreach (var s in _segments.Where(s => s.Provider == "manual" && at >= s.StartMs - 1000 && at < s.EndMs)) _segmentSession?.IgnoreSegment(s);
             Toast(what.StartsWith('已') ? what : $"已标记：{what}{(IsEpisode ? "，本季其他集自动沿用" : "")}");
         }
     }
@@ -630,7 +630,7 @@ internal sealed partial class MpvPlayerPage
         else
         {
             // Asked once per title: other servers may need signing in and an index update.
-            if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Item);
+            if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Playback);
             more = _elsewhere;
         }
         OpenPanel(new PlayerSourcesPanel(context.VersionKey, known, more, RecoveryPosition(stream), Runtime(context), ClosePanel, option =>

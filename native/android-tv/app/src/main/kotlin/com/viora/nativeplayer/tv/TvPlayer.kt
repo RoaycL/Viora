@@ -231,11 +231,15 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     }
 
     fun seek(ms: Long) {
+        if (over) isReady = false // Replay from a sleep stop starts a fresh reporting run.
         over = false
         exo.seekTo(ms.coerceAtLeast(0))
     }
 
-    fun play() { exo.play() }
+    fun play() {
+        if (over) seek(0)
+        exo.play()
+    }
     fun pause() { exo.pause() }
     fun rate(value: Float) { exo.playbackParameters = PlaybackParameters(value) }
     fun audioDelay(ms: Int) { renderers.audioDelayUs = ms * 1000L }

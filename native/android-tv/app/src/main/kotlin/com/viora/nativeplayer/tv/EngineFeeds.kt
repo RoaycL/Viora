@@ -28,6 +28,7 @@ import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.ExternalRating
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.ParentalConfig
 import uniffi.viora_engine.PlaybackRequest
 import uniffi.viora_engine.RatingKind
 import uniffi.viora_engine.RatingQuery
@@ -41,8 +42,9 @@ import uniffi.viora_engine.TmdbClient
 import uniffi.viora_engine.TmdbDetail
 import uniffi.viora_engine.TmdbEpisode
 import uniffi.viora_engine.TmdbPersonPage
-import uniffi.viora_engine.UserData
+import uniffi.viora_engine.TitleProbe
 import uniffi.viora_engine.groupTitles
+import uniffi.viora_engine.parentalAllowsItem
 import uniffi.viora_engine.parentalServerVisible
 import uniffi.viora_engine.tmdbEnabled
 
@@ -66,7 +68,6 @@ private const val LIVE_TIMEOUT_MS = 5_000L
 private const val RENAMED_LIMIT = 10
 private const val WATCHED_ON = "local.watched_on"
 private const val LAST_SERVERS_KEPT = 500
-private const val MARKS = "player.manualSegments"
 private const val RECENT = "search.recent"
 private const val RECENT_LIMIT = 10
 
@@ -105,7 +106,7 @@ private class ServerReply(
 private suspend fun EngineBrowser.everywhere(
     read: suspend (String, ServerAccount) -> List<MediaItem>, partial: (suspend (ServerFeed) -> Unit)? = null,
 ): ServerFeed = coroutineScope {
-    val records = visibleServers().filter { it.aggregate }
+    val records = visibleServers()
     val replies = mutableMapOf<String, ServerReply>()
     // Keep configured order for ties. An account can be removed while waiting on another one.
     fun feed(): ServerFeed {
@@ -152,15 +153,11 @@ private suspend fun EngineBrowser.readHistory(id: String, account: ServerAccount
     requireOwner(id, scope, account)
     // A resume list can lag a stop or an interrupted play. Use the same account-scoped
     // Rust decision as Play, including backwards seeks and newer remote completions.
-    entries.map { item ->
-        val remote = item.userData
-        val position = store.resumePosition(scope, item.id, remote)
-        val displayed = remote?.takeUnless { it.played }?.positionMs ?: 0L
-        if (position == displayed) return@map item
-        val at = store.lastPlayed(scope, item.id) ?: remote?.lastPlayedMs
-        item.copy(userData = UserData(position, false, remote?.favorite == true, at))
-    }
+    entries.map { item -> withLocalPlay(scope, item) }
 }
+
+internal fun EngineBrowser.withLocalPlay(scope: String, item: MediaItem): MediaItem =
+    store.localPlay(scope, item.id, item.userData)?.let { item.copy(userData = it) } ?: item
 
 private suspend fun EngineBrowser.newest(feed: ServerFeed): List<ServerItem> = withContext(Dispatchers.IO) {
     // Resolving a scope reads the server record and may open the credential store.
@@ -384,30 +381,80 @@ internal fun EngineBrowser.forgetSearches() = store.setSetting(RECENT, null)
 
 // ---- 详情: the same title on every server ----
 
-/** This movie or series on every saved server: by TMDB / IMDb id through the index, [home] itself first. */
-internal suspend fun EngineBrowser.copiesOf(home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?): List<ServerItem> = withContext(Dispatchers.IO) {
-    val visible = visibleServers()
-    val found = ArrayList<ServerItem>()
-    if (home != null && visible.any { it.id == home.serverId }) found += home
-    if (tmdbId.isNullOrBlank() && imdbId.isNullOrBlank()) return@withContext found
-    val ids = visible.filter { it.indexEnabled && it.aggregate }.map { it.id }.toSet()
-    val fresh = freshIndexes(ids, bindIndexes())
-    ids.map { id -> async { refreshIndex(id, fresh[id], signedIn(id)) } }.awaitAll()
-    for (copy in store.indexByTmdb(if (series) ItemKind.SERIES else ItemKind.MOVIE, tmdbId.orEmpty(), imdbId)) {
-        if (copy.serverId !in ids || accountOf(copy.serverId) == null) continue
-        if (found.none { it.serverId == copy.serverId && it.item.id == copy.item.id }) found += copy
+private fun detailProbe(home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?, card: TmdbCard?): TitleProbe {
+    val title = home?.item
+    return TitleProbe(if (series) ItemKind.SERIES else ItemKind.MOVIE, card?.title ?: title?.name.orEmpty(),
+        card?.originalTitle ?: title?.originalTitle, card?.year ?: title?.year, tmdbId ?: title?.tmdbId,
+        imdbId ?: title?.imdbId, title?.tvdbId)
+}
+
+private suspend fun EngineBrowser.detailCopies(
+    home: ServerItem?, probe: TitleProbe, owners: Map<String, String>, live: Map<String, SearchReply.Live>,
+) = withContext(Dispatchers.IO) {
+    val visible = visibleServers().associateBy { it.id }
+    val local = store.indexCopies(probe).filter {
+        it.serverId in owners && visible[it.serverId]?.aggregate == true
     }
-    found
+    val remote = visible.values.filter { it.aggregate }.flatMap { server ->
+        live[server.id]?.takeIf { it.account === accountOf(server.id) }?.items.orEmpty()
+    }
+    (listOfNotNull(home?.takeIf { it.serverId in visible }) + local + remote).distinctBy { it.serverId to it.item.id }
 }
 
-/** What the indexes know already about a TMDB title: for the 「已有」 marks, without waiting for any server. */
-internal suspend fun EngineBrowser.knownCopy(card: TmdbCard): ServerItem? {
-    val owners = bindIndexes()
-    val visible = visibleServers().filter { it.id in owners && it.aggregate }.map { it.id }.toSet()
-    return store.indexByTmdb(if (card.isTv) ItemKind.SERIES else ItemKind.MOVIE, card.id.toString(), null).firstOrNull { it.serverId in visible }
+internal suspend fun EngineBrowser.localCopiesOf(home: ServerItem?, series: Boolean, card: TmdbCard?) =
+    detailCopies(home, detailProbe(home, series, card?.id?.toString(), null, card), bindIndexes(), emptyMap())
+
+/** Publish bound indexes first. Only aggregation controls live lookup, even without a local index. */
+internal suspend fun EngineBrowser.copiesOf(
+    home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?, card: TmdbCard? = null,
+    partial: (suspend (List<ServerItem>) -> Unit)? = null,
+): List<ServerItem> = coroutineScope {
+    val probe = detailProbe(home, series, tmdbId, imdbId, card)
+    val servers = visibleServers().filter { it.aggregate }
+    val bound = bindIndexes()
+    val live = mutableMapOf<String, SearchReply.Live>()
+    suspend fun read(owners: Map<String, String>) = detailCopies(home, probe, owners, live)
+    var shown = read(bound)
+    if (shown.isNotEmpty()) partial?.invoke(shown)
+    val fresh = freshIndexes(servers.filter { it.indexEnabled }.map { it.id }, bound)
+    val asked = buildList<Deferred<SearchReply>> {
+        for (server in servers) {
+            val login = async { quietly { signedIn(server.id) } }
+            if (server.id != home?.serverId && (probe.name.isNotBlank() || !probe.originalTitle.isNullOrBlank())) add(async {
+                val account = login.await()
+                val items = account?.let { quietly { it.searchCopies(probe) } }
+                SearchReply.Live(server, account, items?.map { ServerItem(server.id, it) })
+            })
+            if (server.indexEnabled) add(async(Dispatchers.IO) {
+                SearchReply.Index(server, quietly { refreshIndex(server.id, fresh[server.id], login.await()) } ?: IndexState.MISSED)
+            })
+        }
+    }
+    asked.receiveReplies({ reply ->
+        when (reply) {
+            is SearchReply.Live -> {
+                live[reply.server.id] = reply
+                !reply.items.isNullOrEmpty()
+            }
+            is SearchReply.Index -> reply.state == IndexState.UPDATED
+            is SearchReply.Aliases -> false
+        }
+    }, partial?.let { show -> {
+        val next = read(bindIndexes())
+        if (shown != next) { shown = next; show(next) }
+    } })
+    read(bindIndexes())
 }
 
-internal suspend fun EngineBrowser.episodesOf(series: ServerItem): List<MediaItem> = on(series.serverId).episodes(series.item.id, null)
+internal suspend fun EngineBrowser.episodesOf(series: ServerItem): List<MediaItem> {
+    val server = series.serverId
+    val owner = scopeOf(server)
+    val local = withContext(Dispatchers.IO) { store.downloadedEpisodes(server, owner, series.item.id) }
+    if (local.isEmpty()) return on(server).episodes(series.item.id, null)
+    val remote = quietly { withTimeoutOrNull(3_000) { on(server).episodes(series.item.id, null) } }
+    if (!allowsDownload(server, owner, local.first())) return emptyList()
+    return remote?.takeIf { it.isNotEmpty() } ?: local
+}
 
 internal suspend fun EngineBrowser.item(server: String, id: String): MediaItem = on(server).item(id)
 
@@ -606,11 +653,14 @@ internal suspend fun EngineBrowser.resumeDownload(entry: DownloadEntry, dir: jav
     downloads(dir).resume(entry.id, request)
 }
 
+internal fun ParentalConfig.allowsDownload(item: MediaItem?): Boolean =
+    !enabled || (item != null && parentalAllowsItem(this, item, null))
+
 /** Downloads to list, newest first: of the account now used on each server, and what kids mode allows. */
 internal fun EngineBrowser.downloadsShown(dir: java.io.File): List<DownloadEntry> {
     val entries = downloads(dir).entries()
     if (entries.isEmpty()) return entries
-    val kids = settings.parental().enabled
+    val parental = settings.parental()
     // The queue updates several times per second. Resolve each server's account once
     // for this draw, and distinguish hidden (null) from removed (absent) servers.
     val wanted = entries.mapTo(HashSet()) { it.serverId }
@@ -618,9 +668,26 @@ internal fun EngineBrowser.downloadsShown(dir: java.io.File): List<DownloadEntry
         server.id to if (parentalServerVisible(server)) scopeOf(server) else null
     }
     return entries.filter { e ->
-        if (e.serverId in owners) owners[e.serverId] == e.account else !kids
+        if (e.serverId in owners) owners[e.serverId] == e.account && parental.allowsDownload(e.item)
+        else !parental.enabled
     }.sortedByDescending { it.addedMs }
 }
+
+internal fun EngineBrowser.allowsDownload(server: String, owner: String, item: MediaItem): Boolean {
+    val parental = settings.parental()
+    val record = store.server(server) ?: return !parental.enabled
+    return (!parental.enabled || !record.adult) && owner == scopeOf(record) && parental.allowsDownload(item)
+}
+
+internal fun EngineBrowser.downloadedSource(e: DownloadEntry) = PlayerSource(
+    e.serverId, serverName(e.serverId), store.server(e.serverId)?.kind ?: uniffi.viora_engine.ServerKind.EMBY,
+    e.item, e.source, e.account,
+)
+
+internal suspend fun EngineBrowser.localCopy(server: String, item: String, owner: String, version: String? = null) =
+    withContext(Dispatchers.IO) {
+        store.playableDownload(server, item, owner, version)?.takeIf { allowsDownload(server, owner, it.item) }
+    }
 
 /** Recheck visibility when acting on a row. The account may have changed since it was drawn. */
 internal fun EngineBrowser.currentDownload(id: String, dir: java.io.File): DownloadEntry =
@@ -653,28 +720,13 @@ internal fun EngineBrowser.setDanmakuShift(target: DanmakuTarget, ms: Long) = un
     uniffi.viora_engine.danmakuChoice(store, target.key)?.copy(shiftMs = ms) ?: DanmakuChoice(null, null, null, 0, ms))
 
 /** One mark per season or movie, on this device like the stable app. */
-private fun EngineBrowser.markKey(o: ServerItem, all: JSONObject): String {
-    val i = o.item
-    val local = if (i.kind == ItemKind.EPISODE) "${o.serverId}/${i.seriesId ?: i.id}#s${i.seasonNumber ?: 0}" else "${o.serverId}/${i.id}"
-    if (all.length() == 0 || all.has(local)) return local
-    return store.legacyMarkKey(o.serverId, i)?.takeIf(all::has) ?: local
+internal fun EngineBrowser.mark(o: ServerItem): ManualMark = store.segmentMark(o.serverId, o.item).let {
+    ManualMark(it.introStartMs, it.introEndMs, it.creditsFromEndMs)
 }
 
-internal fun EngineBrowser.mark(o: ServerItem): ManualMark {
-    val all = json(MARKS)
-    val saved = all.optJSONObject(markKey(o, all)) ?: return ManualMark()
-    fun ms(key: String) = if (saved.isNull(key)) null else saved.optLong(key)
-    return ManualMark(ms("introStart"), ms("introEnd"), ms("creditsFromEnd"))
-}
+internal fun EngineBrowser.saveMark(o: ServerItem, mark: ManualMark) = store.saveSegmentMark(
+    o.serverId, o.item, uniffi.viora_engine.SegmentMark(mark.introStartMs, mark.introEndMs, mark.creditsFromEndMs),
+)
 
-internal fun EngineBrowser.saveMark(o: ServerItem, mark: ManualMark) {
-    val all = json(MARKS)
-    val key = markKey(o, all)
-    if (mark.isEmpty) all.remove(key) else all.put(key, JSONObject()
-        .put("introStart", mark.introStartMs ?: JSONObject.NULL).put("introEnd", mark.introEndMs ?: JSONObject.NULL)
-        .put("creditsFromEnd", mark.creditsFromEndMs ?: JSONObject.NULL))
-    store.setSetting(MARKS, all.toString())
-}
-
-internal val EngineBrowser.markCount: Int get() = json(MARKS).length()
-internal fun EngineBrowser.clearMarks() = store.setSetting(MARKS, null)
+internal val EngineBrowser.markCount: Int get() = store.segmentMarkCount()
+internal fun EngineBrowser.clearMarks() = store.clearSegmentMarks()

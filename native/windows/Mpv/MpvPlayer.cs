@@ -133,6 +133,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
             .Select(h => $"{h.Key}: {h.Value}");
         MpvNative.SetPropertyString(_ctx, "http-header-fields", string.Join(",", fields));
         if (headers is not null && headers.TryGetValue("User-Agent", out var ua)) MpvNative.SetPropertyString(_ctx, "user-agent", ua);
+        SecondSubtitle = null;
         _awaitingStart = true;
         _pendingStart = startMs > 0 ? startMs / 1000.0 : null;
         MpvNative.SetPropertyString(_ctx, "start", _pendingStart is { } s ? s.ToString("0.###", CultureInfo.InvariantCulture) : "none");
@@ -209,7 +210,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
         set => Set("pause", value ? "yes" : "no");
     }
 
-    public void Seek(double seconds) =>
+    public bool Seek(double seconds) =>
         Command("seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute");
 
     public void SetSpeed(double speed) => Set("speed", speed.ToString("0.##", CultureInfo.InvariantCulture));

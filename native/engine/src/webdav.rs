@@ -281,7 +281,12 @@ async fn sync_once(
 
 fn parse_payload(text: &str, what: &str) -> Result<Map<String, Value>, Error> {
     match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) if map.get("viora").is_some_and(Value::is_number) => Ok(map),
+        Ok(Value::Object(mut map)) if map.get("viora").is_some_and(Value::is_number) => {
+            // The host also builds LAN payloads. Exclude this device's DAV settings
+            // from both the cloud file and its change digest.
+            map.remove("webdav");
+            Ok(map)
+        }
         _ => Err(Error::InvalidArgument(format!(
             "{what} must be a JSON object with a numeric \"viora\" version"
         ))),
@@ -335,18 +340,24 @@ async fn read_remote(
     if status != StatusCode::OK {
         return Err(dav.fail("GET", status));
     }
+    Ok(Some((decode_remote(&body, &config.passphrase)?, etag)))
+}
+
+fn decode_remote(body: &[u8], passphrase: &str) -> Result<Map<String, Value>, Error> {
     let not_viora =
         || Error::InvalidResponse("webdav: the cloud file is not a Viora config".into());
-    let Ok(Value::Object(mut file)) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(Value::Object(mut file)) = serde_json::from_slice::<Value>(body) else {
         return Err(not_viora());
     };
     if let Some(sealed) = file.get("encrypted").filter(|e| e.is_object()) {
-        file = decrypt(sealed, &config.passphrase)?;
+        file = decrypt(sealed, passphrase)?;
     }
     if !file.get("viora").is_some_and(Value::is_number) {
         return Err(not_viora());
     }
-    Ok(Some((file, etag)))
+    // Older clients included their connection settings, even in encrypted files.
+    file.remove("webdav");
+    Ok(file)
 }
 
 async fn upload(
@@ -709,6 +720,22 @@ mod tests {
         let clear = decrypt(&file["encrypted"], "口令").unwrap();
         assert_eq!(clear["from"], "Windows · 书房");
         assert_eq!(clear["servers"][0]["name"], "家");
+    }
+
+    #[test]
+    fn webdav_settings_stay_local_even_with_legacy_cloud_files() {
+        let legacy = json!({
+            "viora": 1, "servers": ["home"],
+            "webdav": {"url": "https://dav", "username": "me", "password": "pw", "passphrase": "key"}
+        });
+        let expected = json!({"viora": 1, "servers": ["home"]});
+        let local = parse_payload(&legacy.to_string(), "host").unwrap();
+        assert_eq!(&local, expected.as_object().unwrap());
+        let sealed = encrypt(legacy.as_object().unwrap(), "key").unwrap();
+        for file in [legacy, Value::Object(sealed)] {
+            let remote = decode_remote(&serde_json::to_vec(&file).unwrap(), "key").unwrap();
+            assert_eq!(remote, local);
+        }
     }
 
     #[test]

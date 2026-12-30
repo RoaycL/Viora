@@ -322,7 +322,8 @@ internal sealed partial class ShellWindow
         {
             var engine = Engine;
             var owner = _homeKept;
-            if (engine.Options.Preload && await engine.SourcesOf(o.ServerId, o.Item) is [var first, ..] sources &&
+            if (engine.Options.Preload && await engine.DownloadedSource(o.ServerId, o.Item.Id) is null &&
+                !stop.IsCancellationRequested && await engine.SourcesOf(o.ServerId, o.Item) is [var first, ..] sources &&
                 !stop.IsCancellationRequested && ReferenceEquals(home, TopRows))
             {
                 HomeQuality(owner, o.ServerId, o.Item, sources.Select(s => s.Source));
@@ -422,7 +423,7 @@ internal sealed partial class ShellWindow
 
     // Resolution may take seconds. Neither the current login nor its player is
     // touched until the caller explicitly adopts the returned stream.
-    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false)
+    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false, DownloadEntry? requested = null)
     {
         if (_exiting) return null;
         if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
@@ -439,7 +440,20 @@ internal sealed partial class ShellWindow
         PlaybackSession? session = null;
         try
         {
-            session = await engine.Versions(selected, allowSide: true);
+            var local = await engine.LocalPlayback(selected, sourceId, atMs, requested);
+            if (local is not null)
+            {
+                try
+                {
+                    if (Cancelled()) return null;
+                    var disk = BuildStream(engine, local, new Uri(local.Url), []);
+                    local = null; // The recorder owns any restored account.
+                    return disk;
+                }
+                finally { local?.Restored?.Dispose(); }
+            }
+            if (Cancelled()) return null;
+            session = await engine.Versions(selected, allowSide: true, nextEpisode: nextEpisode);
             if (Cancelled()) return null;
             HomeQuality(home, selected.ServerId, selected.Item, session.Sources);
             if (ask && sourceId is null && session.Sources.Length > 1 && !Watched)
@@ -478,7 +492,7 @@ internal sealed partial class ShellWindow
             }
             if (Cancelled()) return null;
             engine.CheckCurrent(session);
-            var stream = BuildStream(engine, session, playback, url, subtitles);
+            var stream = BuildStream(engine, playback, url, subtitles);
             session = null; // The recorder owns all relays from here.
             return stream;
         }
@@ -489,22 +503,24 @@ internal sealed partial class ShellWindow
         }
     }
 
-    private ServerStream BuildStream(EngineTrialSession engine, PlaybackSession session, TrialPlayback playback, Uri url, List<Uri> subtitles)
+    private ServerStream BuildStream(EngineTrialSession engine, TrialPlayback playback, Uri url, List<Uri> subtitles)
     {
-        var server = session.ServerId;
+        var session = playback.Session;
+        var server = playback.ServerId;
         var item = playback.Item;
         var source = playback.Source;
-        var sources = engine.SourcesHere(session);
+        IReadOnlyList<PlayerSource> sources = playback.Download is { } file ? [engine.SourceOf(file)]
+            : session is not null ? engine.SourcesHere(session) : [];
         var agent = engine.PlayerUserAgent(server);
         return new ServerStream(url, PlayerRules.Title(item), playback.StartMs, engine.BeginPlayback(playback),
-            at => PrepareStream(new ServerItem(server, item), source.Id, at),
-            async at =>
+            at => PrepareStream(new ServerItem(server, item), source.Id, at, requested: playback.Download),
+            session is null ? null : async at =>
             {
                 var fallback = await engine.Transcoded(playback, at);
                 return new Uri(await session.Address(fallback.Url, fallback.Headers));
             })
         {
-            Activate = () => engine.ActivatePlayback(session),
+            Activate = session is null ? null : () => engine.ActivatePlayback(session),
             Subtitles = subtitles,
             Segments = async duration => (await engine.Segments(playback, duration))
                 .Select(s => new ServerSkip(s.StartMs, s.EndMs, EngineTrialSession.SkipLabel(s.Kind))).ToList(),
@@ -512,16 +528,18 @@ internal sealed partial class ShellWindow
             OnlineSubtitles = () => OnlineSubtitlesFor(playback, SubtitleLanguage.Chinese),
             Context = new PlayerContext(item, server, source)
             {
+                Playback = playback,
                 Sources = sources,
                 Listed = ListedSources,
                 PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
-                PrepareEpisode = episode => PrepareStream(new ServerItem(server, episode)),
+                PrepareEpisode = episode => engine.AllowsPlayback(playback)
+                    ? PrepareStream(new ServerItem(server, episode), nextEpisode: true) : Task.FromResult<ServerStream?>(null),
                 Picture = episode => EngineImages.File(server, episode, HomePosterWidth),
                 Danmaku = () => engine.Danmaku(playback),
                 Segments = duration => engine.Segments(playback, duration),
                 Subtitles = language => OnlineSubtitlesFor(playback, language),
-                Previews = () => engine.PreviewsOf(server, source),
-                Chapters = () => engine.ChaptersOf(server, item),
+                Previews = () => engine.PreviewsOf(playback),
+                Chapters = () => engine.ChaptersOf(playback),
                 UserAgent = agent,
             },
         };

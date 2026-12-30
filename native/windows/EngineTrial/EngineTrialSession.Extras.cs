@@ -19,12 +19,12 @@ internal sealed partial class EngineTrialSession
     private const int SubtitlesPerSource = 30;
 
     /// <summary>The timeline's pictures for one version; null when its server made none.</summary>
-    public async Task<Previews?> PreviewsOf(string server, MediaSource source) =>
-        AccountOf(server) is { } account ? await account.Previews(source.ItemId, source.Id) : null;
+    public async Task<Previews?> PreviewsOf(TrialPlayback playback) =>
+        PlaybackAccount(playback) is { } account ? await account.Previews(playback.Item.Id, playback.Source.Id) : null;
 
     /// <summary>The chapters its server knows; empty when fewer than two.</summary>
-    public async Task<Chapter[]> ChaptersOf(string server, MediaItem item) =>
-        AccountOf(server) is { } account ? await account.Chapters(item.Id) : [];
+    public async Task<Chapter[]> ChaptersOf(TrialPlayback playback) =>
+        PlaybackAccount(playback) is { } account ? await account.Chapters(playback.Item.Id) : [];
 
     /// <summary>The server's subtitle plugins and the online sources, asked at once; the server's come first.</summary>
     public async Task<FoundSubtitles> FindSubtitles(TrialPlayback playback, SubtitleLanguage language)

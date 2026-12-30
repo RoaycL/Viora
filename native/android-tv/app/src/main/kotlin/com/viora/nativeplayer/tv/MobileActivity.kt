@@ -7,6 +7,7 @@ import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.content.res.ColorStateList
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -60,7 +61,7 @@ internal class MobileActivity : ComponentActivity() {
         private set
     private var keyboardVisible = false
     var settingsQuery = ""
-    var selectedFeature: Pair<Boolean, Long>? = null
+    var selectedFeature: String? = null
     private var grid: RecyclerView? = null
     lateinit var browser: EngineBrowser
         private set
@@ -193,9 +194,16 @@ internal class MobileActivity : ComponentActivity() {
             splitRoot -> select(Tab.HOME)
             stack.size > 1 -> { stack.removeAt(stack.lastIndex); render() }
             tab != Tab.HOME -> select(Tab.HOME)
-            else -> finish()
+            SystemClock.uptimeMillis() - exitArmedAt < EXIT_CONFIRM_MS -> finish()
+            else -> {
+                exitArmedAt = SystemClock.uptimeMillis()
+                Toast.makeText(this, "再返回一次退出 Viora", Toast.LENGTH_SHORT).show()
+            }
         }
     }
+
+    /** Home's first Back only warns; a second one within two seconds leaves, as the stable phone app did. */
+    private var exitArmedAt = Long.MIN_VALUE / 2
 
     private fun drawHeader() {
         val home = stack.size == 1 && tab == Tab.HOME
@@ -284,9 +292,22 @@ internal class MobileActivity : ComponentActivity() {
         }
     }
 
+    fun clearLibraryGrid() {
+        stack.last().anchor = null
+        grid?.submitPosters(emptyList())
+    }
+
     /** A large library needs one bounded, recycling viewport rather than a grid in a ScrollView. */
-    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false, complete: Boolean = true) {
+    fun showGrid(body: LinearLayout, cards: List<MobileCard>, incremental: Boolean = false, complete: Boolean = true, more: (() -> Unit)? = null) {
         val page = stack.last()
+        fun restore(list: RecyclerView) {
+            if (grid !== list) return
+            if (more != null && !complete && (page.anchor?.index ?: -1) >= cards.size) {
+                // Back from a detail beyond page one. Keep the anchor until
+                // enough rows arrive, unless the user starts scrolling.
+                list.post { if (grid === list && page.anchor != null) more() }
+            } else if (complete || more != null) restoreGrid(page, list)
+        }
         val parent = if (body.parent === scroll) {
             scroll.removeView(body)
             content.removeAllViews()
@@ -302,9 +323,7 @@ internal class MobileActivity : ComponentActivity() {
             if (panel.parent !== content) return
             val current = panel.getChildAt(1)
             if (incremental && current is RecyclerView && cards.isNotEmpty()) {
-                current.submitPosters(cards) {
-                    if (grid === current && complete) restoreGrid(page, current)
-                }
+                current.submitPosters(cards) { restore(current) }
                 return
             }
             panel.removeViewAt(1)
@@ -318,9 +337,10 @@ internal class MobileActivity : ComponentActivity() {
         } else {
             val list = posters(cards, horizontal = false)
             grid = list
+            if (more != null) list.onLibraryEnd { if (grid === list) more() }
             parent.addView(list, linear(FILL, 0, weight = 1f))
-            if (complete) restoreGrid(page, list)
-            else if (page.anchor != null) list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            restore(list)
+            if (!complete && page.anchor != null) list.addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_DRAGGING) page.anchor = null
                 }
@@ -386,6 +406,12 @@ internal class MobileActivity : ComponentActivity() {
             toast(EngineBrowser.describe(failure))
         }
     }
+
+    /** Work that outlives the page that started it, such as 测速全部; it stops only with the activity. */
+    fun detached(block: suspend CoroutineScope.() -> Unit): Job = scope.launch(block = block)
+
+    /** 资源库 itself is on screen, not a page opened from it. */
+    val onLibraryRoot get() = tab == Tab.LIBRARY && stack.size == 1
 
     fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
@@ -478,3 +504,4 @@ internal class MobileActivity : ComponentActivity() {
 }
 
 internal const val MOBILE_BG = Tv.BG
+private const val EXIT_CONFIRM_MS = 2_000L

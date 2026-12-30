@@ -164,9 +164,10 @@ internal sealed partial class EngineTrialSession
             var item = items[i];
             var remote = item.UserData;
             if (_store.LastPlayed(scope, item.Id) is not { } at || remote?.LastPlayedMs > at) continue;
-            var position = _store.ResumePosition(scope, item.Id, remote);
-            if (position == (remote is { Played: false } ? remote.PositionMs : 0) && remote?.LastPlayedMs is not null) continue;
-            items[i] = item with { UserData = new UserData(position, position == 0 && remote?.Played == true, remote?.Favorite == true, at) };
+            if (_store.LocalPlay(scope, item.Id, remote) is { } local)
+                items[i] = item with { UserData = local };
+            else if (remote?.LastPlayedMs is null)
+                items[i] = item with { UserData = new UserData(remote?.PositionMs ?? 0, remote?.Played == true, remote?.Favorite == true, at) };
         }
     }
 
@@ -175,7 +176,7 @@ internal sealed partial class EngineTrialSession
     private async Task<ServerFeed> Everywhere(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
         Action<ServerFeed>? partial = null, Task<bool>? homeReady = null, string? only = null)
     {
-        var records = VisibleServers().Where(r => only is null ? r.Aggregate : r.Id == only).ToArray();
+        var records = VisibleServers().Where(r => only is null || r.Id == only).ToArray();
         var requests = records.ToDictionary(r => r.Id, r => BeginFeed(r.Id, kind));
 
         var snapshots = records.Select(r =>

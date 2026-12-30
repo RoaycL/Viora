@@ -39,24 +39,10 @@ import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.PlaybackRun
 import uniffi.viora_engine.ReportKind
 import uniffi.viora_engine.ServerItem
+import uniffi.viora_engine.SegmentSession
+import uniffi.viora_engine.SkipAction
 import uniffi.viora_engine.SkipSegment
 import uniffi.viora_engine.compatibleResume
-
-/** 睡眠定时; it goes on from one title to the next. */
-internal object SleepTimer {
-    val PRESETS = listOf(15, 30, 45, 60, 90, 120)
-    private var deadline: Long? = null
-    var afterItem = false
-        private set
-    val active get() = deadline != null || afterItem
-    val timed get() = deadline != null
-    val due get() = deadline?.let { SystemClock.elapsedRealtime() >= it } == true
-    val label get() = if (afterItem) "本集播完" else deadline?.let { "剩 ${((it - SystemClock.elapsedRealtime()).coerceAtLeast(0) + 59_999) / 60_000} 分钟" } ?: "关"
-
-    fun clear() { deadline = null; afterItem = false }
-    fun after(minutes: Int) { deadline = SystemClock.elapsedRealtime() + minutes * 60_000L; afterItem = false }
-    fun afterThis() { deadline = null; afterItem = true }
-}
 
 /**
  * The player page (lib/features/player/player_page.dart): what plays and what comes after it, the
@@ -100,7 +86,6 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         private set
     var player: TvPlayer? = null
         private set
-    private var entry: DownloadEntry? = null
     private var opening: Job? = null
     private var ready = false
     private var progress: PlaybackRun? = null
@@ -128,9 +113,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     var mark = ManualMark()
         private set
     private var segmentsAsked = false
-    private val handled = HashSet<Triple<Any, Long, Long>>()
+    private var segmentSession: SegmentSession? = null
+    private var neighboursPending = false
+    val sleepTimer = SleepTimer { now }
     private var skip: SkipAction? = null
-    private var skipSince = 0L
     private var pill: View? = null
     private var countdown: Job? = null
     private var subtitleChosen = false
@@ -159,7 +145,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private class Prepared(val source: PlayerSource, val playback: EngineBrowser.Playback, val at: Long)
 
-    val item: MediaItem? get() = source?.item ?: entry?.item
+    val item: MediaItem? get() = source?.item
     val isEpisode get() = source?.item?.kind == ItemKind.EPISODE
     /** Only the on-screen clock may look ahead of Media3. */
     val positionMs get() = player?.takeIf { ready }?.positionMs ?: startAt
@@ -234,6 +220,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         savedInstanceState?.getBundle(RESUME)?.let { last ->
             // A launch position (including explicit restart) only applies to the original start.
             intent.removeExtra(START)
+            intent.removeExtra(DOWNLOAD)
             intent.putExtras(last)
         }
         begin()
@@ -250,8 +237,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             opening = scope.launch {
                 try {
                     val one = withContext(Dispatchers.IO) { browser.playableDownload(id, dir) }
-                    entry = one
-                    startOffline(one)
+                    open(browser.downloadedSource(one), if (one.played) 0L else one.positionMs, downloadId = one.id)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -268,6 +254,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             ?.let { return open(it, from) }
         opening = scope.launch {
             try {
+                browser.localCopy(server, id, owner, version)?.let { return@launch open(browser.downloadedSource(it), from) }
                 val account = browser.on(server)
                 browser.requireOwner(server, owner, account)
                 val all = browser.sourcesOf(server, account.item(id))
@@ -286,13 +273,25 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- opening ----
 
     /** Plays [o]: a new title, or another version of the same one ([same]). */
-    fun open(o: PlayerSource, atMs: Long?, same: Boolean = false) {
-        stopPlayer(ended = false)
+    fun open(o: PlayerSource, atMs: Long?, same: Boolean = false, downloadId: String? = null,
+             resolvedEpisode: EngineBrowser.Playback? = null) {
+        stopPlayer()
         broken = false
         val changed = !o.sameItem(source)
+        if (source != null && (!same || source?.sameVersion(o) != true)) sleepTimer.handoff()
         source = o
         startAt = atMs ?: 0L
         if (!same || changed) reset(o, same)
+        val session = resetSegments(o.item)
+        val initial = mark
+        val marks = scope.async {
+            val saved = withContext(Dispatchers.IO) { quietly { browser.mark(ServerItem(o.serverId, o.item)) } ?: ManualMark() }
+            if (segmentSession === session && mark === initial) {
+                mark = saved
+                if (segmentsAsked) mergeSegments()
+            }
+            saved
+        }
         osd.title(PlayerRules.title(o.item))
         showButtons()
         showOsd()
@@ -300,11 +299,17 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         opening = scope.launch {
             try {
                 startAt = atMs ?: browser.resumePosition(o)
-                val waiting = prepared?.takeIf { it.source.sameVersion(o) && now - it.at < PREPARED_MS }
+                val waiting = prepared?.takeIf { options.preload && it.source.sameVersion(o) && now - it.at < PREPARED_MS }
                 prepared = null
-                val next = waiting?.playback?.copy(startMs = startAt) ?: browser.playback(o, startAt)
-                if (waiting != null) browser.requireOwner(next.serverId, next.accountScope)
-                run(next)
+                val resolved = browser.playback(o, startAt, resolvedEpisode ?: waiting?.playback, downloadId)
+                val next = resolved.copy(restored = browser.restoreForPlayback(resolved))
+                try {
+                    val intro = startupIntro(next, marks, session)
+                    browser.playbackAccount(next)
+                    run(if (intro == null) next else next.copy(startMs = intro.endMs), intro)
+                } finally {
+                    if (playback?.restored !== next.restored) next.restored?.close()
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -315,13 +320,27 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         }
     }
 
-    private fun startOffline(one: DownloadEntry) {
-        val next = browser.offline(one)
-        broken = false
-        startAt = next.startMs
-        osd.title(PlayerRules.title(one.item))
-        showButtons()
-        run(next)
+    private suspend fun startupIntro(what: EngineBrowser.Playback, marks: Deferred<ManualMark>, session: SegmentSession): SkipSegment? {
+        val item = what.item ?: return null
+        if (what.startMs != 0L || options.skips.intro != SkipMode.AUTO ||
+            (item.kind != ItemKind.EPISODE && item.kind != ItemKind.MOVIE)) return null
+        val length = what.source.runtimeMs?.takeIf { it > 0 } ?: item.runtimeMs?.takeIf { it > 0 } ?: return null
+        val account = browser.playbackAccount(what)
+        // No network, and a slow local read must not block opening or mutate a later session.
+        val cache = scope.async(Dispatchers.IO) {
+            quietly { account?.cachedSegments(browser.store, item, what.source.id, length, browser.settings.segmentConfig()) }.orEmpty()
+        }
+        return try {
+            withTimeoutOrNull(500) {
+                val saved = marks.await()
+                val found = cache.await()
+                if (segmentSession !== session) return@withTimeoutOrNull null
+                session.setSegments(saved.over(found, length))
+                session.autoIntro()
+            }
+        } finally {
+            cache.cancel()
+        }
     }
 
     /** What belongs to one title is gone with it. */
@@ -337,18 +356,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         preparing?.cancel()
         preloaded = null
         subtitleChosen = false
-        found = emptyList()
-        segments = emptyList()
-        segmentsAsked = false
-        handled.clear()
-        osd.marks(emptyList())
-        mark = browser.mark(ServerItem(o.serverId, o.item))
-        showSkip(null)
-        stopCountdown()
         everywhere?.cancel()
         everywhere = null
         next = null
         previous = null
+        neighboursPending = o.item.kind == ItemKind.EPISODE
         danmakuJob?.cancel()
         danmakuJob = null
         danmakuLoading = false
@@ -359,15 +371,28 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         osd.panel(null)
         stage.closeAll()
         info.visibility = View.GONE
-        if (o.item.kind == ItemKind.EPISODE) findNeighbours(o)
     }
 
-    private fun run(what: EngineBrowser.Playback) {
+    private fun resetSegments(item: MediaItem?): SegmentSession {
+        stopCountdown()
+        showSkip(null)
+        found = emptyList()
+        segments = emptyList()
+        segmentsAsked = false
+        mark = ManualMark()
+        osd.marks(emptyList())
+        segmentSession?.close()
+        return options.skips.session(item).also { segmentSession = it }
+    }
+
+    private fun run(what: EngineBrowser.Playback, intro: SkipSegment? = null) {
+        segmentSession?.start(what.startMs, intro)
         playback = what
+        if (neighboursPending) source?.let(::findNeighbours)
         startAt = what.startMs
         ready = false
         defaultSubtitle = null
-        val key = source?.let { PlayCache.key(it.accountScope, what.source) }
+        val key = source?.takeUnless { what.offline }?.let { PlayCache.key(it.accountScope, what.source) }
         val one = TvPlayer(this, options, key, this)
         player = one
         screen.removeAllViews()
@@ -377,20 +402,24 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         styleSubtitles()
         danmaku.clock = { player?.takeIf { ready }?.positionMs }
         // A slow server may finish opening after Home was pressed.
-        one.open(what, what.startMs, paused = backgrounded)
+        checkSleep()
+        one.open(what, what.startMs, paused = backgrounded || sleepTimer.stopped)
         if (danmakuTrack == null && !danmakuLoading) loadDanmaku(announce = false) { browser.danmaku(what) }
         holdDownloads(!what.offline)
     }
 
     /** Ends what plays; the server hears where. */
-    private fun stopPlayer(ended: Boolean, changingDecoder: Boolean = false) {
+    private fun stopPlayer(changingDecoder: Boolean = false) {
         opening?.cancel()
         touch?.cancel()
         cancelPreview()
-        val at = if (ended) durationMs else positionMs
+        val at = positionMs
         // Commit before release. When a decoder is changing, closing the page must still stop the run.
         if (changingDecoder) tell(ReportKind.PROGRESS, at, true)
-        else tell(ReportKind.STOPPED, at, false, ended)
+        else {
+            tell(ReportKind.STOPPED, at, false)
+            playback?.restored?.close()
+        }
         val old = player ?: return
         player = null
         ready = false
@@ -410,16 +439,19 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         reportedPaused = paused
         val engine = browser
         val submitted = reportedAt
-        val trace = "operation=playback_report sessionId=$reportId event=$kind engine=${if (entry == null) "server" else "offline"}"
+        val local = playback?.offline == true
+        val trace = "operation=playback_report sessionId=$reportId event=$kind engine=${if (local) "offline" else "server"}"
         fun failed(stage: String, error: Exception) {
             val line = "$trace stage=$stage outcome=failed errorCode=${error.javaClass.simpleName} elapsedMs=${SystemClock.elapsedRealtime() - submitted}"
             Log.w(TAG, line)
             AppLog.write(line)
-            if (stop) engine.playbackWarning(if (stage == "record") "保存播放进度失败，续播位置可能不准确"
+            if (stop && (!local || stage == "record")) engine.playbackWarning(if (stage == "record") "保存播放进度失败，续播位置可能不准确"
                 else "进度已保存到本机，下次连接时会重试同步")
         }
         try {
-            if (!run.record(kind, at, paused, ended)) return
+            val flush = if (stop) run.recordStop(at, ended, player?.durationMs?.takeIf { it > 0 } ?: playback?.source?.runtimeMs ?: item?.runtimeMs)
+                else run.record(kind, at, paused, ended)
+            if (!flush) return
             CoroutineScope(engine.work.coroutineContext + sending).launch {
                 try {
                     run.flush()
@@ -450,9 +482,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val o = source
         val at = if (ready) positionMs else startAt
         val early = !ready
-        if (o == null) return fail(message)
+        if (o == null || what.offline) return fail(message)
         if (decoding && !what.transcoded) {
-            stopPlayer(ended = false, changingDecoder = true)
+            stopPlayer(changingDecoder = true)
             startAt = at
             stage.toast("这个片源放不了，正在改用服务器转码…")
             opening = scope.launch {
@@ -477,7 +509,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     /** The failed player goes while the title stays. */
     private fun stopForAnother() {
         val at = positionMs
-        stopPlayer(ended = false)
+        stopPlayer()
         startAt = at
     }
 
@@ -498,7 +530,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private fun fail(message: String) {
         val at = positionMs
-        stopPlayer(ended = false)
+        stopPlayer()
         startAt = at
         broken = true
         AppLog.write("player: $message")
@@ -528,6 +560,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     override fun ready() {
         val one = player ?: return
         val what = playback ?: return
+        checkSleep()
+        if (!ready && sleepTimer.stopped) one.pause()
         ready = true
         if (progress == null) {
             val run = try {
@@ -551,7 +585,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     /** The timeline's pictures and the chapters, once it plays: neither may hold up the start. */
     private fun loadExtras(what: EngineBrowser.Playback) {
         val file = "${what.serverId}|${what.source.itemId}|${what.source.id}"
-        if (what.offline || extrasOf == file) return // the same one, transcoded or opened again
+        if (extrasOf == file) return // the same one, transcoded or opened again
         dropExtras()
         extrasOf = file
         fun ask(block: suspend () -> Unit) = scope.launch {
@@ -605,21 +639,28 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         styleSubtitles()
     }
 
+    private fun checkSleep(ended: Boolean = false): Boolean {
+        val afterItem = sleepTimer.afterItem
+        val expired = sleepTimer.expire(ended)
+        if (expired || (ended && sleepTimer.stopped)) player?.pause()
+        if (expired) {
+            stopCountdown()
+            showOsd()
+            stage.toast(if (afterItem) "睡眠定时：本集已播完，已停止播放" else "睡眠定时：时间到，已暂停播放")
+        }
+        return sleepTimer.stopped
+    }
+
     override fun ended() {
         val o = source
         stopCountdown()
-        stopPlayer(ended = true)
-        startAt = 0
-        if (SleepTimer.afterItem) {
-            SleepTimer.clear()
-            // The next one stays where it is until somebody asks for it.
-            finish()
-            return
-        }
+        tell(ReportKind.STOPPED, durationMs, false, ended = true)
+        // Keep the player and last frame until autoplay is confirmed.
+        if (checkSleep(ended = true)) return
         if (o == null || !isEpisode) return finish()
         opening = scope.launch {
-            // The list may still be on its way when a short one ends.
             quietly { withTimeoutOrNull(OTHERS_MS) { neighbours(o) } }
+            if (progress != null || checkSleep(ended = true)) return@launch
             if (next == null) finish() else {
                 goingOn = true
                 goTo(1)
@@ -700,7 +741,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val chosen = defaultSubtitle
         run(what.copy(startMs = at))
         defaultSubtitle = chosen
-        player?.likewise(old, at, still)
+        player?.likewise(old, at, still || sleepTimer.stopped)
         stage.toast(if (on) "已改为硬解" else "已改为软解（CPU 占用会变高，4K 片源可能卡顿）")
     }
 
@@ -728,13 +769,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             if (info.visibility == View.VISIBLE) info.show(menus.facts())
             aheadOfNext()
         }
-        if (SleepTimer.due) {
-            SleepTimer.clear()
-            stopCountdown()
-            one?.pause()
-            showOsd()
-            stage.toast("睡眠定时：时间到，已暂停播放")
-        }
+        checkSleep()
         if (ready && one?.exo?.isPlaying == true && at - reportedAt >= RECORD_MS) tell(ReportKind.PROGRESS, one.positionMs, one.paused)
         if (osd.shown && at >= osdUntil && ready && one?.paused == false && osd.panel == null && !stage.covered && !osd.hasFocus() && touch?.previewMs == null) hideOsd()
         if (touch?.previewMs == null) watchSegments()
@@ -762,40 +797,44 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     // ---- 片头 / 片尾 ----
 
-    private fun key(s: SkipSegment) = Triple<Any, Long, Long>(s.kind, s.startMs, s.endMs)
-
     private fun watchSegments() {
-        val o = source
+        val session = segmentSession ?: return
+        val one = player
         val what = playback
-        val length = player?.durationMs ?: 0
-        if (o == null || what == null || !ready || length <= 0) return showSkip(null)
-        if (!segmentsAsked) {
+        if (one == null || what == null || !ready || one.durationMs <= 0 || progress == null) return showSkip(null)
+        val length = one.durationMs
+        if (!segmentsAsked && source != null) {
             segmentsAsked = true
             mergeSegments()
             scope.launch {
                 val list = quietly { browser.segments(what, length) } ?: return@launch
-                if (source !== o) return@launch
+                if (segmentSession !== session) return@launch
                 found = list
                 mergeSegments()
             }
         }
-        var action = if (countdown != null) null else PlayerRules.skip(segments, positionMs, length, o.item, next != null, options.skips) { key(it) in handled }
-        if (action != null && action.automatic && preview.pending == null) {
+        // Media3 can expose the requested position while it is still buffering.
+        if (one.buffering || preview.pending != null || countdown != null) return
+        val step = session.poll(one.positionMs, length, one.exo.isPlaying, now, if (neighboursPending) null else next != null)
+        step.seekMs?.let { seekChecked(it) }
+        val action = step.action
+        if (action != null && action.automatic) {
             if (action.nextEpisode) {
-                handled += key(action.segment)
-                if (!SleepTimer.afterItem) startCountdown()
-            } else {
-                doSkip(action)
+                if (!sleepTimer.afterItem && !sleepTimer.stopped) {
+                    session.activate(action, now)
+                    startCountdown()
+                }
+            } else if (doSkip(action)) {
                 stage.toast("已为您跳过${PlayerRules.segmentName(action.segment.kind)}，如需调整请到「设置 → 片头片尾」")
             }
-            action = null
-        }
-        showSkip(action)
+            showSkip(null)
+        } else showSkip(action)
     }
 
     private fun mergeSegments() {
         val length = player?.durationMs?.takeIf { it > 0 } ?: return
         segments = mark.over(found, length)
+        segmentSession?.setSegments(segments)
         osd.marks(segments.flatMap { listOf(it.startMs, it.endMs) }.filter { it in 1 until length }.map { it.toFloat() / length })
     }
 
@@ -805,19 +844,36 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         mark = value
         browser.saveMark(ServerItem(o.serverId, o.item), value)
         mergeSegments()
-        segments.filter { it.provider == "manual" && at >= it.startMs - 1_000 && at < it.endMs }.forEach { handled += key(it) }
+        segments.filter { it.provider == "manual" && at >= it.startMs - 1_000 && at < it.endMs }.forEach { segmentSession?.ignoreSegment(it) }
     }
 
-    private fun doSkip(action: SkipAction) {
-        handled += key(action.segment)
+    private fun doSkip(action: SkipAction): Boolean {
+        if (!action.automatic) cancelPreview()
+        segmentSession?.activate(action, now)
         showSkip(null)
-        if (action.nextEpisode) goTo(1) else seekTo(action.segment.endMs)
+        if (!action.nextEpisode) return seekChecked(action.segment.endMs)
+        goTo(1)
+        return true
+    }
+
+    private fun seekChecked(ms: Long): Boolean {
+        val one = player ?: return false
+        try {
+            if (one.exo.isCurrentMediaItemSeekable) {
+                one.seek(ms)
+                danmaku.invalidate()
+                return true
+            }
+        } catch (failure: Exception) {
+            Log.i(TAG, "seek: ${failure.javaClass.simpleName}")
+        }
+        segmentSession?.seekFailed()
+        return false
     }
 
     private fun showSkip(action: SkipAction?) {
         if (countdown != null) return
         if (action?.segment != skip?.segment || action?.nextEpisode != skip?.nextEpisode) {
-            skipSince = now
             pill = action?.let {
                 if (it.nextEpisode) SkipPill(this, "下一集", Icon.SKIP_NEXT) else SkipPill(this, "跳过" + PlayerRules.segmentName(it.segment.kind), Icon.FAST_FORWARD)
             }
@@ -831,11 +887,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         placeSkip()
     }
 
-    /** The pill leaves the picture after three seconds and comes back with the controls. */
-    private val skipShown get() = pill != null && (countdown != null || osd.shown || now - skipSince < SKIP_MS)
+    private val skipShown get() = pill != null
 
     private fun placeSkip() {
-        skipHost.visibility = if (skipShown && (touch == null || osd.panel == null)) View.VISIBLE else View.GONE
+        skipHost.visibility = if (skipShown) View.VISIBLE else View.GONE
         val at = skipHost.layoutParams as FrameLayout.LayoutParams
         if (touch != null) {
             // Keep jump actions away from subtitles even when the controls have faded.
@@ -861,6 +916,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 one.count(left)
                 delay(1_000)
             }
+            if (checkSleep() || sleepTimer.afterItem) return@launch stopCountdown()
             stopCountdown()
             goingOn = true
             goTo(1)
@@ -878,18 +934,25 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     fun sleepAfterItem() {
-        SleepTimer.afterThis()
+        sleepTimer.afterThis()
         stopCountdown()
     }
 
     // ---- the series ----
 
     fun episodeList(o: PlayerSource): Deferred<List<MediaItem>> {
-        val id = "${o.accountScope}/${o.item.seriesId}"
+        val local = playback?.takeIf { it.offline && it.accountScope == o.accountScope && it.item?.id == o.item.id }
+        val id = "${o.accountScope}/${o.item.seriesId}/${local != null}"
         episodes?.takeIf { id == series && !it.isCancelled }?.let { return it }
         series = id
         return scope.async {
             val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+            if (local != null) {
+                val remote = quietly { withTimeoutOrNull(3_000) { browser.playbackAccount(local)?.episodes(seriesId, null) } }
+                browser.playbackAccount(local)
+                if (remote != null && remote.any { it.id == o.item.id }) return@async remote
+                return@async withContext(Dispatchers.IO) { browser.store.downloadedEpisodes(o.serverId, o.accountScope, seriesId) }
+            }
             val account = browser.on(o.serverId)
             browser.requireOwner(o.serverId, o.accountScope, account)
             account.episodes(seriesId, null).also { browser.requireOwner(o.serverId, o.accountScope, account) }
@@ -904,13 +967,21 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         showButtons()
     }
 
-    private fun findNeighbours(o: PlayerSource) { scope.launch { quietly { neighbours(o) } } }
+    private fun findNeighbours(o: PlayerSource) {
+        scope.launch {
+            try { quietly { neighbours(o) } }
+            finally { if (o.sameItem(source)) neighboursPending = false }
+        }
+    }
 
     private fun showButtons() = osd.title(source?.let { PlayerRules.resolution(it.source).takeIf { r -> r != "未知" } ?: "资源" }, isEpisode, next != null)
 
     /** The episode's versions on the server that plays now, the present resolution first. */
     private suspend fun versionOf(o: PlayerSource, episode: MediaItem): PlayerSource {
-        browser.requireOwner(o.serverId, o.accountScope)
+        browser.localCopy(o.serverId, episode.id, o.accountScope)?.let { return browser.downloadedSource(it) }
+        prepared?.takeIf { options.preload && it.source.item.id == episode.id && it.source.accountScope == o.accountScope &&
+            !it.playback.offline && now - it.at < PREPARED_MS }?.let { return it.source }
+        browser.requireOwner(o.serverId, o.accountScope, browser.on(o.serverId))
         val all = browser.ranked(browser.sourcesOf(o.serverId, episode), o.serverId)
         browser.requireOwner(o.serverId, o.accountScope)
         val group = PlayerRules.resolutionGroup(o.source)
@@ -925,21 +996,29 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun play(episode: MediaItem) {
         val o = source ?: return
         stopCountdown()
-        prepared?.takeIf { it.source.item.id == episode.id && it.source.accountScope == o.accountScope && now - it.at < PREPARED_MS }?.let { return open(it.source, null) }
         val on = goingOn
-        stopPlayer(ended = false)
+        val local = playback?.offline == true
+        if (local) opening?.cancel() else stopPlayer()
         osd.title(PlayerRules.title(episode))
         osd.panel(null)
         opening = scope.launch {
             try {
                 val version = versionOf(o, episode)
+                // Keep the local player until an undownloaded episode has a usable request.
+                val resolved = if (local) browser.playback(version, prepared = prepared?.takeIf {
+                    options.preload && now - it.at < PREPARED_MS
+                }?.playback) else null
+                if (!o.sameItem(source)) return@launch
                 goingOn = on
-                open(version, null)
+                open(version, null, resolvedEpisode = resolved)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 osd.title(PlayerRules.title(o.item))
-                fail(EngineBrowser.describe(failure))
+                if (local) {
+                    goingOn = false
+                    if (on) finish()
+                } else fail(EngineBrowser.describe(failure))
             }
         }
     }
@@ -948,10 +1027,16 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun aheadOfNext() {
         val o = source ?: return
         val episode = next ?: return
+        if (!options.preload) {
+            preparing?.cancel()
+            preparing = null
+            prepared = null
+            return
+        }
         val length = player?.durationMs?.takeIf { it > 0 } ?: return
         val credits = segments.firstOrNull { it.kind == uniffi.viora_engine.SegmentType.CREDITS }?.startMs ?: length
         val at = positionMs
-        if (preloaded != episode.id && options.preload && (at >= length * 0.85 || at >= credits - 60_000)) {
+        if (preloaded != episode.id && (at >= length * 0.85 || at >= credits - 60_000)) {
             preloaded = episode.id
             scope.launch { quietly { versionOf(o, episode).let { browser.preload(applicationContext, it, browser.resumePosition(it)) } } }
         }
@@ -960,7 +1045,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             preparing = scope.launch {
                 quietly {
                     val version = versionOf(o, episode)
-                    prepared = Prepared(version, browser.playback(version, null), now)
+                    if (options.preload) prepared = Prepared(version, browser.playback(version, null), now)
                 }
                 // Not again at once when the server refuses.
                 delay(20_000)
@@ -1132,6 +1217,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     fun seekTo(ms: Long) {
         cancelPreview()
+        segmentSession?.manualSeek()
         player?.seek(ms.coerceIn(0, durationMs.coerceAtLeast(0)))
         danmaku.invalidate()
     }
@@ -1222,6 +1308,15 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         streak = 0
         val down = event.action == KeyEvent.ACTION_DOWN
         val code = event.keyCode
+        if (code == KeyEvent.KEYCODE_BUTTON_B || code == KeyEvent.KEYCODE_ESCAPE ||
+            (code == KeyEvent.KEYCODE_DEL && currentFocus !is android.widget.EditText)) {
+            if (down && event.repeatCount == 0) goBack()
+            return true
+        }
+        if (code == KeyEvent.KEYCODE_BUTTON_A && (stage.covered || osd.hasFocus())) {
+            return super.dispatchKeyEvent(KeyEvent(event.downTime, event.eventTime, event.action, KeyEvent.KEYCODE_DPAD_CENTER,
+                event.repeatCount, event.metaState, event.deviceId, event.scanCode, event.flags, event.source))
+        }
         if (event.action == KeyEvent.ACTION_UP) when (code) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_J -> preview.release(-1)
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_L -> preview.release(1)
@@ -1231,7 +1326,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (media(event, down)) return true
         if (osd.hasFocus()) {
             if (down) osdUntil = now + OSD_MS
-            if (code == KeyEvent.KEYCODE_MENU) {
+            if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_BUTTON_X) {
                 if (!down) moreMenu(currentFocus)
                 return true
             }
@@ -1245,7 +1340,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun media(event: KeyEvent, down: Boolean): Boolean {
         val first = down && event.repeatCount == 0
         when (event.keyCode) {
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> if (first) playPause()
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_K -> if (first) playPause()
             KeyEvent.KEYCODE_MEDIA_PLAY -> if (first) player?.play()
             KeyEvent.KEYCODE_MEDIA_PAUSE -> if (first) player?.pause()
             KeyEvent.KEYCODE_MEDIA_STOP -> if (first) finish()
@@ -1276,7 +1371,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> if (down && panel == null) seekKey(event, -1)
             KeyEvent.KEYCODE_DPAD_RIGHT -> if (down && panel == null) seekKey(event, 1)
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (first) {
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> if (first) {
                 val offered = skip
                 when {
                     // The TV panel owns OK even while its cards are still loading or empty.
@@ -1287,9 +1382,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                     else -> playPause()
                 }
             }
-            KeyEvent.KEYCODE_MENU -> if (!down) moreMenu(null)
-            in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> if (first && ready) preview.tenth(event.keyCode - KeyEvent.KEYCODE_0, durationMs)?.let(::showPreview)
-            in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> if (first && ready) preview.tenth(event.keyCode - KeyEvent.KEYCODE_NUMPAD_0, durationMs)?.let(::showPreview)
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BUTTON_X -> if (!down) moreMenu(null)
+            in KeyEvent.KEYCODE_1..KeyEvent.KEYCODE_9 -> if (first && ready) preview.tenth(event.keyCode - KeyEvent.KEYCODE_0, durationMs)?.let(::showPreview)
+            in KeyEvent.KEYCODE_NUMPAD_1..KeyEvent.KEYCODE_NUMPAD_9 -> if (first && ready) preview.tenth(event.keyCode - KeyEvent.KEYCODE_NUMPAD_0, durationMs)?.let(::showPreview)
             else -> return false
         }
         return true
@@ -1341,13 +1436,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     override fun finish() {
+        sleepTimer.clear()
+        stopCountdown()
         // The page that opened this one reads the new position when it shows again.
-        stopPlayer(ended = false)
+        stopPlayer()
         super.finish()
     }
 
     override fun onDestroy() {
-        stopPlayer(ended = false)
+        sleepTimer.clear()
+        segmentSession?.close()
+        segmentSession = null
+        stopPlayer()
         dropExtras()
         window.attributes = window.attributes.apply { preferredDisplayModeId = startMode }
         scope.cancel()
@@ -1370,7 +1470,6 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         /** Debug only: saves a picture of the controls under this name. */
         const val SHOT = "shot"
         private const val OSD_MS = 5_000L
-        private const val SKIP_MS = 3_000L
         private const val RECORD_MS = 2_500L
         private const val OTHERS_MS = 15_000L
         private const val PREPARED_MS = 180_000L

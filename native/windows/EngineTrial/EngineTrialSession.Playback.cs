@@ -44,6 +44,55 @@ internal sealed partial class EngineTrialSession
         })
             .Where(copy => copy.AccountScope.Length > 0).ToArray());
 
+    public async Task<PlayerSource?> DownloadedSource(string server, string item, string? source = null)
+    {
+        var entry = await LocalCopy(server, item, source);
+        return entry is null ? null : SourceOf(entry);
+    }
+
+    public PlayerSource SourceOf(DownloadEntry entry) =>
+        new(entry.ServerId, ServerName(entry.ServerId), KindOf(entry.ServerId), entry.Item, entry.Source);
+
+    private async Task<DownloadEntry?> LocalCopy(string server, string item, string? source, string? owner = null)
+    {
+        var scope = owner ?? ScopeOf(server);
+        if (scope.Length == 0) return null;
+        var entry = await Task.Run(() => _store.PlayableDownload(server, item, scope, source));
+        return entry is not null && AllowsDownload(entry, Settings.Parental(), new()) ? entry : null;
+    }
+
+    // Restore only the local credentials. A server probe must never delay file playback.
+    public async Task<TrialPlayback?> LocalPlayback(ServerItem selected, string? sourceId, long? atMs, DownloadEntry? requested = null)
+    {
+        var server = selected.ServerId;
+        var entry = await LocalCopy(server, selected.Item.Id, sourceId, requested?.Account);
+        if (requested is not null && requested.Id != entry?.Id) throw new FormException("下载已不可用，或账号已切换");
+        if (entry is null) return null;
+        var playback = Offline(entry);
+        if (atMs is long at) playback = playback with { StartMs = Math.Max(0, at) };
+        if (AccountOf(server) is not null || _store.Server(server) is not { } record || SavedSession(server) is not { } saved)
+            return playback;
+        ServerAccount? restored = null;
+        try
+        {
+            restored = new ServerAccount(record.Kind, Saved(record).Address, record.Username, IdentityFor(record));
+            await restored.Restore(saved.UserId, saved.Token);
+            return playback with { Restored = restored };
+        }
+        catch (EngineException)
+        {
+            restored?.Dispose();
+            return playback;
+        }
+    }
+
+    public bool AllowsPlayback(TrialPlayback playback) =>
+        playback.Download is not { } entry || AllowsDownload(entry, Settings.Parental(), new());
+
+    private ServerAccount? PlaybackAccount(TrialPlayback playback) => playback.Download is { } entry
+        ? (ScopeOf(entry.ServerId) == entry.Account ? AccountOf(entry.ServerId) ?? playback.Restored : null)
+        : Owner(playback);
+
     public PlaybackRecorder BeginPlayback(TrialPlayback playback)
     {
         PlaybackRun run;
@@ -54,9 +103,9 @@ internal sealed partial class EngineTrialSession
         }
         else if (playback.Download is { State: DownloadState.Done } entry)
         {
-            if (!AllowsDownload(entry, Settings.Parental(), new()))
+            if (!AllowsPlayback(playback))
                 throw new FormException("此下载不属于当前账号，或已被家长模式隐藏");
-            run = _store.OpenPlayback(entry.ServerId, entry.Account, null, entry.Source, null, entry.Id);
+            run = _store.OpenPlayback(entry.ServerId, entry.Account, PlaybackAccount(playback), entry.Source, playback.PlaySessionId, entry.Id);
         }
         else throw new FormException("下载尚未完成，无法播放");
         return new PlaybackRecorder(this, playback, run);
@@ -73,19 +122,19 @@ internal sealed partial class EngineTrialSession
 
         public Task Sample(long actualMs, bool paused) => Record(LastPosition is null ? ReportKind.Start : ReportKind.Progress, actualMs, paused, false);
 
-        public Task Stop(long? actualMs, bool ended)
+        public Task Stop(long? actualMs, bool ended, long? durationMs = null)
         {
             // A failed open is not a view. During an unconfirmed seek keep the last measured
             // position rather than the target, a preview or a spurious shutdown zero.
             try
             {
                 var at = actualMs is > 0 ? actualMs : LastPosition ?? actualMs;
-                return at is long ms ? Record(ReportKind.Stopped, ms, false, ended) : Task.CompletedTask;
+                return at is long ms ? Record(ReportKind.Stopped, ms, false, ended, durationMs) : Task.CompletedTask;
             }
             finally { Dispose(); }
         }
 
-        private async Task Record(ReportKind kind, long ms, bool paused, bool ended)
+        private async Task Record(ReportKind kind, long ms, bool paused, bool ended, long? durationMs = null)
         {
             if (Closed) return;
             var started = Environment.TickCount64;
@@ -93,7 +142,7 @@ internal sealed partial class EngineTrialSession
             try
             {
                 if (!playback.Offline) engine.Owner(playback);
-                flush = run.Record(kind, ms, paused, ended);
+                flush = kind == ReportKind.Stopped ? run.RecordStop(ms, ended, durationMs) : run.Record(kind, ms, paused, ended);
                 LastPosition = ms;
                 if (!flush) return;
                 Interlocked.Increment(ref _references);
@@ -103,6 +152,7 @@ internal sealed partial class EngineTrialSession
             {
                 var phase = flush ? "flush" : "record";
                 AppLog.Write($"operation=playback sessionId={_id} stage={kind} phase={phase} elapsedMs={Environment.TickCount64 - started} outcome=failed errorCode={error.GetType().Name}");
+                if (flush && playback.Offline) return;
                 if (kind == ReportKind.Stopped || !flush && kind == ReportKind.Start)
                     engine.WarnPlayback(flush ? "播放进度已保存在本机，服务器未确认，下次登录时重试" : "本次播放进度未能保存，请检查登录状态和磁盘空间");
             }
@@ -115,7 +165,7 @@ internal sealed partial class EngineTrialSession
         {
             if (Closed) return;
             Closed = true;
-            try { playback.Session?.Dispose(); }
+            try { playback.Session?.Dispose(); playback.Restored?.Dispose(); }
             finally { Release(); }
         }
     }

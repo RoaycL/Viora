@@ -14,17 +14,21 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.PlaybackRequest
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.TmdbCard
 
 internal class MobileCard(
     val title: String, val subtitle: String, val pic: Pic?, val shape: Shape = Shape.POSTER,
-    val score: String? = null, val progress: Int? = null, val source: ServerItem? = null, val open: () -> Unit,
+    val score: String? = null, val progress: Int? = null, val source: ServerItem? = null,
+    /** Search merges copies of one title: the stable app showed how many in a corner badge. */
+    val resources: Int? = null, val longPress: (() -> Unit)? = null, val open: () -> Unit,
 )
 
-internal fun MobileActivity.card(o: ServerItem): MobileCard {
+internal fun MobileActivity.card(o: ServerItem, resources: Int? = null): MobileCard {
     val item = o.item
     val watched = item.userData
     val subtitle = when {
@@ -40,7 +44,57 @@ internal fun MobileActivity.card(o: ServerItem): MobileCard {
         Pic("${o.serverId}/${item.id}|primary|$tag") { browser.picture(o, 342) }
     }
     return MobileCard(PlayerRules.title(item), subtitle, picture, score = PlayerRules.score(item.communityRating),
-        progress = progress, source = o) { detail(o) }
+        progress = progress, source = o, resources = resources) { detail(o) }
+}
+
+/**
+ * 继续观看 and 观看记录, as the stable phone app had them: a tap resumes an unfinished title at once;
+ * a finished episode on 继续观看 opens its series at the next one; a long press opens the whole series.
+ */
+internal fun MobileActivity.watchedCard(o: ServerItem, continueWatching: Boolean = false): MobileCard {
+    val base = card(o)
+    val played = o.item.userData?.played == true
+    return MobileCard(base.title, base.subtitle, base.pic, base.shape, base.score, base.progress, o,
+        longPress = { openSeries(o) }) { if (played && continueWatching) openSeries(o) else playNow(o) }
+}
+
+/** Plays the best version at the resume point; the detail page is where one chooses another. */
+internal fun MobileActivity.playNow(o: ServerItem) {
+    if (o.item.kind != ItemKind.MOVIE && o.item.kind != ItemKind.EPISODE) return detail(o)
+    work {
+        val ranked = try {
+            browser.ranked(browser.sourcesOf(o.serverId, o.item), o.serverId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return@work toast("播放失败：" + EngineBrowser.describe(failure))
+        }
+        val best = ranked.firstOrNull() ?: return@work detail(o)
+        try {
+            browser.requireOwner(best.serverId, best.accountScope)
+            val start = browser.resumeAcross(ranked, best)
+            browser.rememberServer(best.item, best.serverId)
+            play(EnginePlayerActivity.intent(this, best, start))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            toast("播放失败：" + EngineBrowser.describe(failure))
+        }
+    }
+}
+
+/** The series an episode belongs to; a movie's own page. */
+internal fun MobileActivity.openSeries(o: ServerItem) {
+    val series = o.item.seriesId?.takeIf { o.item.kind == ItemKind.EPISODE } ?: return detail(o)
+    work {
+        try {
+            detail(ServerItem(o.serverId, browser.item(o.serverId, series)))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            toast(EngineBrowser.describe(failure))
+        }
+    }
 }
 
 internal fun MobileActivity.card(o: TmdbCard): MobileCard {
@@ -105,7 +159,8 @@ private object SamePoster : DiffUtil.ItemCallback<MobileCard>() {
     override fun areItemsTheSame(a: MobileCard, b: MobileCard) = a === b ||
         (a.source != null && b.source != null && a.source.serverId == b.source.serverId && a.source.item.id == b.source.item.id)
 
-    override fun areContentsTheSame(a: MobileCard, b: MobileCard) = a === b || (a.source != null && a.source == b.source)
+    override fun areContentsTheSame(a: MobileCard, b: MobileCard) = a === b ||
+        (a.source != null && a.source == b.source && a.resources == b.resources && a.subtitle == b.subtitle)
 }
 
 private abstract class PosterAdapter<H : RecyclerView.ViewHolder> : ListAdapter<MobileCard, H>(SamePoster)
@@ -169,6 +224,7 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
             setPadding(dp(6), dp(3), dp(6), dp(3))
             background = Tv.round(0xD4090C14.toInt(), dp(7).toFloat())
         }
+        val resources = label("", 10, bold = true).apply { setPadding(dp(6), dp(2), dp(6), dp(2)) }
         val progress = ProgressBar(this@posters, null, android.R.attr.progressBarStyleHorizontal).apply {
             progressTintList = ColorStateList.valueOf(Tv.ACCENT)
             progressBackgroundTintList = ColorStateList.valueOf(0xB0101320.toInt())
@@ -183,6 +239,7 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
                 dp(30), Tv.GLASS_STRONG), frame(dp(30), dp(30), Gravity.CENTER))
             art.addView(image, frame(FILL, FILL))
             art.addView(score, frame(gravity = Gravity.TOP or Gravity.END, top = dp(6), right = dp(6)))
+            art.addView(resources, frame(gravity = Gravity.TOP or Gravity.START, top = dp(6), left = dp(6)))
             art.addView(progress, frame(FILL, dp(4), Gravity.BOTTOM, left = dp(6), right = dp(6), bottom = dp(6)))
             box.addView(art, linear(FILL))
             for (name in listOf(title, info)) {
@@ -217,10 +274,27 @@ internal fun MobileActivity.posters(cards: List<MobileCard>, horizontal: Boolean
             holder.info.text = card.subtitle
             holder.score.text = card.score
             holder.score.visibility = if (card.score == null) View.GONE else View.VISIBLE
+            val count = card.resources
+            holder.resources.visibility = if (count == null) View.GONE else View.VISIBLE
+            if (count != null) {
+                holder.resources.text = if (count > 0) "$count 个资源" else "无资源"
+                holder.resources.setTextColor(if (count > 0) 0xFFB4F7CB.toInt() else 0xBFFFFFFF.toInt())
+                holder.resources.background = if (count > 0) {
+                    Tv.round(0xCC0E3A22.toInt(), dp(5).toFloat(), 1, 0x665BE38A)
+                } else {
+                    Tv.round(0xA6000000.toInt(), dp(5).toFloat())
+                }
+            }
             holder.progress.visibility = if (card.progress == null) View.GONE else View.VISIBLE
             holder.progress.progress = card.progress ?: 0
             holder.art.background = Tv.placeholder(card.title)
             holder.box.touch { if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION) card.open() }
+            val longPress = card.longPress
+            holder.box.setOnLongClickListener(if (longPress == null) null else View.OnLongClickListener {
+                if (holder.bindingAdapterPosition != RecyclerView.NO_POSITION) longPress()
+                true
+            })
+            holder.box.isLongClickable = longPress != null
             holder.loading?.cancel()
             holder.image.setImageDrawable(null)
             holder.loading = card.pic?.let { pic -> work {

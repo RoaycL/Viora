@@ -87,6 +87,102 @@ pub struct DownloadEntry {
     pub added_ms: i64,
 }
 
+impl DownloadEntry {
+    fn complete(&self) -> bool {
+        self.state == DownloadState::Done
+            && self.source.item_id == self.item.id
+            && self.received > 0
+            && self.total == Some(self.received)
+            && crate::parental::keep(&self.account, &self.item)
+    }
+
+    fn playable(&self) -> bool {
+        self.complete() && file_len(Path::new(&self.path)) == Ok(self.received)
+    }
+}
+
+impl Store {
+    // Recheck the row when the player is ready. File I/O belongs to the
+    // earlier worker lookup, not the UI thread that claims a run.
+    pub(crate) fn check_download(
+        &self,
+        id: &str,
+        server: &str,
+        scope: &str,
+        source: &MediaSource,
+    ) -> Result<(), Error> {
+        let entry = self
+            .conn()
+            .query_row("SELECT * FROM downloads WHERE id=?1", [id], Downloads::row)
+            .optional()
+            .map_err(storage)?;
+        if entry.is_some_and(|e| {
+            e.server_id == server
+                && e.account == scope
+                && e.item.id == source.item_id
+                && e.source.id == source.id
+                && e.complete()
+        }) {
+            Ok(())
+        } else {
+            Err(Error::ItemUnavailable(
+                "playback: download no longer matches this account, item and version".into(),
+            ))
+        }
+    }
+}
+
+// A normal play must not start a downloader or require a writable download directory.
+#[uniffi::export]
+impl Store {
+    pub fn playable_download(
+        &self,
+        server_id: String,
+        item_id: String,
+        account: String,
+        source_id: Option<String>,
+    ) -> Option<DownloadEntry> {
+        Downloads::copies(self, &server_id, &account, &item_id)
+            .inspect_err(|e| Downloads::log_failure("lookup", e))
+            .ok()?
+            .into_iter()
+            .find(|e| source_id.as_ref().is_none_or(|s| *s == e.source.id) && e.playable())
+    }
+
+    /// Local fallback when the server cannot list this series. Check files outside the DB lock.
+    pub fn downloaded_episodes(
+        &self,
+        server_id: String,
+        account: String,
+        series_id: String,
+    ) -> Result<Vec<MediaItem>, Error> {
+        let rows = {
+            let db = self.conn();
+            let mut stmt = db
+                .prepare(
+                    "SELECT * FROM downloads WHERE server_id=?1 AND account=?2 AND state='done'
+                AND json_extract(item,'$.series_id')=?3 ORDER BY added_ms, id",
+                )
+                .map_err(storage)?;
+            let entries = stmt
+                .query_map(
+                    rusqlite::params![server_id, account, series_id],
+                    Downloads::row,
+                )
+                .map_err(storage)?;
+            entries.collect::<Result<Vec<_>, _>>().map_err(storage)?
+        };
+        let mut seen = HashSet::new();
+        Ok(rows
+            .into_iter()
+            .filter(|e| {
+                e.item.kind == ItemKind::Episode && e.playable() && seen.insert(e.item.id.clone())
+            })
+            .map(|e| e.item)
+            .collect())
+    }
+}
+
 /// Told when the list or a download's progress changes (at most twice a second).
 #[uniffi::export(with_foreign)]
 pub trait DownloadListener: Send + Sync {
@@ -327,9 +423,13 @@ impl Downloads {
     /// Both native and migrated rows use account/item/source as the primary key.
     /// '/' is immediately followed by '0' in SQLite BINARY order. Restrict the
     /// query to that prefix, then check the fields (IDs may themselves contain '/').
-    fn copies(&self, server: &str, account: &str, item: &str) -> Result<Vec<DownloadEntry>, Error> {
-        let inner = self.lock();
-        let db = self.store.conn();
+    fn copies(
+        store: &Store,
+        server: &str,
+        account: &str,
+        item: &str,
+    ) -> Result<Vec<DownloadEntry>, Error> {
+        let db = store.conn();
         let mut stmt = db.prepare(
             "SELECT * FROM downloads WHERE id >= ?1 AND id < ?2 AND server_id = ?3 AND account = ?4
              AND json_extract(item, '$.id') = ?5 ORDER BY added_ms, id",
@@ -346,9 +446,7 @@ impl Downloads {
                 Self::row,
             )
             .map_err(storage)?;
-        let mut copies = rows.collect::<Result<Vec<_>, _>>().map_err(storage)?;
-        inner.update_progress(&mut copies);
-        Ok(copies)
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage)
     }
 
     fn log_failure(stage: &str, e: &Error) {
@@ -921,17 +1019,8 @@ impl Downloads {
         account: String,
         source_id: Option<String>,
     ) -> Option<DownloadEntry> {
-        self.copies(&server_id, &account, &item_id)
-            .inspect_err(|e| Self::log_failure("lookup", e))
-            .ok()?
-            .into_iter()
-            .find(|e| {
-                e.state == DownloadState::Done
-                    && source_id.as_ref().is_none_or(|s| *s == e.source.id)
-                    && e.received > 0
-                    && e.total == Some(e.received)
-                    && file_len(Path::new(&e.path)) == Ok(e.received)
-            })
+        self.store
+            .playable_download(server_id, item_id, account, source_id)
     }
 
     /// Any state, this version first.
@@ -942,9 +1031,12 @@ impl Downloads {
         account: String,
         source_id: Option<String>,
     ) -> Option<DownloadEntry> {
-        self.copies(&server_id, &account, &item_id)
+        let inner = self.lock();
+        let mut copies = Self::copies(&self.store, &server_id, &account, &item_id)
             .inspect_err(|e| Self::log_failure("lookup", e))
-            .ok()?
+            .ok()?;
+        inner.update_progress(&mut copies);
+        copies
             .into_iter()
             .min_by_key(|e| source_id.as_ref() != Some(&e.source.id))
     }
@@ -958,26 +1050,15 @@ impl Downloads {
         position_ms: i64,
         played: bool,
     ) -> Result<(), Error> {
-        let changed = self
-            .store
-            .conn()
-            .execute(
-                "UPDATE downloads SET position_ms = ?4, played = ?5, progress_ms = ?6
-                 WHERE server_id = ?1 AND account = ?3 AND state = 'done'
-                 AND id >= ?7 AND id < ?8 AND json_extract(item, '$.id') = ?2",
-                rusqlite::params![
-                    server_id,
-                    item_id,
-                    account,
-                    if played { 0 } else { position_ms.max(0) },
-                    i64::from(played),
-                    now_ms(),
-                    format!("{account}/{item_id}/"),
-                    format!("{account}/{item_id}0")
-                ],
-            )
-            .map_err(storage)?;
-        if changed > 0 {
+        let changed = save_progress(
+            &self.store.conn(),
+            &server_id,
+            &item_id,
+            &account,
+            position_ms,
+            played,
+        )?;
+        if changed {
             self.notify();
         }
         Ok(())
@@ -1026,6 +1107,34 @@ impl Downloads {
 #[uniffi::export]
 pub fn download_speed_limits() -> Vec<u32> {
     SPEED_LIMITS.to_vec()
+}
+
+pub(crate) fn save_progress(
+    db: &rusqlite::Connection,
+    server_id: &str,
+    item_id: &str,
+    account: &str,
+    position_ms: i64,
+    played: bool,
+) -> Result<bool, Error> {
+    let changed = db
+        .execute(
+            "UPDATE downloads SET position_ms = ?4, played = ?5, progress_ms = ?6
+                 WHERE server_id = ?1 AND account = ?3 AND state = 'done'
+                 AND id >= ?7 AND id < ?8 AND json_extract(item, '$.id') = ?2",
+            rusqlite::params![
+                server_id,
+                item_id,
+                account,
+                if played { 0 } else { position_ms.max(0) },
+                i64::from(played),
+                now_ms(),
+                format!("{account}/{item_id}/"),
+                format!("{account}/{item_id}0")
+            ],
+        )
+        .map_err(storage)?;
+    Ok(changed > 0)
 }
 
 #[cfg(test)]

@@ -243,16 +243,12 @@ internal sealed partial class ShellWindow
         }
     }
 
-    /// <summary>A finished download plays from the disk in the stable player; nothing is reported to a server.</summary>
-    private void PlayOffline(DownloadEntry entry)
+    private async void PlayOffline(DownloadEntry entry)
     {
         try
         {
-            var playback = EngineTrialSession.Offline(entry);
-            if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
-            ServerStream Prepare(long at) => new(new Uri(playback.Url), playback.Title, at, Engine.BeginPlayback(playback),
-                position => Task.FromResult<ServerStream?>(Prepare(position)), null);
-            OpenServerPlayer(Prepare(playback.StartMs));
+            if (await PrepareStream(new ServerItem(entry.ServerId, entry.Item), entry.Source.Id, requested: entry) is { } stream)
+                OpenServerPlayer(stream);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { SayOnHome("离线播放失败：" + EngineTrialSession.Describe(e)); }
     }

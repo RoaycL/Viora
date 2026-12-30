@@ -57,6 +57,82 @@ fn open(store: &Arc<Store>, a: &Arc<ServerAccount>) -> Arc<PlaybackRun> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn only_stop_completes_at_ninety_percent_and_queues_the_full_duration() {
+    let store = Store::in_memory().unwrap();
+    let a = account("http://127.0.0.1:1".into()).await;
+    let resume = || store.resume_position(scope(), "film".into(), None).unwrap();
+    let pending = || store.pending_reports().unwrap()[0].position_ms;
+    let run = open(&store, &a);
+    run.record(Progress, 72_000, false, false).unwrap();
+    assert_eq!(resume(), 72_000);
+    run.record(Stopped, 71_999, false, false).unwrap();
+    assert_eq!((resume(), pending()), (71_999, 71_999));
+    open(&store, &a)
+        .record(Stopped, 72_000, false, false)
+        .unwrap();
+    assert_eq!((resume(), pending()), (0, 80_000));
+    open(&store, &a)
+        .record_stop(90_000, false, Some(100_000))
+        .unwrap();
+    assert_eq!((resume(), pending()), (0, 100_000));
+    let local = || {
+        store
+            .local_play(
+                scope(),
+                "film".into(),
+                Some(UserData {
+                    position_ms: 20_000,
+                    favorite: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    assert!(local().played && local().favorite);
+    store.remove_pending_report(scope(), "film".into()).unwrap();
+    assert!(local().played);
+    open(&store, &a).record(Stopped, 0, false, false).unwrap();
+    assert!(!local().played);
+}
+
+#[tokio::test]
+async fn online_completion_marks_downloads_only_for_the_same_account_and_item() {
+    let dir = std::env::temp_dir().join(format!("viora-plays-{}", random_hex(2)));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("plays.sqlite");
+    let store = Store::open(path.to_string_lossy().into()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let account_id = scope();
+    for (owner, item) in [
+        (account_id.as_str(), "film"),
+        ("other", "film"),
+        (account_id.as_str(), "film2"),
+    ] {
+        db.execute(
+            "INSERT INTO downloads(id,server_id,account,item,source,path,state,received,total,position_ms,played,added_ms)
+             VALUES(?1,'s',?2,json_object('id',?3),'{}','file','done',1,1,300,0,0)",
+            rusqlite::params![format!("{owner}/{item}/edition"), owner,item],
+        ).unwrap();
+    }
+    let a = account("http://127.0.0.1:1".into()).await;
+    open(&store, &a)
+        .record(Stopped, 72_000, false, false)
+        .unwrap();
+    let updated: Vec<String> = db
+        .prepare("SELECT id FROM downloads WHERE played AND position_ms=0")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(updated, [format!("{account_id}/film/edition")]);
+    drop(db);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn remote() -> (u16, String) {
     (200, r#"{"Id":"film","Name":"Example","Type":"Movie","UserData":{"PlaybackPositionTicks":10000}}"#.into())
 }

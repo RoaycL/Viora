@@ -529,7 +529,9 @@ try
         Check(done is not null && File.ReadAllText(done.Path) == "VIDEO-BYTES-0123456789", "download finishes");
         Check(await trial.ToggleDownload(choice, downloads) == DownloadAction.OpenDownloads && trial.DownloadOf(choice, downloads)?.Id == done!.Id,
             "pressing a completed download opens Downloads without restarting or replacing the task");
-        var offline = EngineTrialSession.Offline(done!);
+        var selectedDownload = new ServerItem(choice.ServerId, choice.Item);
+        var offline = (await trial.LocalPlayback(selectedDownload, choice.Source.Id, null))!;
+        Check(await trial.LocalPlayback(selectedDownload, "wrong-version", null) is null, "a different version stays online");
         Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
         trial.Settings.EnableParental(12, "1234", blockUnrated: true);
         try
@@ -551,7 +553,13 @@ try
         using var again = trial.BeginPlayback(EngineTrialSession.Offline(savedCopy));
         await again.Stop(30_000, true);
         Check(trial.DownloadOf(choice, downloads) is { Played: true, PositionMs: 0 }, "offline completion clears the resume point");
-        lock (seen) Check(seen.Count == before, "offline playback reports nothing");
+        lock (seen)
+        {
+            Check(seen.Skip(before).Count(x => x == "POST /emby/Sessions/Playing/Stopped") == 2 &&
+                stops.First() == 24_000, "downloaded viewings also report both stops");
+            seen.Clear();
+            stops.Clear();
+        }
         Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
         try { await trial.ResumeAnywhere(done! with { Account = "other-user" }, downloads); Check(false, "cross-account resume"); }
         catch (FormException e) { Check(e.Message.Contains("账号"), "a stale download row cannot resume with another user's sign-in"); }
@@ -620,8 +628,8 @@ try
         var fetchedUrl = await plugin!.Fetch(dir.FullName);
         Check(fetchedUrl?.Contains("/Subtitles/4/") == true, "a subtitle the server fetched plays from the server");
         Check((await trial.FindSubtitles(playback, SubtitleLanguage.English)).Denied, "an account that may not search says so");
-        Check((await trial.ChaptersOf(trial.ServerId!, playback.Item)) is [_, { Name: "Second", StartMs: 60_000 }], "the server's chapters");
-        Check(await trial.PreviewsOf(trial.ServerId!, playback.Source) is null, "no timeline pictures is no error");
+        Check((await trial.ChaptersOf(playback)) is [_, { Name: "Second", StartMs: 60_000 }], "the server's chapters");
+        Check(await trial.PreviewsOf(playback) is null, "no timeline pictures is no error");
 
         using var recording = trial.BeginPlayback(playback);
         Volatile.Write(ref holdStart, true);

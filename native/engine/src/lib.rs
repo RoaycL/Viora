@@ -15,6 +15,7 @@ pub mod index;
 pub mod lan_sync;
 mod legacy;
 mod legacy_media;
+pub mod library;
 pub mod lines;
 pub mod local_stream;
 pub mod log;
@@ -42,6 +43,7 @@ uniffi::setup_scaffolding!("viora_engine");
 pub use error::EngineError;
 /// Short alias used inside the crate and by Rust callers.
 pub use error::EngineError as Error;
+pub use legacy_media::SegmentMark;
 
 /// Identity sent to media servers. `install_id` is the per-install random id
 /// (the stable app's `config.deviceId`); never derived from hardware.

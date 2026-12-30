@@ -871,7 +871,13 @@ internal sealed partial class EngineTrialSession
 
     public Task<MediaItem[]> LatestOf(string id, string library, int count) => On(id).Latest(library, count);
 
-    public Task<MediaItem[]> ItemsOf(string id, string library) => On(id).LibraryItems(library);
+    public async Task<LibraryPage> LibraryPageOf(string id, MediaLibrary library, LibrarySort sort, int start)
+    {
+        var account = On(id);
+        var page = await account.LibraryPage(library, sort, start, 100);
+        if (account != AccountOf(id)) throw new InvalidOperationException("服务器账号已切换，请重新打开媒体库");
+        return page;
+    }
 
     public async Task<PlaybackRequest?> LibraryPicture(string id, MediaLibrary library, uint width) =>
         string.IsNullOrEmpty(library.PrimaryImageTag) || AccountOf(id) is not { } account ? null : await account.ImageRequest(LibraryAsItem(library), width);

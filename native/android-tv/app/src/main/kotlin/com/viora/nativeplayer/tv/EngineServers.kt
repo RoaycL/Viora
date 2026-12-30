@@ -4,6 +4,8 @@ import android.util.Log
 import java.net.URI
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
@@ -299,7 +301,13 @@ internal suspend fun EngineBrowser.librariesOf(id: String): List<MediaLibrary> =
 /** The whole library, or an error; never a partial list. */
 internal suspend fun EngineBrowser.itemsOf(id: String, library: String): List<MediaItem> = on(id).libraryItems(library)
 
-internal suspend fun EngineBrowser.resumeOf(id: String, count: Int): List<MediaItem> = on(id).resume(count)
+internal suspend fun EngineBrowser.resumeOf(id: String, count: Int): List<MediaItem> = withContext(Dispatchers.IO) {
+    val account = on(id)
+    val scope = scopeOf(id)
+    val entries = account.resume(count)
+    requireOwner(id, scope, account)
+    entries.map { withLocalPlay(scope, it) }
+}
 
 internal suspend fun EngineBrowser.latestOf(id: String, library: String?, count: Int): List<MediaItem> = on(id).latest(library, count)
 

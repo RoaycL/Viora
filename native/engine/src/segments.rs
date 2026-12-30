@@ -6,6 +6,8 @@
 //! under one deadline (6 s by default); playback never waits for it.
 //! Results are cached in the Store: seven days, or one hour when nothing
 //! was found, and nothing is cached while any source failed.
+pub mod session;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -201,6 +203,7 @@ const CACHE_LIMIT: i64 = 256;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lookup {
     pub query: rules::Query,
+    episode_id: Option<String>,
     pub tmdb_id: Option<i64>,
     pub imdb_id: Option<String>,
 }
@@ -214,6 +217,7 @@ impl Lookup {
             _ => return None,
         };
         Some(Self {
+            episode_id: (item.kind == ItemKind::Episode).then(|| item.id.clone()),
             query: rules::Query {
                 kind,
                 season: item.season_number,
@@ -298,17 +302,12 @@ where
     for p in &online {
         endpoint(&p.base_url, "", &[])?; // a bad address is the caller's mistake
     }
-    let key = cache_key(config, lookup, account, source_id);
-    if let Some((fetched, candidates)) = cache_read(store, &key)? {
-        if let Some(segments) =
-            rules::cached_segments(now_ms().saturating_sub(fetched), &candidates, duration)
-        {
-            return Ok(SegmentResult {
-                segments: segments.into_iter().map(skip_segment).collect(),
-                failures: Vec::new(),
-                from_cache: true,
-            });
-        }
+    if let Some(segments) = cached(store, config, lookup, account, source_id)? {
+        return Ok(SegmentResult {
+            segments,
+            from_cache: true,
+            ..empty
+        });
     }
 
     let timeout = match config.timeout_ms {
@@ -404,6 +403,7 @@ where
         .collect();
     let (_, winners) = rules::select_candidates(&ids, &slices, duration);
     if failures.is_empty() {
+        let key = cache_key(config, lookup, account, source_id);
         if let Err(e) = cache_write(store, &key, winners.iter().map(|(candidate, _)| *candidate)) {
             crate::log::emit(
                 crate::log::Level::Warn,
@@ -823,10 +823,16 @@ fn cache_key(config: &SegmentConfig, lookup: &Lookup, account: &str, source_id: 
         "chapters": config.chapter_names,
     });
     let q = &lookup.query;
+    // The episode's own server ID is known before opening. Series database
+    // IDs require a network lookup, so never depend on them for a cache hit.
     let identity = json!([
         lookup.is_movie(),
-        lookup.tmdb_id,
-        lookup.imdb_id,
+        if lookup.is_movie() {
+            lookup.tmdb_id
+        } else {
+            None
+        },
+        lookup.episode_id.as_ref().or(lookup.imdb_id.as_ref()),
         q.season,
         q.episode,
         account,
@@ -836,6 +842,24 @@ fn cache_key(config: &SegmentConfig, lookup: &Lookup, account: &str, source_id: 
         q.duration_ms / 10_000,
     ]);
     hash(&format!("{signature}:{identity}"))
+}
+
+pub(crate) fn cached(
+    store: &Store,
+    config: &SegmentConfig,
+    lookup: &Lookup,
+    account: &str,
+    source_id: &str,
+) -> Result<Option<Vec<SkipSegment>>, Error> {
+    let key = cache_key(config, lookup, account, source_id);
+    Ok(cache_read(store, &key)?.and_then(|(fetched, candidates)| {
+        rules::cached_segments(
+            now_ms().saturating_sub(fetched),
+            &candidates,
+            lookup.query.duration_ms,
+        )
+        .map(|segments| segments.into_iter().map(skip_segment).collect())
+    }))
 }
 
 fn kind_key(kind: SegmentKind) -> &'static str {

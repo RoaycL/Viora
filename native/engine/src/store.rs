@@ -98,6 +98,10 @@ const SCHEMA: &[&str] = &[
      ALTER TABLE play_history ADD COLUMN resume_ms INTEGER",
     // 10: skip absent external IDs and scan only search keys, newest first.
     crate::index::SEARCH_INDEXES,
+    // 11: distinguish completed plays from rewinds to zero, and index original titles.
+    "ALTER TABLE play_history ADD COLUMN played INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE index_items ADD COLUMN original_norm TEXT;
+     CREATE INDEX index_items_original ON index_items(original_norm) WHERE original_norm IS NOT NULL;",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -322,6 +326,23 @@ impl Store {
             let version = Self::schema_version(&tx)?;
             for step in &SCHEMA[version..] {
                 tx.execute_batch(step).map_err(storage)?;
+            }
+            if version < 11 {
+                let mut titles = tx.prepare("SELECT rowid, json_extract(json,'$.original_title') FROM index_items
+                    WHERE json_valid(json) AND json_extract(json,'$.original_title') IS NOT NULL ORDER BY rowid").map_err(storage)?;
+                let mut write = tx
+                    .prepare("UPDATE index_items SET original_norm=?1 WHERE rowid=?2")
+                    .map_err(storage)?;
+                let mut rows = titles.query([]).map_err(storage)?;
+                while let Some(row) = rows.next().map_err(storage)? {
+                    let norm =
+                        crate::title::normalize_title(&row.get::<_, String>(1).map_err(storage)?);
+                    if !norm.is_empty() {
+                        write
+                            .execute(params![norm, row.get::<_, i64>(0).map_err(storage)?])
+                            .map_err(storage)?;
+                    }
+                }
             }
             tx.pragma_update(None, "user_version", SCHEMA.len() as i64)
                 .map_err(storage)?;

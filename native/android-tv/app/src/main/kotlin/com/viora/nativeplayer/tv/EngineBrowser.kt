@@ -141,6 +141,7 @@ internal class EngineBrowser(
         val transcoded: Boolean = false,
         val item: MediaItem? = null,
         val downloadId: String? = null,
+        val restored: ServerAccount? = null,
     ) {
         val offline get() = downloadId != null
     }
@@ -794,7 +795,7 @@ internal class EngineBrowser(
         downloads(dir).setSpeedLimit(limit)
     }
 
-    /** A finished download as a local playback (no server reports). */
+    /** Only the transport changes. Keep the server, item and source for progress and extras. */
     fun offline(entry: DownloadEntry): Playback = Playback(
         title = caption(entry.item) + " · 已下载",
         url = java.io.File(entry.path).toURI().toString(),
@@ -809,6 +810,32 @@ internal class EngineBrowser(
         downloadId = entry.id,
     )
 
+    // A cold player can restore saved credentials locally without a network probe.
+    // This private handle belongs to the viewing, never to the browser's login map.
+    internal suspend fun restoreForPlayback(what: Playback): ServerAccount? {
+        if (!what.offline || accountOf(what.serverId) != null) return null
+        val record = store.server(what.serverId) ?: return null
+        val (user, token) = savedSession(record.id) ?: return null
+        if (scopeOf(record) != what.accountScope) return null
+        val account = quietly { ServerAccount(record.kind, saved(record).address, record.username, identityFor(record)) } ?: return null
+        try {
+            account.restore(user, token)
+            return account
+        } catch (failure: Exception) {
+            account.close()
+            if (failure is CancellationException) throw failure
+            return null
+        }
+    }
+
+    internal fun playbackAccount(what: Playback): ServerAccount? {
+        val account = accountOf(what.serverId)
+        if (!what.offline) requireOwner(what.serverId, what.accountScope, account)
+        else if (what.item == null || !allowsDownload(what.serverId, what.accountScope, what.item))
+            throw FormException("此下载不属于当前账号，或已被家长模式隐藏")
+        return account ?: what.restored
+    }
+
     internal fun resumePosition(o: PlayerSource): Long =
         store.resumeAcross(listOf(ResumeCopy(o.accountScope, o.item.id, o.item.userData, true, o.resumeRuntimeMs)))
 
@@ -821,8 +848,16 @@ internal class EngineBrowser(
         })
 
     /** Opens one version for playback. Every server's file starts where [startMs] says, else at its own place. */
-    suspend fun playback(chosen: PlayerSource, startMs: Long? = null): Playback {
+    suspend fun playback(chosen: PlayerSource, startMs: Long? = null, prepared: Playback? = null, downloadId: String? = null): Playback {
         require(startMs == null || startMs >= 0) { "startMs must be non-negative or null to resume" }
+        val local = localCopy(chosen.serverId, chosen.item.id, chosen.accountScope, chosen.source.id)
+        if (downloadId != null && local?.id != downloadId) throw FormException("此下载已删除或账号已切换，请刷新")
+        if (local != null) return offline(local).let { it.copy(startMs = startMs ?: it.startMs) }
+        if (prepared != null && !prepared.offline && prepared.serverId == chosen.serverId && prepared.accountScope == chosen.accountScope &&
+            prepared.source.itemId == chosen.item.id && prepared.source.id == chosen.source.id) {
+            requireOwner(chosen.serverId, chosen.accountScope)
+            return prepared.copy(startMs = startMs ?: prepared.startMs)
+        }
         val account = on(chosen.serverId)
         requireOwner(chosen.serverId, chosen.accountScope, account)
         // Asked again: the server ties its reports to this play session.
@@ -856,8 +891,12 @@ internal class EngineBrowser(
      */
     suspend fun segments(playback: Playback, durationMs: Long, config: SegmentConfig = settings.segmentConfig()): List<SkipSegment> {
         val item = playback.item ?: return emptyList()
-        if (playback.offline) return emptyList()
-        val result = on(playback.serverId).segments(store, item, playback.source.id, durationMs, config)
+        val account = playbackAccount(playback) ?: return emptyList()
+        if (playback.offline) {
+            val cached = account.cachedSegments(store, item, playback.source.id, durationMs, config)
+            if (cached.isNotEmpty()) return cached
+        }
+        val result = account.segments(store, item, playback.source.id, durationMs, config)
         for (failure in result.failures) Log.i("VioraEngine", "segments: ${failure.provider} ${failure.kind}")
         return result.segments
     }
@@ -910,9 +949,8 @@ internal class EngineBrowser(
 
     /** Only a player that is ready to show the title owns a run. Preloading never claims one. */
     internal fun openPlayback(playback: Playback): PlaybackRun {
-        val account = if (playback.offline) null else accountOf(playback.serverId).also {
-            requireOwner(playback.serverId, playback.accountScope, it)
-        }
+        // Recheck the account and kids mode after the player has prepared the file.
+        val account = playbackAccount(playback)
         return account?.retainForCall().use { held ->
             store.openPlayback(playback.serverId, playback.accountScope, held, playback.source,
                 playback.playSessionId, playback.downloadId)
