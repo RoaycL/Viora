@@ -3,19 +3,67 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
-  playback:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  windows-player:
+    runs-on: windows-2025
+    timeout-minutes: 17
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - name: Check built-in comment delivery with the application configuration
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.405'
+      - name: Build final Windows engine with the application's built-in provider
+        shell: pwsh
         env:
           VIORA_DANDANPLAY_APP_ID: ${{ secrets.DANDANPLAY_APP_ID }}
           VIORA_DANDANPLAY_APP_SECRET: ${{ secrets.DANDANPLAY_APP_SECRET }}
-          CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
           rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.1 test --locked --manifest-path native/engine/Cargo.toml --lib danmaku::live_selected_episode -- --nocapture
+          cargo +1.100.1 build --locked --release --manifest-path native/engine/Cargo.toml
+      - uses: actions/download-artifact@v4
+        with:
+          name: viora-windows-engine-trial
+          run-id: 52783121515
+          github-token: ${{ github.token }}
+          path: trial
+      - name: Verify final engine with the unchanged Windows client and C# bindings
+        shell: pwsh
+        run: |
+          Copy-Item -Force native/engine/target/release/viora_engine.dll trial/viora_engine.dll
+          $app = Start-Process "$PWD/trial/Viora.Native.Windows.exe" -PassThru
+          Start-Sleep -Seconds 12
+          if ($app.HasExited) { throw "App exited early" }
+          $app.Refresh()
+          Write-Output "App running: $($app.MainWindowTitle)"
+          Stop-Process -Id $app.Id -Force
+          dotnet new globaljson --sdk-version 10.0.405 --roll-forward latestPatch
+          dotnet new console -o Check
+          @'
+          using System.Reflection;
+          using System.Text.RegularExpressions;
+          var app = Assembly.LoadFrom(Path.GetFullPath("trial/Viora.Native.Windows.dll"));
+          Type Api(string name) => app.GetType("uniffi.viora_engine." + name, throwOnError:true)!;
+          object Call(string name, params object?[] args) => Api("VioraEngineMethods").GetMethod(name)!.Invoke(null, args)!;
+          object Make(string type, params object?[] args) => Activator.CreateInstance(Api(type), args)!;
+          if (!(bool)Call("DanmakuBuiltinAvailable")) throw new Exception("No built-in provider");
+          var cfg = Make("DanmakuConfig", Array.Empty<string>(), true, Enum.Parse(Api("DanmakuConvert"), "None"), Enum.Parse(Api("DanmakuColorMode"), "All"), "", "", 1000);
+          async Task<int> Load(string title, bool movie)
+          {
+              var target = Make("DanmakuTarget", title, "demo", movie ? null : (int?)1, movie ? null : (int?)1, movie);
+              var task = (Task)Call("DanmakuRematch", cfg, target);
+              try { await task.WaitAsync(TimeSpan.FromSeconds(95)); }
+              catch(Exception e) { throw new Exception($"Auto match error: {e.GetBaseException().GetType().Name}"); }
+              var result = task.GetType().GetProperty("Result")!.GetValue(task);
+              return result is null ? 0 : ((Array)result.GetType().GetProperty("Comments")!.GetValue(result)!).Length;
+          }
+          int series = await Load("葬送的芙莉莲", false);
+          Console.WriteLine($"Series S01E01 comments={series}");
+          if (series <= 0 || series > 1000) throw new Exception("Unexpected comment count");
+          int film = await Load("Dracula", true);
+          Console.WriteLine($"Movie comments={film}");
+          '@ | Set-Content -Encoding utf8 Check/Program.cs
+          $env:PATH = "$PWD/trial;$env:PATH"
+          dotnet run --project Check

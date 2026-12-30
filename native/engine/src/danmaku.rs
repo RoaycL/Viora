@@ -281,13 +281,14 @@ fn comment_redirect(origin: &Url, location: &str) -> Option<Url> {
     {
         return None;
     }
-    let next = origin.join(location).ok()?;
-    let host = next.domain()?; eprintln!("Delivery protocol={} host={}", next.scheme(), host);
+    let next = Url::parse(location).ok()?;
+    let host = next.domain()?;
     if next.scheme() != "https"
         || next.port().is_some()
         || !next.username().is_empty()
         || next.password().is_some()
-        || !(host.ends_with(".dandanplay.net") || host.ends_with(".dandanplay.com"))
+        || !host.ends_with(".dandanplay.net")
+        || &next == origin
     {
         return None;
     }
@@ -310,8 +311,7 @@ async fn fetch(
         if body.is_some() { "POST" } else { "GET" },
         endpoint.split('?').next().unwrap_or(endpoint)
     );
-    let comment =
-        body.is_none() && server == BUILTIN_SERVER && endpoint.starts_with("/api/v2/comment/");
+    let comment = body.is_none() && server == BUILTIN_SERVER;
     let mut req = match body {
         Some(b) => HTTP.post(url.clone()).json(&b),
         None => HTTP.get(url.clone()),
@@ -327,24 +327,22 @@ async fn fetch(
     }
     let started = Instant::now();
     let host = url.host_str().unwrap_or_default().to_owned();
-    let mut result = req.send().await;
-    if comment {
-        if let Ok(reply) = &result {
-            if reply.status() == reqwest::StatusCode::FOUND {
-                let next = reply
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|location| comment_redirect(&url, location))
-                    .ok_or_else(|| Error::InvalidResponse(format!("{what}: 弹幕加速地址无效")))?;
-                result = HTTP
-                    .get(next)
-                    .header("Accept", "application/json")
-                    .send()
-                    .await;
-            }
+    let result = match req.send().await {
+        Ok(reply) if comment && reply.status() == reqwest::StatusCode::FOUND => {
+            let next = reply
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| comment_redirect(&url, location))
+                .ok_or_else(|| Error::InvalidResponse(format!("{what}: 弹幕加速地址无效")))?;
+            drop(reply);
+            HTTP.get(next)
+                .header("Accept", "application/json")
+                .send()
+                .await
         }
-    }
+        other => other,
+    };
     let ms = started.elapsed().as_millis();
     let mut response = match result {
         Ok(r) => r,
@@ -631,8 +629,8 @@ async fn match_server(
     target: &DanmakuTarget,
     blocked: &[String],
 ) -> Result<Option<Candidate>, Error> {
-    // The built-in API rejects a synthetic file name without a file hash
-    // and size. Use the title/season/episode lookup below for media metadata.
+    // The built-in API rejects our metadata-only fileNameOnly request.
+    // Use the title/season/episode lookup below for that source.
     if is_builtin(server) {
         return Ok(None);
     }
@@ -887,7 +885,8 @@ async fn resolve(
 struct Attempts {
     downloaded: HashSet<(String, i64)>,
     empty: Option<DanmakuTrack>,
-    failure: Option<Error>,
+    lookup_failure: Option<Error>,
+    download_failure: Option<Error>,
 }
 
 impl Attempts {
@@ -897,15 +896,19 @@ impl Attempts {
         config: &DanmakuConfig,
         candidate: Result<Option<Candidate>, Error>,
     ) -> Option<DanmakuTrack> {
-        let result = match candidate {
+        let (stage, failure, result) = match candidate {
             Ok(None) => return None,
             Ok(Some(c)) => {
                 if !self.downloaded.insert((c.server.clone(), c.episode_id)) {
                     return None;
                 }
-                load_track(config, c).await
+                (
+                    "download",
+                    &mut self.download_failure,
+                    load_track(config, c).await,
+                )
             }
-            Err(e) => Err(e),
+            Err(e) => ("lookup", &mut self.lookup_failure, Err(e)),
         };
         match result {
             Ok((track, true)) => return Some(track),
@@ -916,11 +919,11 @@ impl Attempts {
                 emit(
                     Level::Warn,
                     &format!(
-                        "operation=danmaku stage=candidate outcome=failed errorCode={}",
+                        "operation=danmaku stage={stage} outcome=failed errorCode={}",
                         e.code()
                     ),
                 );
-                self.failure.get_or_insert(e);
+                failure.get_or_insert(e);
             }
         }
         None
@@ -992,7 +995,7 @@ async fn resolve_sources(
                 let hits = match result {
                     Ok(hits) => hits,
                     Err(e) => {
-                        attempts.failure.get_or_insert(e);
+                        attempts.lookup_failure.get_or_insert(e);
                         continue;
                     }
                 };
@@ -1011,7 +1014,11 @@ async fn resolve_sources(
             }
         }
     }
-    match (attempts.empty, attempts.failure) {
+    // Prefer an actual download failure over a previous lookup error.
+    match (
+        attempts.empty,
+        attempts.download_failure.or(attempts.lookup_failure),
+    ) {
         (Some(track), _) => Ok(Some(track)),
         (None, Some(e)) => Err(e),
         (None, None) => Ok(None),
@@ -1654,7 +1661,7 @@ pub fn pick_anime(
     movie: bool,
 ) -> Option<DanmakuAnime> {
     for a in ranked {
-        if head(&a.title) == query {
+        if head(&a.title) == query && (movie || season.is_none_or(|s| s == 1)) {
             return Some(a.clone());
         }
         if movie {
@@ -1775,6 +1782,7 @@ mod tests {
                 .title,
             "斗罗大陆2绝世唐门"
         );
+        assert!(pick_anime(&[anime("斗罗大陆(2018)", "")], "斗罗大陆", Some(2), false).is_none());
         let first = rank_animes(found, "斗罗大陆", Some(1), false, &blocked);
         assert_eq!(
             pick_anime(&first, "斗罗大陆", Some(1), false)
@@ -1896,6 +1904,32 @@ mod tests {
     }
 
     #[test]
+    fn comment_delivery_uses_only_the_official_https_handoff() {
+        let origin = url_of(BUILTIN_SERVER, "/api/v2/comment/123").unwrap();
+        let cdn = "https://cas2.dandanplay.net/episode/123?format=json";
+        assert_eq!(comment_redirect(&origin, cdn).unwrap().as_str(), cdn);
+        for bad in [
+            "",
+            "http://cas2.dandanplay.net/episode",
+            "https://cas2.dandanplay.net.example.org/episode",
+            "https://user@cas2.dandanplay.net/episode",
+            "https://cas2.dandanplay.net:8443/episode",
+            origin.as_str(),
+        ] {
+            assert!(comment_redirect(&origin, bad).is_none());
+        }
+        for path in [
+            "/api/v2/match",
+            "/api/v2/comment/1/app",
+            "/api/v2/search/anime",
+        ] {
+            assert!(comment_redirect(&url_of(BUILTIN_SERVER, path).unwrap(), cdn).is_none());
+        }
+        let custom = url_of("https://example.org", "/api/v2/comment/123").unwrap();
+        assert!(comment_redirect(&custom, cdn).is_none());
+    }
+
+    #[test]
     fn servers_and_signature() {
         assert_eq!(
             danmaku_normalize_server(" danmu.example.com/tok/ ".into()),
@@ -1940,24 +1974,5 @@ mod tests {
             ..t
         };
         assert_eq!(file_name(&m), "作品");
-    }
-}
-
-#[tokio::test]
-async fn live_selected_episode() {
-    let config = DanmakuConfig {
-        servers: vec![], use_builtin:true, convert:DanmakuConvert::None, color_mode:DanmakuColorMode::All,
-        block_words:String::new(), search_block_words:String::new(), max_count:1000
-    };
-    let target = DanmakuTarget {title:"葬送的芙莉莲".into(), key:"demo".into(), season:Some(1), episode:Some(1), movie:false};
-    assert!(danmaku_builtin_available());
-    let result = danmaku_rematch(config,target).await;
-    match result {
-        Ok(Some(t)) => {
-            println!("Automatic match returned {} comments", t.comments.len());
-            assert!(!t.comments.is_empty());
-        }
-        Ok(None) => panic!("missing episode"),
-        Err(e) => panic!("download failed: {}", e.code()),
     }
 }

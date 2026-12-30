@@ -677,3 +677,34 @@ fn concurrent_picks_for_different_seasons_survive_and_bad_history_is_preserved()
     ));
     assert_eq!(store.setting(key.into()).unwrap().as_deref(), Some("["));
 }
+
+#[tokio::test]
+async fn a_failed_name_match_does_not_mask_a_later_comment_error() {
+    let (base, _) = serve(Box::new(|r| {
+        if r.target.ends_with("/match") {
+            return (
+                200,
+                json!({"success":false,"errorMessage":"invalid match input"}).to_string(),
+            );
+        }
+        if r.target.contains("/search/anime?") {
+            return (
+                200,
+                json!({"animes":[{"animeId":1,"animeTitle":"天外"}]}).to_string(),
+            );
+        }
+        if r.target.ends_with("/bangumi/1") {
+            return (
+                200,
+                json!({"bangumi":{"episodes":[{"episodeId":1,"episodeNumber":2}]}}).to_string(),
+            );
+        }
+        (503, "{}".into())
+    }));
+    let mut cfg = config(&base);
+    cfg.use_builtin = false;
+    let target = danmaku_target("srv".into(), episode("天外", 1, 2));
+    assert!(
+        matches!(danmaku_rematch(cfg, target).await, Err(Error::ServerError(e)) if e.contains("comment/1") && e.contains("503"))
+    );
+}
