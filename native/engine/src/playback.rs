@@ -552,7 +552,10 @@ impl PlaybackRun {
         if kind != ReportKind::Progress {
             Store::trim_history(&tx).map_err(storage)?;
         }
-        let changed = kind == ReportKind::Stopped
+        // A local file updated its exact version above. Only streaming stops
+        // propagate the item bookmark to all of its downloaded versions.
+        let changed = self.download.is_none()
+            && kind == ReportKind::Stopped
             && crate::downloads::save_progress(
                 &tx,
                 &self.server,

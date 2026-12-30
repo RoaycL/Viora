@@ -448,6 +448,74 @@ async fn simultaneous_adds_claim_one_file_and_send_one_request() {
 }
 
 #[tokio::test]
+async fn signed_in_download_queues_measured_completion_and_keeps_history_after_ack() {
+    use viora_engine::ffi::ServerAccount;
+    use viora_engine::models::{ReportKind, ServerKind};
+    use viora_engine::store::account_scope;
+
+    let dir = temp_dir("signed-in");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = format!("{dir}/store.sqlite");
+    let store = Store::open(path.clone()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let owner = account_scope(
+        "srv".into(),
+        ServerKind::Jellyfin,
+        "me".into(),
+        Some("u".into()),
+    );
+    let account = ServerAccount::new(
+        ServerKind::Jellyfin,
+        "http://127.0.0.1:1".into(),
+        "me".into(),
+        common::identity(),
+    )
+    .unwrap();
+    account.restore("u".into(), "token".into()).await.unwrap();
+    let id = format!("{owner}/movie/m1");
+    let mut src = source("movie");
+    src.runtime_ms = Some(120_000);
+    db.execute(
+        "INSERT INTO downloads(id,server_id,account,item,source,path,state,received,total,position_ms,played,added_ms)
+         VALUES(?1,'srv',?2,?3,?4,'file','done',8,8,0,0,0)",
+        rusqlite::params![id, owner, serde_json::to_string(&item("movie")).unwrap(), serde_json::to_string(&src).unwrap()],
+    ).unwrap();
+    let run = store
+        .clone()
+        .open_playback(
+            "srv".into(),
+            owner.clone(),
+            Some(account),
+            src,
+            None,
+            Some(id),
+        )
+        .unwrap();
+    assert!(run.record(ReportKind::Start, 0, false, false).unwrap());
+    assert!(run
+        .record(ReportKind::Progress, 45_000, true, false)
+        .unwrap());
+    assert!(run.record_stop(90_000, false, Some(100_000)).unwrap());
+    let pending = store.pending_reports().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].position_ms, 100_000);
+    assert!(pending[0].play_session_id.is_some());
+    // Simulate successful delivery without requiring a listening socket.
+    db.execute("DELETE FROM pending_reports WHERE account=?1", [&owner])
+        .unwrap();
+    let saved = store
+        .local_play(owner, "movie".into(), None)
+        .unwrap()
+        .unwrap();
+    assert!(saved.played);
+    assert_eq!(saved.position_ms, 0);
+    drop(run);
+    drop(db);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn download_lookup_isolates_unrelated_bad_rows_and_slash_delimited_ids() {
     let dir = temp_dir("copies");
     std::fs::create_dir_all(&dir).unwrap();

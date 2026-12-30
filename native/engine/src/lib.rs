@@ -41,9 +41,9 @@ pub mod webdav;
 uniffi::setup_scaffolding!("viora_engine");
 
 pub use error::EngineError;
-pub use legacy_media::SegmentMark;
 /// Short alias used inside the crate and by Rust callers.
 pub use error::EngineError as Error;
+pub use legacy_media::SegmentMark;
 
 /// Identity sent to media servers. `install_id` is the per-install random id
 /// (the stable app's `config.deviceId`); never derived from hardware.
