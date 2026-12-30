@@ -75,6 +75,12 @@ internal static class PlayerRulesTest
         check(PlayerRules.SeasonList([new TmdbSeason(0, "特别篇", 1, null, null), new TmdbSeason(1, "第 1 季", 2, null, null)], all).Select(s => s.Number).SequenceEqual([1, 2, 0]), "seasons from both, specials last");
         check(PlayerRules.Size(3L << 30) == "3.00 GB" && PlayerRules.Bitrate(24_500_000) == "24.5 Mbps" && PlayerRules.Channels(8) == "7.1", "sizes");
 
+        check(PlayerRules.NextPreload(850, 1000, null, false, true) == (true, 0), "warm at 85 percent");
+        check(PlayerRules.NextPreload(640, 1000, 700, false, true) == (true, 0), "warm one minute before long credits");
+        check(PlayerRules.NextPreload(700, 1000, 700, true, true) == (false, 120_000), "refresh in credits without reading bytes again");
+        check(PlayerRules.NextPreload(910, 1000, null, true, true) == (false, 120_000), "refresh with 90 seconds left");
+        check(PlayerRules.NextPreload(960, 1000, null, true, false) == (false, 0), "wait for the next check");
+
         var mark = new ManualMark(null, 90_000, 60_000);
         SkipSegment[] found = [new(SegmentType.Intro, 5_000, 80_000, "server", 1), new(SegmentType.Recap, 0, 5_000, "server", 1)];
         var merged = mark.Over(found, 1_000_000);
@@ -85,12 +91,17 @@ internal static class PlayerRulesTest
             "a corrupt manual intro cannot seek before the start of the file");
 
         var modes = new SkipModes(SkipMode.Auto, SkipMode.Button, SkipMode.Auto, true);
-        SkipAction? At(long ms, MediaItem item, bool next = true) => PlayerRules.Skip(merged, ms, 1_000_000, item, next, modes, _ => false);
+        SkipAction? At(long ms, MediaItem item, bool next = true, SkipSegment[]? segments = null)
+        {
+            using var session = modes.Session(item);
+            session.SetSegments(segments ?? merged.ToArray());
+            return session.Poll(ms, 1_000_000, true, 0, next).Action;
+        }
         check(At(6_000, all[2]) is { Automatic: true } && At(6_000, all[3]) is { Automatic: false }, "the first episode's intro is only offered");
         check(At(950_000, all[2]) is { NextEpisode: true } && At(950_000, all[2], next: false) is { NextEpisode: false }, "credits lead on when there is a next episode");
         check(At(500_000, all[2]) is null, "nothing to skip in the middle");
         SkipSegment[] early = [new(SegmentType.Credits, 900_000, 950_000, "server", 1)];
-        check(PlayerRules.Skip(early, 910_000, 1_000_000, all[2], true, modes, _ => false) is { NextEpisode: false }, "a scene after the credits is not lost");
+        check(At(910_000, all[2], segments: early) is { NextEpisode: false }, "a scene after the credits is not lost");
     }
 
     public static void Preferences(EngineTrialSession session, Action<bool, string> check)

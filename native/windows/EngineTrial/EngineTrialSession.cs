@@ -508,6 +508,25 @@ internal sealed partial class EngineTrialSession : IDisposable
     public static bool WindowsShowsSubtitle(string? codec) =>
         codec?.ToLowerInvariant() is "srt" or "subrip" or "vtt" or "webvtt" or "ttml";
 
+    // Local only. A slow store must not delay opening the file.
+    public async Task<SkipSegment?> StartupIntro(string server, MediaItem item, MediaSource source)
+    {
+        var length = source.RuntimeMs is > 0 ? source.RuntimeMs : item.RuntimeMs;
+        if (length is not > 0 || item.Kind is not (ItemKind.Movie or ItemKind.Episode)) return null;
+        var modes = Player.Skips;
+        if (modes.Intro != SkipMode.Auto || AccountOf(server) is not { } account) return null;
+        return await Task.Run(async () =>
+        {
+            var mark = Mark(server, item);
+            SkipSegment[] cached = [];
+            try { cached = await account.CachedSegments(_store, item, source.Id, length.Value, Settings.SegmentLookup()); }
+            catch (EngineException) { /* Manual marks still apply. */ }
+            using var session = modes.Session(item);
+            session.SetSegments(mark.Over(cached, length.Value).ToArray());
+            return session.AutoIntro();
+        }).WaitAsync(TimeSpan.FromMilliseconds(500));
+    }
+
     /// <summary>Intro / recap / credits / preview for what is playing (server markers, intro databases, chapter names).</summary>
     public async Task<SkipSegment[]> Segments(TrialPlayback playback, long durationMs)
     {
@@ -1050,13 +1069,15 @@ internal sealed partial class EngineTrialSession : IDisposable
     public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
 
     /// <summary>Bind the picker and all subsequent requests to the selected server and sign-in.</summary>
-    public async Task<PlaybackSession> Versions(ServerItem selected, bool allowSide = false)
+    public async Task<PlaybackSession> Versions(ServerItem selected, bool allowSide = false, bool nextEpisode = false)
     {
         if (!allowSide && selected.ServerId != ServerId) throw new FormException("请先切换到影片所在的服务器");
         // A signed-in side can already serve results while the primary is offline.
         var account = await CardAccount(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var origin = _account;
-        var info = await account.PlaybackInfo(selected.Item.Id, true);
+        var cached = nextEpisode && Options.Preload ? NextRequest(account, selected.Item.Id) : null;
+        if (nextEpisode) _nextInfo = null;
+        var info = await (cached ?? account.PlaybackInfo(selected.Item.Id, true));
         if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
         var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin);
         CheckCurrent(session);

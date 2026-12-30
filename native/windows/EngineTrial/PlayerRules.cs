@@ -13,10 +13,17 @@ namespace Viora.WinUI.EngineTrial;
 internal enum SkipMode { Auto, Button, Off }
 
 /// <summary>What the player does about 片头 / 前情 / 片尾 (settings → 片头片尾).</summary>
-internal sealed record SkipModes(SkipMode Intro, SkipMode Recap, SkipMode Credits, bool FirstEpisodeException);
-
-/// <summary>A segment the position is inside: skip to its end or on to the next episode, by itself or with a button.</summary>
-internal sealed record SkipAction(SkipSegment Segment, bool NextEpisode, bool Automatic);
+internal sealed record SkipModes(SkipMode Intro, SkipMode Recap, SkipMode Credits, bool FirstEpisodeException)
+{
+    public SegmentSession Session(MediaItem? item)
+    {
+        static SegmentMode Mode(SkipMode mode) => mode switch
+        {
+            SkipMode.Auto => SegmentMode.Auto, SkipMode.Button => SegmentMode.Button, _ => SegmentMode.Off,
+        };
+        return new SegmentSession(item, Mode(Intro), Mode(Recap), Mode(Credits), FirstEpisodeException);
+    }
+}
 
 internal static class PlayerRules
 {
@@ -334,28 +341,13 @@ internal static class PlayerRules
 
     public static string SubtitleLift(int position) => Math.Clamp(100 - position, 0, 60) is > 0 and var lift ? $"上移 {lift}%" : "默认";
 
-    /// <summary>
-    /// The segment the position is in that still asks for something. The first episode's 片头 is
-    /// never skipped by itself (unless that exception is off); credits lead to the next episode
-    /// only when they run to the end of the file, so a scene after them is not lost.
-    /// </summary>
-    public static SkipAction? Skip(IReadOnlyList<SkipSegment> segments, long atMs, long durationMs, MediaItem item, bool hasNext,
-        SkipModes modes, Func<SkipSegment, bool> handled)
+    // Read bytes once. Near the end, keep playback info valid through handoff plus 30 seconds.
+    public static (bool Warm, long NeedMs) NextPreload(double position, double duration, double? credits, bool warmed, bool checkDue)
     {
-        foreach (var s in segments)
-        {
-            if (atMs < s.StartMs || atMs >= s.EndMs || handled(s)) continue;
-            var mode = s.Kind switch
-            {
-                SegmentType.Intro => modes.Intro, SegmentType.Recap => modes.Recap, SegmentType.Credits => modes.Credits, _ => SkipMode.Off,
-            };
-            if (mode == SkipMode.Off) continue;
-            if (s.Kind == SegmentType.Intro && mode == SkipMode.Auto && modes.FirstEpisodeException &&
-                item is { Kind: ItemKind.Episode, SeasonNumber: 1, EpisodeNumber: 1 }) mode = SkipMode.Button;
-            var next = s.Kind == SegmentType.Credits && hasNext && s.EndMs >= durationMs - 1000;
-            return new SkipAction(s, next, mode == SkipMode.Auto);
-        }
-        return null;
+        var warm = !warmed && (position >= duration * 0.85 || position >= credits - 60);
+        var remaining = duration - position;
+        var check = checkDue && (remaining <= 90 || position >= credits);
+        return (warm, check ? (long)(Math.Clamp(remaining, 0, 90) * 1000) + 30_000 : 0);
     }
 
     public static string SegmentName(SegmentType kind) => kind switch

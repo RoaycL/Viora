@@ -8,6 +8,8 @@ import kotlin.math.roundToLong
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
 import uniffi.viora_engine.MediaSource
+import uniffi.viora_engine.SegmentMode
+import uniffi.viora_engine.SegmentSession
 import uniffi.viora_engine.SegmentType
 import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.ServerKind
@@ -48,10 +50,10 @@ internal enum class SourceOrder(val label: String) { QUALITY("画质优先"), SP
 internal enum class SkipMode(val id: String, val label: String) { AUTO("auto", "自动跳过"), BUTTON("button", "显示按钮"), OFF("off", "关闭") }
 
 /** What the player does about 片头 / 前情 / 片尾 (设置 → 片头片尾). */
-internal data class SkipModes(val intro: SkipMode, val recap: SkipMode, val credits: SkipMode, val firstEpisodeException: Boolean)
-
-/** A segment the position is inside: skip to its end or on to the next episode, by itself or with a button. */
-internal data class SkipAction(val segment: SkipSegment, val nextEpisode: Boolean, val automatic: Boolean)
+internal data class SkipModes(val intro: SkipMode, val recap: SkipMode, val credits: SkipMode, val firstEpisodeException: Boolean) {
+    fun session(item: MediaItem?) = SegmentSession(item, SegmentMode.valueOf(intro.name), SegmentMode.valueOf(recap.name),
+        SegmentMode.valueOf(credits.name), firstEpisodeException)
+}
 
 /**
  * The stable app's rules for titles, versions and playback without any UI (lib/features/player,
@@ -308,32 +310,6 @@ internal object PlayerRules {
     fun audioDelay(ms: Long) = if (ms == 0L) "不偏移" else "声音${if (ms > 0) "推后" else "提前"} ${abs(ms)} 毫秒"
 
     fun subtitleLift(position: Int) = (100 - position).coerceIn(0, 60).let { if (it > 0) "上移 $it%" else "默认" }
-
-    /**
-     * The segment the position is in that still asks for something. The first episode's 片头 is never
-     * skipped by itself (unless that exception is off); credits lead to the next episode only when they
-     * run to the end of the file, so a scene after them is not lost.
-     */
-    fun skip(
-        segments: List<SkipSegment>, atMs: Long, durationMs: Long, item: MediaItem, hasNext: Boolean,
-        modes: SkipModes, handled: (SkipSegment) -> Boolean,
-    ): SkipAction? {
-        for (s in segments) {
-            if (atMs < s.startMs || atMs >= s.endMs || handled(s)) continue
-            var mode = when (s.kind) {
-                SegmentType.INTRO -> modes.intro
-                SegmentType.RECAP -> modes.recap
-                SegmentType.CREDITS -> modes.credits
-                else -> SkipMode.OFF
-            }
-            if (mode == SkipMode.OFF) continue
-            val first = item.kind == ItemKind.EPISODE && item.seasonNumber == 1 && item.episodeNumber == 1
-            if (s.kind == SegmentType.INTRO && mode == SkipMode.AUTO && modes.firstEpisodeException && first) mode = SkipMode.BUTTON
-            val next = s.kind == SegmentType.CREDITS && hasNext && s.endMs >= durationMs - 1_000
-            return SkipAction(s, next, mode == SkipMode.AUTO)
-        }
-        return null
-    }
 
     fun segmentName(kind: SegmentType) = when (kind) {
         SegmentType.INTRO -> "片头"

@@ -422,7 +422,7 @@ internal sealed partial class ShellWindow
 
     // Resolution may take seconds. Neither the current login nor its player is
     // touched until the caller explicitly adopts the returned stream.
-    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false)
+    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false)
     {
         if (_exiting) return null;
         if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
@@ -439,7 +439,7 @@ internal sealed partial class ShellWindow
         PlaybackSession? session = null;
         try
         {
-            session = await engine.Versions(selected, allowSide: true);
+            session = await engine.Versions(selected, allowSide: true, nextEpisode: nextEpisode);
             if (Cancelled()) return null;
             HomeQuality(home, selected.ServerId, selected.Item, session.Sources);
             if (ask && sourceId is null && session.Sources.Length > 1 && !Watched)
@@ -514,7 +514,7 @@ internal sealed partial class ShellWindow
             {
                 Sources = sources,
                 PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
-                PrepareEpisode = episode => PrepareStream(new ServerItem(server, episode)),
+                PrepareEpisode = episode => PrepareStream(new ServerItem(server, episode), nextEpisode: true),
                 Picture = episode => EngineImages.File(server, episode, HomePosterWidth),
                 Danmaku = () => engine.Danmaku(playback),
                 Segments = duration => engine.Segments(playback, duration),

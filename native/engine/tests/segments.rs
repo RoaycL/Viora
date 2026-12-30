@@ -114,6 +114,68 @@ fn jellyfin_and_databases(seen: &Seen) -> (u16, String) {
 }
 
 #[tokio::test]
+async fn startup_uses_only_local_episode_data_and_isolates_versions() {
+    use viora_engine::segments::session::{SegmentMode, SegmentSession};
+    use viora_engine::segments::{resolve, Lookup, ServerMarkers, ServerMediaSegment};
+    let store = Store::in_memory().unwrap();
+    let account = account(ServerKind::Jellyfin, "http://127.0.0.1:1").await;
+    let mut cfg = segment_config_defaults();
+    cfg.providers.clear();
+    let mut series = item("show", ItemKind::Series);
+    series.tmdb_id = Some("100".into());
+    let lookup = Lookup::new(&episode(), &series, 40 * MIN).unwrap();
+    let markers = ServerMarkers {
+        media_segments: vec![ServerMediaSegment {
+            kind: "intro".into(),
+            start_ms: 1000,
+            end_ms: MIN,
+        }],
+        chapters: vec![],
+    };
+    resolve(
+        &store,
+        &cfg,
+        &lookup,
+        &account.device_id().await,
+        "src",
+        "test",
+        async { Ok(markers) },
+    )
+    .await
+    .unwrap();
+    let startup = account
+        .cached_segments(
+            store.clone(),
+            episode(),
+            "src".into(),
+            40 * MIN,
+            cfg.clone(),
+        )
+        .await
+        .unwrap();
+    let session = SegmentSession::new(
+        Some(episode()),
+        SegmentMode::Auto,
+        SegmentMode::Off,
+        SegmentMode::Auto,
+        true,
+    );
+    session.set_segments(startup);
+    let intro = session.auto_intro().unwrap();
+    assert_eq!(intro.end_ms, MIN);
+    session.start(MIN, Some(intro));
+    assert_eq!(
+        session.poll(1000, 40 * MIN, true, 0, None).seek_ms,
+        Some(MIN)
+    );
+    assert!(account
+        .cached_segments(store, episode(), "other".into(), 40 * MIN, cfg)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn episode_uses_server_first_then_databases_then_caches() {
     let (base, log) = serve(Box::new(jellyfin_and_databases));
     let store = Store::in_memory().unwrap();
@@ -188,7 +250,7 @@ async fn episode_uses_server_first_then_databases_then_caches() {
     assert!(again.from_cache);
     assert_eq!(again.segments.len(), 3);
     assert_eq!(again.segments[1], r.segments[1]);
-    // Only the series lookup runs again (it names the cache entry).
+    // Only the regular resolver looks up the series again.
     assert_eq!(log.lock().unwrap().len(), count + 1);
 
     // Another key is another setup: no reuse.

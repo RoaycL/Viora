@@ -317,6 +317,29 @@ impl SkipAction {
     }
 }
 
+#[derive(Clone, Debug)]
+enum Landing {
+    Start {
+        target_ms: i64,
+        intro: Option<Segment>,
+    },
+    Skip(SkipAction),
+}
+
+#[derive(Clone, Debug)]
+struct PendingSeek {
+    landing: Landing,
+    attempts: u8,
+    retry_at: i64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PlaybackStep {
+    Wait,
+    Seek(i64),
+    Offer(SkipAction),
+}
+
 /// Engine-independent decisions, called on each position event. Create one
 /// per episode/source so handled state cannot leak into the next file.
 #[derive(Clone, Debug)]
@@ -327,6 +350,7 @@ pub struct SkipController {
     segments: Vec<Segment>,
     handled: HashSet<(SegmentKind, i64, i64)>,
     manual_retry: HashSet<(SegmentKind, i64, i64)>,
+    pending: Option<PendingSeek>,
 }
 
 impl SkipController {
@@ -338,6 +362,7 @@ impl SkipController {
             segments: Vec::new(),
             handled: HashSet::new(),
             manual_retry: HashSet::new(),
+            pending: None,
         }
     }
 
@@ -419,6 +444,102 @@ impl SkipController {
 
     pub fn mark_handled(&mut self, action: &SkipAction) {
         self.handled.insert(action.segment.key());
+    }
+
+    /// Call on every decoder open. The startup intro is already handled, even
+    /// if the user later seeks back into it. Only a missed start reopens it.
+    pub fn start(&mut self, target_ms: i64, intro: Option<Segment>) {
+        if let Some(s) = &intro {
+            self.handled.insert(s.key());
+        }
+        self.pending = (target_ms > 3 * SECOND).then_some(PendingSeek {
+            landing: Landing::Start { target_ms, intro },
+            attempts: 0,
+            retry_at: 0,
+        });
+    }
+
+    pub fn manual_seek(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn activate(&mut self, action: SkipAction, now_ms: i64) {
+        self.mark_handled(&action);
+        self.pending = (action.kind == ActionKind::Seek).then_some(PendingSeek {
+            landing: Landing::Skip(action),
+            attempts: 1,
+            retry_at: now_ms.saturating_add(1500),
+        });
+    }
+
+    /// A rejected segment command goes directly to the manual fallback.
+    /// Start corrections remain bounded by their own retry budget.
+    pub fn seek_failed(&mut self) {
+        if let Some(PendingSeek {
+            landing: Landing::Skip(action),
+            ..
+        }) = &self.pending
+        {
+            let action = action.clone();
+            self.pending = None;
+            self.retry(&action);
+        }
+    }
+
+    /// Only feed actual decoder positions and monotonic time. None means the
+    /// episode list is still loading, not that this is the last episode.
+    pub fn poll(
+        &mut self,
+        position_ms: i64,
+        duration_ms: i64,
+        playing: bool,
+        now_ms: i64,
+        has_next: Option<bool>,
+    ) -> PlaybackStep {
+        use PlaybackStep::*;
+        if duration_ms <= 0 {
+            return Wait;
+        }
+        if let Some(pending) = &mut self.pending {
+            match &pending.landing {
+                Landing::Start { target_ms, intro } if position_ms < target_ms - 3 * SECOND => {
+                    if !playing || position_ms < SECOND || now_ms < pending.retry_at {
+                        return Wait;
+                    }
+                    if pending.attempts < 2 {
+                        pending.attempts += 1;
+                        pending.retry_at = now_ms.saturating_add(2 * SECOND);
+                        return Seek(*target_ms);
+                    }
+                    if let Some(s) = intro.clone() {
+                        self.unmark_handled(&s);
+                    }
+                }
+                Landing::Skip(action)
+                    if action.segment.contains(position_ms)
+                        && position_ms < action.target_ms() - SECOND =>
+                {
+                    if now_ms < pending.retry_at {
+                        return Wait;
+                    }
+                    if pending.attempts < 4 {
+                        pending.attempts += 1;
+                        pending.retry_at = now_ms.saturating_add(1500);
+                        return Seek(action.target_ms());
+                    }
+                    self.seek_failed();
+                }
+                _ => {}
+            }
+            self.pending = None;
+        }
+        self.query.duration_ms = duration_ms;
+        self.has_next_episode = has_next.unwrap_or(false);
+        match self.at(position_ms) {
+            Some(a) if a.segment.kind == SegmentKind::Credits && has_next.is_none() => Wait,
+            Some(a) => Offer(a),
+            None => Wait,
+        }
     }
 
     /// The skip did not actually take effect: decide again with the original mode.
@@ -969,6 +1090,75 @@ mod tests {
             vec![seg(SegmentKind::Preview, 0, 30, "p")],
         );
         assert!(preview.at(5_000).is_none());
+    }
+
+    #[test]
+    fn start_checks_only_real_playback_and_reopens_a_missed_intro() {
+        use PlaybackStep::*;
+        let s = seg(SegmentKind::Intro, 1, 60, "manual");
+        let mut c = controller(SkipSettings::default(), EPISODE, false, vec![s.clone()]);
+        let tick = |c: &mut SkipController, pos, playing, now| {
+            c.poll(pos, EPISODE.duration_ms, playing, now, Some(false))
+        };
+        c.start(600_000, None);
+        assert_eq!(tick(&mut c, 999, true, 0), Wait);
+        assert_eq!(tick(&mut c, 1000, false, 1), Wait);
+        assert_eq!(tick(&mut c, 1000, true, 2), Seek(600_000));
+        assert_eq!(tick(&mut c, 597_000, true, 3), Wait);
+        assert!(matches!(tick(&mut c, 2000, true, 3000), Offer(_)));
+        c.start(600_000, None);
+        c.manual_seek();
+        assert!(matches!(tick(&mut c, 2000, true, 4000), Offer(_)));
+        c.start(s.end_ms, Some(s));
+        assert_eq!(tick(&mut c, 1000, true, 0), Seek(60_000));
+        assert_eq!(tick(&mut c, 2000, true, 1999), Wait);
+        assert_eq!(tick(&mut c, 3000, true, 2000), Seek(60_000));
+        assert_eq!(tick(&mut c, 4000, true, 3999), Wait);
+        assert!(matches!(tick(&mut c, 5000, true, 4000), Offer(a) if a.automatic));
+    }
+
+    #[test]
+    fn skip_retries_four_times_including_first_and_rejection_never_loops() {
+        use PlaybackStep::*;
+        let mut c = controller(SkipSettings::default(), EPISODE, false, vec![intro()]);
+        let tick = |c: &mut SkipController, now| {
+            c.poll(20_000, EPISODE.duration_ms, true, now, Some(false))
+        };
+        c.activate(c.at(20_000).unwrap(), 0);
+        for now in [1500, 3000, 4500] {
+            assert_eq!(tick(&mut c, now - 1), Wait);
+            assert_eq!(tick(&mut c, now), Seek(70_000));
+        }
+        assert_eq!(tick(&mut c, 5999), Wait);
+        let Offer(button) = tick(&mut c, 6000) else {
+            panic!()
+        };
+        assert!(!button.automatic);
+        c.activate(button, 6001);
+        c.seek_failed();
+        assert!(matches!(tick(&mut c, 6002), Offer(a) if !a.automatic));
+        c.activate(c.at(20_000).unwrap(), 6003);
+        assert_eq!(c.poll(69_000, EPISODE.duration_ms, true, 6004, None), Wait);
+        assert_eq!(tick(&mut c, 9000), Wait);
+    }
+
+    #[test]
+    fn credits_wait_for_neighbours_but_intro_does_not() {
+        use PlaybackStep::*;
+        let mut c = controller(
+            SkipSettings::default(),
+            EPISODE,
+            false,
+            vec![intro(), credits()],
+        );
+        assert!(matches!(c.poll(20_000, 3_000_000, true, 0, None), Offer(_)));
+        assert_eq!(c.poll(2_940_000, 3_000_000, true, 0, None), Wait);
+        assert!(
+            matches!(c.poll(2_940_000, 3_000_000, true, 1, Some(true)), Offer(a) if a.kind == ActionKind::NextEpisode)
+        );
+        assert!(
+            matches!(c.poll(2_940_000, 3_000_000, true, 2, Some(false)), Offer(a) if a.kind == ActionKind::Seek)
+        );
     }
 
     #[test]

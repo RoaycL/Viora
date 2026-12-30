@@ -166,7 +166,10 @@ class PlayerRulesTest {
         val credits = SkipSegment(SegmentType.CREDITS, 1_000_000, 1_200_000, "server", 1.0)
         val modes = SkipModes(SkipMode.AUTO, SkipMode.BUTTON, SkipMode.AUTO, firstEpisodeException = true)
         fun at(ms: Long, episode: Int, next: Boolean = true, length: Long = 1_200_000) =
-            PlayerRules.skip(listOf(intro, credits), ms, length, item(ItemKind.EPISODE, 1, episode), next, modes) { false }
+            modes.session(item(ItemKind.EPISODE, 1, episode)).use {
+                it.setSegments(listOf(intro, credits))
+                it.poll(ms, length, true, 0, next).action
+            }
         assertEquals(true, at(20_000, 2)?.automatic)
         assertEquals("the first 片头 only gets a button", false, at(20_000, 1)?.automatic)
         assertNull(at(95_000, 2))
@@ -177,6 +180,24 @@ class PlayerRulesTest {
         val merged = ManualMark(introEndMs = 45_000).over(listOf(intro, credits), 1_200_000)
         assertEquals(listOf(0L to 45_000L, 1_000_000L to 1_200_000L), merged.map { it.startMs to it.endMs })
         assertEquals(0L, ManualMark(Long.MIN_VALUE, 45_000).segments(120_000).single().startMs)
+        val episode = item(ItemKind.EPISODE, 1, 2)
+        modes.session(episode).use {
+            it.setSegments(merged)
+            val startup = it.autoIntro()
+            assertEquals(45_000L, startup?.endMs)
+            it.start(45_000, startup)
+            assertNull(it.poll(1000, 1_200_000, true, 0, null).action)
+            assertNull(it.poll(1_100_000, 1_200_000, true, 1, null).action)
+            assertNull(it.poll(10_000, 1_200_000, true, 2, true).action)
+        }
+        modes.session(episode).use {
+            it.setSegments(merged)
+            val action = it.poll(10_000, 1_200_000, true, 3, true).action!!
+            assertEquals(true, action.automatic)
+            it.activate(action, 3)
+            it.seekFailed()
+            assertEquals(false, it.poll(10_000, 1_200_000, true, 4, true).action?.automatic)
+        }
     }
 
     @Test

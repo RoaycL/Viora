@@ -5,6 +5,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -24,6 +25,33 @@ internal sealed partial class EngineTrialSession
         MaxResponseDrainSize = 0, // Never read more of a 200 reply just to reuse its connection.
     }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly ConcurrentDictionary<string, DateTime> _warmed = new();
+
+    // Only the next episode can consume this response. In particular, a
+    // retry of the current file must always ask for new playback information.
+    private sealed record NextInfo(ServerAccount Owner, string Item, long At, Task<PlaybackInfo> Request);
+    private NextInfo? _nextInfo;
+
+    private Task<PlaybackInfo>? NextRequest(ServerAccount account, string item, long needMs = 0)
+    {
+        if (_nextInfo is not { } info || !ReferenceEquals(account, info.Owner) || info.Item != item) return null;
+        if (!info.Request.IsCompleted) return info.Request;
+        return info.Request.IsCompletedSuccessfully && info.Request.Result.Sources.Length > 0 &&
+            Environment.TickCount64 - info.At < 180_000 - needMs ? info.Request : null;
+    }
+
+    public async Task<PlayerSource[]> NextSources(string server, MediaItem episode, long needMs)
+    {
+        if (!Options.Preload || AccountOf(server) is not { } account) return [];
+        var request = NextRequest(account, episode.Id, needMs);
+        if (request is null)
+        {
+            request = account.PlaybackInfo(episode.Id, true);
+            _nextInfo = new NextInfo(account, episode.Id, Environment.TickCount64, request);
+        }
+        var info = await request;
+        if (!ReferenceEquals(account, AccountOf(server))) return [];
+        return info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), episode, s)).ToArray();
+    }
 
     /// <summary>Reads a little of <paramref name="o"/>, at most once in five minutes. Fails silently: playing then just starts as usual.</summary>
     public async Task Preload(PlayerSource o, long atMs, CancellationToken cancel = default)
