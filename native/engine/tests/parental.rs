@@ -21,6 +21,16 @@ fn emby_item(id: &str, kind: &str, rating: Option<&str>) -> serde_json::Value {
 async fn kids_mode_filters_lists_episodes_and_index_but_not_the_sync() {
     let (base, _) = serve(Box::new(|s| {
         let path = s.target.split('?').next().unwrap();
+        if common::query(&s.target, "Ids").is_some() {
+            return (
+                200,
+                json!({"Items": [
+                    {"Id":"m1","Type":"Movie","OfficialRating":"PG","MediaSources":[{"Id":"ok"}]},
+                    {"Id":"m2","Type":"Movie","OfficialRating":"R","MediaSources":[{"Id":"blocked"}]},
+                    {"Id":"e1","Type":"Episode","SeriesId":"s1","MediaSources":[{"Id":"inherited"}]}
+                ]}).to_string(),
+            );
+        }
         if path.ends_with("/Items/Resume") {
             return (
                 200,
@@ -68,6 +78,12 @@ async fn kids_mode_filters_lists_episodes_and_index_but_not_the_sync() {
         .map(|i| i.id)
         .collect();
     assert_eq!(kids, vec!["m1", "m3"]);
+    let versions = account
+        .versions_of(vec!["m1".into(), "m2".into(), "e1".into()])
+        .await
+        .unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].id, "ok");
     // Visible resume wins for m1. A blocked resume must not hide the allowed
     // copy of m3 in Recently Played, or leak the blocked copy into history.
     let history = account.watch_history(10).await.unwrap();

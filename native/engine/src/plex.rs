@@ -699,6 +699,32 @@ impl PlexClient {
         ))
     }
 
+    pub(crate) async fn versions_of(
+        &self,
+        ids: &[String],
+    ) -> Result<(Vec<MediaItem>, Vec<MediaSource>), Error> {
+        let keys = ids
+            .iter()
+            .map(|id| encode(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let c = self
+            .container(&format!("/library/metadata/{keys}"), &[])
+            .await?;
+        let mut items = Vec::new();
+        let mut sources = Vec::new();
+        for row in metadata(&c)? {
+            let Some(item) = parse_item(row).filter(|i| ids.contains(&i.id)) else {
+                continue;
+            };
+            if let Some(media) = row["Media"].as_array() {
+                sources.extend(media.iter().filter_map(|m| parse_source(&item.id, m)));
+            }
+            items.push(item);
+        }
+        Ok((items, sources))
+    }
+
     /// Versions come from the item's Media list; the session id is local.
     pub async fn playback_info(
         &self,

@@ -332,6 +332,28 @@ fn playable() -> Value {
 }
 
 #[tokio::test]
+async fn versions_of_reads_metadata_once_and_skips_missing_keys() {
+    let (base, log) = serve(Box::new(|_| container(playable())));
+    let account = ServerAccount::new(ServerKind::Plex, base, "".into(), identity()).unwrap();
+    account
+        .restore("u".into(), "srv-token".into())
+        .await
+        .unwrap();
+    let sources = account
+        .versions_of(vec!["7".into(), "42".into()])
+        .await
+        .unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].item_id, "42");
+    assert_eq!(sources[0].id, "900");
+    assert_eq!(sources[0].streams[0].range, VideoRange::DolbyVision);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].method, "GET");
+    assert_eq!(path(&log[0].target), "/library/metadata/7,42");
+}
+
+#[tokio::test]
 async fn playback_versions_streams_and_urls() {
     let (base, _) = serve(Box::new(|seen| match path(&seen.target) {
         "/library/metadata/42" => container(playable()),

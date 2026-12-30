@@ -448,6 +448,21 @@ async fn next_up_follows_the_last_watched_episode() {
 }
 
 #[tokio::test]
+async fn versions_of_skips_per_item_stream_reads() {
+    let account = ServerAccount::new(
+        ServerKind::Fnos,
+        "https://media.example".into(),
+        "me".into(),
+        identity(),
+    )
+    .unwrap();
+    assert!(matches!(
+        account.versions_of(vec!["a".into()]).await,
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[tokio::test]
 async fn playback_streams_and_reports() {
     let (base, log) = server(|seen| match path(&seen.target) {
         "/v/api/v1/stream/list/m1" => Some(ok(json!({
