@@ -9,6 +9,7 @@ import kotlinx.coroutines.supervisorScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackInfoCacheTest {
@@ -50,8 +51,9 @@ class PlaybackInfoCacheTest {
     fun failedAndEmptyAnswersAreDiscarded() = runBlocking {
         supervisorScope {
             val cache = cache()
-            val failure = IllegalStateException()
-            assertSame(failure, runCatching { cache.sources("s", "a", "1", account) { throw failure } }.exceptionOrNull())
+            // await() may hand back a copy of the exception (coroutine stack-trace recovery), so check its type.
+            val thrown = runCatching { cache.sources("s", "a", "1", account) { throw IllegalStateException("down") } }.exceptionOrNull()
+            assertTrue(thrown is IllegalStateException)
             assertNull(cache.take("s", "a", "1", account))
             assertEquals("", cache.sources("s", "a", "1", account) { "" })
             assertNull(cache.take("s", "a", "1", account))
