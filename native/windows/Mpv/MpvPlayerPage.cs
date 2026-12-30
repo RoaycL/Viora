@@ -825,7 +825,8 @@ internal sealed partial class MpvPlayerPage : Grid
             // This server's own versions are known without the others.
             catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"other versions: {e.GetType().Name}"); }
             if (_closed || _switching || !ReferenceEquals(_stream, stream)) return;
-            var next = _engine.Ranked([.. context.Sources, .. more], context.ServerId).FirstOrDefault(o =>
+            var listed = context.Listed?.Invoke(context.VersionKey)?.Known ?? [];
+            var next = _engine.Ranked([.. context.Sources, .. listed, .. more].DistinctBy(o => o.VersionKey).ToList(), context.ServerId).FirstOrDefault(o =>
                 !_tried.Contains(o.VersionKey) && VioraEngineMethods.CompatibleResume(at, Runtime(context), o.RuntimeMs));
             if (next is null) { Fail(message); return; }
             _tried.Add(next.VersionKey);
