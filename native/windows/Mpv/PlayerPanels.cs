@@ -282,59 +282,80 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         if (groups.Length > 1) ChangeGroup(groups[Math.Clamp(Array.IndexOf(groups, _group) + way, 0, groups.Length - 1)]);
     }
 
+    // The stable app's card: picture badges and a tick, size and bitrate, then the server's mark and name.
     private (FrameworkElement, Action<bool>, Action) Card(PlayerSource option, bool current)
     {
+        const uint dim = 0xB3FFFFFF;
         var s = option.Source;
-        var video = PlayerRules.Video(s);
         var resolution = PlayerRules.Resolution(s);
-        var range = video is null ? "" : PlayerRules.Range(s);
+        var range = PlayerRules.Video(s) is null ? "" : PlayerRules.Range(s);
         var restart = !current && !VioraEngineMethods.CompatibleResume(_position, _runtime, option.RuntimeMs);
-        var state = PlayerUi.Text(18, bold: true, color: current ? 0xFFA3F3D1 : PlayerUi.Warn);
-        state.Text = current ? "当前播放" : restart ? "无法续播 · 从头播放" : "";
-        var server = PlayerUi.Text(23, bold: true);
-        server.Text = string.IsNullOrWhiteSpace(option.ServerName) ? option.Kind.ToString() : option.ServerName;
-        var top = new Grid { ColumnSpacing = 12 };
+
+        var top = new Grid { ColumnSpacing = 10, Height = 30 };
         top.ColumnDefinitions.Add(new ColumnDefinition());
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        top.Children.Add(server);
-        Grid.SetColumn(state, 1);
-        top.Children.Add(state);
-
-        var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var badges = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
         if (resolution != "未知") badges.Children.Add(PlayerUi.Badge(resolution, 0xFFFFFFFF));
         if (range.Length > 0) badges.Children.Add(PlayerUi.RangeBadge(range));
-        if (video is { Width: > 0, Height: > 0 })
-        {
-            var pixels = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
-            pixels.Text = $"{video.Width} × {video.Height}";
-            badges.Children.Add(pixels);
-        }
+        top.Children.Add(badges);
+        // Only this panel knows the lengths differ: the stable app said so after the switch.
+        var warning = PlayerUi.Text(17, color: PlayerUi.Warn);
+        warning.Text = restart ? "从头播放" : "";
+        warning.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(warning, 1);
+        top.Children.Add(warning);
+        var tick = PlayerIcons.Create(current ? PlayerIcons.CheckCircle : PlayerIcons.RadioButtonUnchecked, 26,
+            PlayerUi.Brush(current ? 0xFF7BE07Bu : 0x66FFFFFFu));
+        tick.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(tick, 2);
+        top.Children.Add(tick);
 
-        var facts = PlayerUi.Text(20, color: 0xE6FFFFFF, tabular: true);
-        facts.Text = string.Join("   ·   ", new[]
+        TextBlock Dim(string text)
         {
-            s.Bitrate is > 0 and var rate ? PlayerRules.Bitrate(rate) : "",
-            s.Size is > 0 and var size ? PlayerRules.Size(size) : "",
-            option.RuntimeMs is > 0 and var ms ? PlayerRules.Clock(ms / 1000d) : "",
-        }.Where(t => t.Length > 0));
-        var specs = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
-        specs.Text = string.Join(" · ", new[] { s.Container.Split(',')[0].ToUpperInvariant(), PlayerRules.Specs(s) }
-            .Where(t => t.Length > 0));
-        var content = new StackPanel { Spacing = 7, Children = { top } };
-        if (badges.Children.Count > 0) content.Children.Add(badges);
-        if (facts.Text.Length > 0) content.Children.Add(facts);
-        if (specs.Text.Length > 0) content.Children.Add(specs);
+            var t = PlayerUi.Text(20, color: dim, tabular: true);
+            (t.Text, t.VerticalAlignment) = (text, VerticalAlignment.Center);
+            return t;
+        }
+        var size = s.Size is > 0 and var bytes ? (bytes / 1073741824d).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + " GB" : "—";
+        var rate = s.Bitrate is > 0 and var bps ? (bps / 1e6).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) + " Mbps" : "—";
+        var storage = PlayerIcons.Create(PlayerIcons.SdStorageOutlined, 20, PlayerUi.Brush(dim));
+        var speed = PlayerIcons.Create(PlayerIcons.Speed, 20, PlayerUi.Brush(dim));
+        speed.Margin = new Thickness(14, 0, 0, 0);
+        var facts = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Children = { storage, Dim(size), speed, Dim(rate) } };
+
+        var name = PlayerUi.Text(20, color: 0xFFFFFFFF);
+        name.Text = string.IsNullOrWhiteSpace(option.ServerName) ? option.Kind.ToString() : option.ServerName;
+        name.TextTrimming = TextTrimming.CharacterEllipsis;
+        name.VerticalAlignment = VerticalAlignment.Center;
+        var server = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 10, 0, 0) };
+        server.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        server.ColumnDefinitions.Add(new ColumnDefinition());
+        server.Children.Add(new Grid { Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center, Children = { ShellWindow.KindLogo(option.Kind, 22) } });
+        Grid.SetColumn(name, 1);
+        server.Children.Add(name);
+
+        var content = new Grid();
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        content.RowDefinitions.Add(new RowDefinition());
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        content.Children.Add(top);
+        Grid.SetRow(facts, 2);
+        content.Children.Add(facts);
+        Grid.SetRow(server, 3);
+        content.Children.Add(server);
         var card = new Border
         {
-            Child = content, Padding = new Thickness(18, 14, 18, 14), CornerRadius = new CornerRadius(16),
-            BorderThickness = new Thickness(2), Margin = new Thickness(0, 0, 8, 0),
+            Child = content, Height = 160, Padding = new Thickness(24, 20, 20, 18), CornerRadius = new CornerRadius(16),
+            BorderThickness = new Thickness(1.5), Margin = new Thickness(0, 0, 8, 0),
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card,
-            $"{server.Text} {resolution} {range} {facts.Text} {specs.Text} {state.Text}");
+            $"{resolution} {range} {name.Text} {size} {rate}{(current ? "，正在播放" : restart ? "，从头播放" : "")}");
         void Paint(bool on)
         {
-            card.BorderBrush = PlayerUi.Brush(on ? 0xE6FFFFFFu : current ? 0x80A3F3D1u : 0x14FFFFFFu);
-            card.Background = PlayerUi.Brush(current ? 0x3335A982u : on ? 0x2BFFFFFFu : 0x0FFFFFFFu);
+            card.BorderBrush = PlayerUi.Brush(on ? 0xE6FFFFFFu : current ? 0x99FFFFFFu : 0x1AFFFFFFu);
+            card.Background = PlayerUi.Brush(on ? 0x40FFFFFFu : 0x26FFFFFFu);
         }
         return (card, Paint, () => _pick(option));
     }

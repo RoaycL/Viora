@@ -38,6 +38,8 @@ internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string 
 {
     public string VersionKey => PlayerSource.KeyFor(ServerId, Item, Source);
     public IReadOnlyList<PlayerSource> Sources { get; init; } = [];
+    /// <summary>What the open detail page lists for this version (every server): null when no page lists it.</summary>
+    public Func<string, (IReadOnlyList<PlayerSource> Known, Task<IReadOnlyList<PlayerSource>>? All)?>? Listed { get; init; }
     /// <summary>Resolve the target without changing playback or the active server.</summary>
     public required Func<PlayerSource, Task<ServerStream?>> PrepareSource { get; init; }
     public required Func<uniffi.viora_engine.MediaItem, Task<ServerStream?>> PrepareEpisode { get; init; }

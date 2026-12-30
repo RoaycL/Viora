@@ -622,9 +622,18 @@ internal sealed partial class MpvPlayerPage
     {
         if (_panel is PlayerSourcesPanel) { ClosePanel(); return; }
         if (_context is not { } context || _stream is not { } stream || _switching) return;
-        // Asked once per title: other servers may need signing in and an index update.
-        if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Item);
-        OpenPanel(new PlayerSourcesPanel(context.VersionKey, context.Sources, _elsewhere, RecoveryPosition(stream), Runtime(context), ClosePanel, option =>
+        IReadOnlyList<PlayerSource> known = context.Sources;
+        Task<IReadOnlyList<PlayerSource>>? more;
+        // Opened from a detail page: it has already asked every server, so show what it lists.
+        if (context.Listed?.Invoke(context.VersionKey) is { } listed)
+            (known, more) = ([.. listed.Known, .. context.Sources], listed.All);
+        else
+        {
+            // Asked once per title: other servers may need signing in and an index update.
+            if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Item);
+            more = _elsewhere;
+        }
+        OpenPanel(new PlayerSourcesPanel(context.VersionKey, known, more, RecoveryPosition(stream), Runtime(context), ClosePanel, option =>
         {
             ClosePanel();
             if (!ReferenceEquals(_context, context) || _switching ||

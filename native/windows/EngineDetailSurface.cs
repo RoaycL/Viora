@@ -395,11 +395,11 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             cards.Children.Add(Card("视频",
                 ("标题", v.Title), ("分辨率", v.Width is { } w ? $"{w} × {(v.Height is { } h ? $"{h}" : "?")}" : null), ("色彩范围", PlayerRules.Range(s)),
                 ("文件大小", s.Size is { } bytes ? PlayerRules.Size(bytes) : null), ("码率", s.Bitrate is { } rate ? PlayerRules.Bitrate(rate) : null),
-                ("帧率", v.FrameRate is { } f ? PlayerRules.Fps(f) : null), ("编码", v.Codec?.ToUpperInvariant()), ("深度", v.BitDepth is { } d ? $"{d} bit" : null)));
+                ("帧率", v.FrameRate is > 0 and var f ? PlayerRules.Fps(f) : null), ("编码", v.Codec?.ToUpperInvariant()), ("深度", v.BitDepth is > 0 and var d ? $"{d} bit" : null)));
         if (a is not null)
             cards.Children.Add(Card(audio.Count > 1 ? $"音频 · 共 {audio.Count} 条" : "音频",
                 ("标题", a.Title), ("语言", PlayerRules.Language(a.Language)), ("编码", a.Codec?.ToUpperInvariant()),
-                ("声道数", a.Channels is { } c ? $"{c}" : null), ("声道布局", a.Channels is { } n ? PlayerRules.Channels(n) : null)));
+                ("声道数", a.Channels is > 0 and var c ? $"{c}" : null), ("声道布局", a.Channels is > 0 and var n ? PlayerRules.Channels(n) : null)));
         if (subtitles.Count > 0)
             cards.Children.Add(Card($"字幕 · 共 {subtitles.Count} 条", subtitles.Take(10)
                 .Select(x => (x.IsExternal ? "外挂" : "内封", (string?)(x.Title ?? string.Join(" · ", new[] { PlayerRules.Language(x.Language), x.Codec?.ToUpperInvariant() ?? "" }.Where(t => t.Length > 0)))))

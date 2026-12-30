@@ -26,6 +26,14 @@ internal sealed partial class ShellWindow
 
     private EngineDetail? TopDetail => _layers.LastOrDefault()?.Detail;
 
+    /// <summary>The versions an open detail page lists for this one, the top page first.</summary>
+    private (IReadOnlyList<PlayerSource> Known, Task<IReadOnlyList<PlayerSource>>? All)? ListedSources(string versionKey)
+    {
+        for (var i = _layers.Count - 1; i >= 0; i--)
+            if (_layers[i].Detail?.SourcesFor(versionKey) is { } listed) return listed;
+        return null;
+    }
+
     private void PushLayer(FrameworkElement view, EngineDetail? detail = null)
     {
         _homeWarm?.Cancel();
@@ -174,6 +182,7 @@ internal sealed partial class ShellWindow
         public void Close()
         {
             _open = false;
+            Listed();
             _warming?.Cancel();
             View.DetachLogo();
             _logo?.Dispose();
@@ -414,6 +423,9 @@ internal sealed partial class ShellWindow
             var target = _series ? $"S{place.Season}E{place.Episode}" : "";
             if (target != _target)
             {
+                // A wait for the old episode's versions must not get the new one's.
+                _listed?.TrySetCanceled();
+                _listed = null;
                 (_target, _chosen) = (target, null);
                 _options.Clear();
                 _asked.Clear();
@@ -468,6 +480,32 @@ internal sealed partial class ShellWindow
         }
 
         private IReadOnlyList<PlayerSource> Options => Engine.Ranked(_options, _home?.ServerId);
+
+        // Completed once every server has answered for the episode or title on the page.
+        private TaskCompletionSource<IReadOnlyList<PlayerSource>>? _listed;
+
+        /// <summary>
+        /// The versions this page lists, for the player's 片源 panel: those known now, and every one
+        /// once all servers have answered. Null when the page lists another title or episode.
+        /// </summary>
+        public (IReadOnlyList<PlayerSource> Known, Task<IReadOnlyList<PlayerSource>>? All)? SourcesFor(string versionKey)
+        {
+            if (!_open) return null;
+            var options = Options;
+            if (!options.Any(o => o.VersionKey == versionKey)) return null;
+            if (!Loading) return (options, null);
+            _listed ??= new TaskCompletionSource<IReadOnlyList<PlayerSource>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return (options, _listed.Task);
+        }
+
+        private void Listed()
+        {
+            if (_listed is not { } listed) return;
+            if (!_open) listed.TrySetCanceled();
+            else if (!Loading) listed.TrySetResult(Options);
+            else return;
+            _listed = null;
+        }
 
         private PlayerSource? Chosen(IReadOnlyList<PlayerSource> options) => options.FirstOrDefault(o => o.VersionKey == _chosen) ?? options.FirstOrDefault();
 
@@ -739,6 +777,7 @@ internal sealed partial class ShellWindow
 
         private void ShowSources(IReadOnlyList<PlayerSource> options)
         {
+            Listed();
             if (!_open) return;
             var empty = options.Count == 0 && !Loading ? EmptyMessage() : null;
             var chosen = Chosen(options);

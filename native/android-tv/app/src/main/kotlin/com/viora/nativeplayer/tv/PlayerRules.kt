@@ -286,8 +286,9 @@ internal object PlayerRules {
     fun specs(source: MediaSource): String {
         val v = video(source)
         val audio = source.streams.filter { it.kind == StreamKind.AUDIO }.let { all -> all.firstOrNull { it.isDefault } ?: all.firstOrNull() }
-        return join(" · ", v?.codec?.uppercase(Locale.ROOT), v?.bitDepth?.let { "${it}bit" }, v?.frameRate?.let(::fps),
-            audio?.let { join(" ", it.codec?.uppercase(Locale.ROOT), it.channels?.let(::channels)) })
+        // Servers that could not read the file send 0 for what they don't know.
+        return join(" · ", v?.codec?.uppercase(Locale.ROOT), v?.bitDepth?.takeIf { it > 0 }?.let { "${it}bit" }, v?.frameRate?.takeIf { it > 0 }?.let(::fps),
+            audio?.let { join(" ", it.codec?.uppercase(Locale.ROOT), it.channels?.takeIf { c -> c > 0 }?.let(::channels)) })
     }
 
     fun speed(bytesPerSecond: Double) = if (bytesPerSecond >= 1 shl 20) f("%.1f MB/s", bytesPerSecond / (1 shl 20)) else "${(bytesPerSecond / 1024).roundToInt()} KB/s"

@@ -513,6 +513,7 @@ internal sealed partial class ShellWindow
             Context = new PlayerContext(item, server, source)
             {
                 Sources = sources,
+                Listed = ListedSources,
                 PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
                 PrepareEpisode = episode => PrepareStream(new ServerItem(server, episode), nextEpisode: true),
                 Picture = episode => EngineImages.File(server, episode, HomePosterWidth),
