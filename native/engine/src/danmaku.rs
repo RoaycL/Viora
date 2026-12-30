@@ -270,7 +270,31 @@ impl Reply {
     }
 }
 
-/// One request; `what` names the endpoint (never the server's token path).
+// Only an official comment GET can delegate to the delivery service. Build
+// a new request so no app signature, credentials or referrer follow it.
+fn comment_redirect(origin: &Url, location: &str) -> Option<Url> {
+    if origin.origin().ascii_serialization() != BUILTIN_SERVER
+        || !origin
+            .path()
+            .strip_prefix("/api/v2/comment/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let next = origin.join(location).ok()?;
+    let host = next.domain()?; eprintln!("Delivery protocol={} host={}", next.scheme(), host);
+    if next.scheme() != "https"
+        || next.port().is_some()
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || !(host.ends_with(".dandanplay.net") || host.ends_with(".dandanplay.com"))
+    {
+        return None;
+    }
+    Some(next)
+}
+
+/// `what` names the endpoint (never the server's token path).
 async fn fetch(
     server: &str,
     endpoint: &str,
@@ -286,6 +310,8 @@ async fn fetch(
         if body.is_some() { "POST" } else { "GET" },
         endpoint.split('?').next().unwrap_or(endpoint)
     );
+    let comment =
+        body.is_none() && server == BUILTIN_SERVER && endpoint.starts_with("/api/v2/comment/");
     let mut req = match body {
         Some(b) => HTTP.post(url.clone()).json(&b),
         None => HTTP.get(url.clone()),
@@ -301,7 +327,24 @@ async fn fetch(
     }
     let started = Instant::now();
     let host = url.host_str().unwrap_or_default().to_owned();
-    let result = req.send().await;
+    let mut result = req.send().await;
+    if comment {
+        if let Ok(reply) = &result {
+            if reply.status() == reqwest::StatusCode::FOUND {
+                let next = reply
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|location| comment_redirect(&url, location))
+                    .ok_or_else(|| Error::InvalidResponse(format!("{what}: 弹幕加速地址无效")))?;
+                result = HTTP
+                    .get(next)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await;
+            }
+        }
+    }
     let ms = started.elapsed().as_millis();
     let mut response = match result {
         Ok(r) => r,
@@ -588,10 +631,12 @@ async fn match_server(
     target: &DanmakuTarget,
     blocked: &[String],
 ) -> Result<Option<Candidate>, Error> {
-    let mut body = json!({ "fileName": file_name(target) });
+    // The built-in API rejects a synthetic file name without a file hash
+    // and size. Use the title/season/episode lookup below for media metadata.
     if is_builtin(server) {
-        body["matchMode"] = json!("fileNameOnly");
+        return Ok(None);
     }
+    let body = json!({ "fileName": file_name(target) });
     let j = call(server, "/api/v2/match", &[], Some(body)).await?;
     match j["isMatched"].as_bool() {
         Some(false) => return Ok(None),
@@ -1895,5 +1940,24 @@ mod tests {
             ..t
         };
         assert_eq!(file_name(&m), "作品");
+    }
+}
+
+#[tokio::test]
+async fn live_selected_episode() {
+    let config = DanmakuConfig {
+        servers: vec![], use_builtin:true, convert:DanmakuConvert::None, color_mode:DanmakuColorMode::All,
+        block_words:String::new(), search_block_words:String::new(), max_count:1000
+    };
+    let target = DanmakuTarget {title:"葬送的芙莉莲".into(), key:"demo".into(), season:Some(1), episode:Some(1), movie:false};
+    assert!(danmaku_builtin_available());
+    let result = danmaku_rematch(config,target).await;
+    match result {
+        Ok(Some(t)) => {
+            println!("Automatic match returned {} comments", t.comments.len());
+            assert!(!t.comments.is_empty());
+        }
+        Ok(None) => panic!("missing episode"),
+        Err(e) => panic!("download failed: {}", e.code()),
     }
 }
