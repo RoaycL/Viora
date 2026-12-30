@@ -231,37 +231,64 @@ internal sealed partial class EngineTrialSession
         return tmdb is null ? [] : await tmdb.Season(id, season);
     }
 
-    /// <summary>Match only indexes bound to the current accounts. Keep the browsed copy first.</summary>
-    internal IReadOnlyList<ServerItem> LocalCopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId)
+    internal static TitleProbe DetailProbe(ServerItem? home, bool series, string? tmdbId, string? imdbId, TmdbCard? card)
+    {
+        var item = home?.Item;
+        return new(series ? ItemKind.Series : ItemKind.Movie, card?.Title ?? item?.Name ?? "",
+            card?.OriginalTitle ?? item?.OriginalTitle, card?.Year ?? item?.Year,
+            tmdbId ?? item?.TmdbId, imdbId ?? item?.ImdbId, item?.TvdbId);
+    }
+
+    internal IReadOnlyList<ServerItem> LocalCopiesOf(ServerItem? home, TitleProbe probe)
     {
         var visible = VisibleServers();
         var found = new List<ServerItem>();
         if (home is not null && visible.Any(r => r.Id == home.ServerId)) found.Add(home);
-        if (string.IsNullOrWhiteSpace(tmdbId) && string.IsNullOrWhiteSpace(imdbId)) return found;
         var owners = BoundVisibleIndexes();
         var eligible = visible.Where(r => r.Aggregate && owners.ContainsKey(r.Id) && !Offline(r.Id)).Select(r => r.Id).ToHashSet();
-        foreach (var copy in _store.IndexByTmdb(series ? ItemKind.Series : ItemKind.Movie, tmdbId ?? "", imdbId))
-            if (eligible.Contains(copy.ServerId) &&
-                !found.Any(f => f.ServerId == copy.ServerId && f.Item.Id == copy.Item.Id)) found.Add(copy);
+        foreach (var copy in _store.IndexCopies(probe))
+            if (eligible.Contains(copy.ServerId) && (home is null || copy.ServerId != home.ServerId || copy.Item.Id != home.Item.Id))
+                found.Add(copy);
         return found;
     }
 
     public async Task<IReadOnlyList<ServerItem>> CopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId,
-        Action<IReadOnlyList<ServerItem>>? partial = null)
+        Action<IReadOnlyList<ServerItem>>? partial = null, TmdbCard? card = null)
     {
-        IReadOnlyList<ServerItem> Read() => LocalCopiesOf(home, series, tmdbId, imdbId);
-        if (string.IsNullOrWhiteSpace(tmdbId) && string.IsNullOrWhiteSpace(imdbId)) return Read();
+        var probe = DetailProbe(home, series, tmdbId, imdbId, card);
         var offline = OfflineServers();
-        var ready = Ready(offline);
-        var pending = RefreshIndexes(ready, _primaryId, offline, all: false);
+        var servers = VisibleServers().Where(r => r.Aggregate && !offline.Contains(r.Id)).ToArray();
+        var live = new Dictionary<string, ServerReply>();
+        ServerItem[] Read()
+        {
+            var remote = servers.Where(r => live.TryGetValue(r.Id, out var reply) && Current(reply) &&
+                Record(r.Id) is { Aggregate: true } current && VioraEngineMethods.ParentalServerVisible(current))
+                .SelectMany(r => live[r.Id].Items!.Select(item => new ServerItem(r.Id, item)));
+            return LocalCopiesOf(home, probe).Concat(remote).DistinctBy(c => (c.ServerId, c.Item.Id)).ToArray();
+        }
         var shown = Read();
-        if (shown.Count > 0) partial?.Invoke(shown);
+        if (shown.Length > 0) partial?.Invoke(shown);
+        var ready = Ready(offline);
+        var primary = _primaryId;
+        var pending = new List<Task>(RefreshIndexes(ready, primary, offline, all: false));
+        if (!string.IsNullOrWhiteSpace(probe.Name) || !string.IsNullOrWhiteSpace(probe.OriginalTitle))
+            pending.AddRange(servers.Where(r => r.Id != home?.ServerId)
+                .Select(r => ReadServer(r, a => a.SearchCopies(probe), SideTimeout + TimeSpan.FromSeconds(1), r.Id == primary ? ready : null)));
         await foreach (var task in Task.WhenEach(pending))
         {
-            try { if (!(await task).Changed) continue; }
-            catch (EngineException e)
+            try
             {
-                AppLog.Write($"operation=detailCopies stage=index errorCode={e.GetType().Name}");
+                if (task is Task<ServerReply> reply)
+                {
+                    var result = await reply;
+                    if (!Current(result) || result.Items!.Length == 0) continue;
+                    live[result.Id] = result;
+                }
+                else if (!(await (Task<IndexReply>)task).Changed) continue;
+            }
+            catch (Exception e) when (e is EngineException or InvalidOperationException or TimeoutException)
+            {
+                AppLog.Write($"operation=detailCopies errorCode={e.GetType().Name}");
                 continue;
             }
             if (partial is null || !pending.Any(t => !t.IsCompleted)) continue;

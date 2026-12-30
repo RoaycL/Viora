@@ -102,6 +102,93 @@ pub(crate) const SEARCH_INDEXES: &str = "
         WHERE initials <> norm AND instr(initials, ' ') = 0;
     CREATE INDEX index_items_search ON index_items (added_ms, norm, initials, pinyin);";
 
+/// Detail lookup has looser ID precedence than grouping search results.
+/// Compare names only when neither side has an ID in common to compare.
+#[derive(Clone, uniffi::Record)]
+pub struct TitleProbe {
+    pub kind: ItemKind,
+    pub name: String,
+    pub original_title: Option<String>,
+    pub year: Option<i32>,
+    pub tmdb_id: Option<String>,
+    pub imdb_id: Option<String>,
+    pub tvdb_id: Option<String>,
+}
+
+impl TitleProbe {
+    fn names(&self) -> [String; 2] {
+        [
+            normalize_title(&self.name),
+            normalize_title(self.original_title.as_deref().unwrap_or_default()),
+        ]
+    }
+
+    fn matches(&self, item: &MediaItem, names: &[String; 2]) -> bool {
+        if item.kind != self.kind {
+            return false;
+        }
+        let mut compared = false;
+        for (a, b) in [
+            (&self.tmdb_id, &item.tmdb_id),
+            (&self.imdb_id, &item.imdb_id),
+            (&self.tvdb_id, &item.tvdb_id),
+        ] {
+            if let (Some(a), Some(b)) = (id(a), id(b)) {
+                if a == b {
+                    return true;
+                }
+                compared = true;
+            }
+        }
+        if compared
+            || self
+                .year
+                .zip(item.year)
+                .is_some_and(|(a, b)| a.abs_diff(b) > 1)
+        {
+            return false;
+        }
+        std::iter::once(&item.name)
+            .chain(&item.original_title)
+            .any(|s| {
+                let norm = normalize_title(s);
+                !norm.is_empty() && names.contains(&norm)
+            })
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl ServerAccount {
+    /// One independent timeout per distinct term. Keep the other reply on failure.
+    pub async fn search_copies(&self, probe: TitleProbe) -> Vec<MediaItem> {
+        let name = probe.name.trim();
+        let original = id(&probe.original_title)
+            .filter(|s| *s != name)
+            .unwrap_or_default();
+        let search = |term: &str| {
+            let term = term.to_owned();
+            async move {
+                if term.is_empty() {
+                    return Vec::new();
+                }
+                tokio::time::timeout(std::time::Duration::from_secs(8), self.search(term, 20))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            }
+        };
+        let (first, second) = tokio::join!(search(name), search(original));
+        let names = probe.names();
+        let mut seen = HashSet::new();
+        first
+            .into_iter()
+            .chain(second)
+            .filter(|it| probe.matches(it, &names) && seen.insert(it.id.clone()))
+            .collect()
+    }
+}
+
 /// One copy of a title on one server.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ServerItem {
@@ -264,6 +351,7 @@ struct IndexRow {
     item_id: String,
     kind: ItemKind,
     name: String,
+    original_norm: Option<String>,
     year: Option<i32>,
     tmdb_id: Option<String>,
     imdb_id: Option<String>,
@@ -281,6 +369,9 @@ impl IndexRow {
             item_id: item.id,
             kind: item.kind,
             name: item.name,
+            original_norm: id(&item.original_title)
+                .map(normalize_title)
+                .filter(|s| !s.is_empty()),
             year: item.year,
             tmdb_id: item.tmdb_id,
             imdb_id: item.imdb_id,
@@ -384,7 +475,9 @@ impl Store {
             .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
             .map(|item| {
                 let row = IndexRow::new(item)?;
-                staged_bytes += row.json.len() + std::mem::size_of::<IndexRow>();
+                staged_bytes += row.json.len()
+                    + row.original_norm.as_ref().map_or(0, String::capacity)
+                    + std::mem::size_of::<IndexRow>();
                 if row.json.len() > 16 * 1024 * 1024 || staged_bytes > SNAPSHOT_LIMIT {
                     return Err(catalog_too_large(staged_bytes));
                 }
@@ -408,8 +501,11 @@ impl Store {
             let norm = normalize_title(&row.name);
             let initials = title_initials(&row.name);
             let pinyin = title_pinyin(&row.name);
-            staged_bytes +=
-                row.json.len() + norm.capacity() + initials.capacity() + pinyin.capacity();
+            staged_bytes += row.json.len()
+                + row.original_norm.as_ref().map_or(0, String::capacity)
+                + norm.capacity()
+                + initials.capacity()
+                + pinyin.capacity();
             if staged_bytes > SNAPSHOT_LIMIT {
                 return Err(catalog_too_large(staged_bytes));
             }
@@ -505,10 +601,10 @@ impl Store {
             }
             if !changes.is_empty() {
                 let mut stmt = tx.prepare(
-                "INSERT INTO index_items (server_id,item_id,kind,name,norm,initials,pinyin,year,tmdb,imdb,tvdb,added_ms,json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                "INSERT INTO index_items (server_id,item_id,kind,name,norm,initials,pinyin,year,tmdb,imdb,tvdb,added_ms,json,original_norm)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
                  ON CONFLICT(server_id,item_id) DO UPDATE SET
-                   kind=excluded.kind, name=excluded.name, norm=excluded.norm,
+                   kind=excluded.kind, name=excluded.name, norm=excluded.norm, original_norm=excluded.original_norm,
                    initials=excluded.initials, pinyin=excluded.pinyin, year=excluded.year,
                    tmdb=excluded.tmdb, imdb=excluded.imdb, tvdb=excluded.tvdb,
                    added_ms=excluded.added_ms, json=excluded.json
@@ -536,6 +632,7 @@ impl Store {
                             id(&it.tvdb_id),
                             it.added_ms,
                             it.json.as_ref(),
+                            it.original_norm,
                         ])
                         .map_err(storage)?;
                 }
@@ -771,6 +868,22 @@ impl Store {
             .into_iter()
             .filter(|c| probe.matches(&title(&c.copy.item, &c.norm, "")))
             .map(|c| c.copy)
+            .collect())
+    }
+
+    /// Same matching rule for existing index rows and live results.
+    pub fn index_copies(&self, probe: TitleProbe) -> Result<Vec<ServerItem>, Error> {
+        let names = probe.names();
+        let rows = self.index_query(
+            "SELECT server_id, norm, json FROM index_items WHERE kind = ?1 AND
+                (tmdb = ?2 OR imdb = ?3 OR tvdb = ?4 OR norm IN (?5, ?6) OR original_norm IN (?5, ?6))",
+            &[&kind_key(probe.kind), &id(&probe.tmdb_id), &id(&probe.imdb_id), &id(&probe.tvdb_id),
+              &(!names[0].is_empty()).then_some(&names[0]), &(!names[1].is_empty()).then_some(&names[1])],
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.copy)
+            .filter(|c| probe.matches(&c.item, &names))
             .collect())
     }
 

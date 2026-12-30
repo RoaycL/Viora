@@ -488,7 +488,22 @@ async fn download_lookup_isolates_unrelated_bad_rows_and_slash_delimited_ids() {
         d.find("srv".into(), "movie".into(), "acc".into(), Some(v.into()))
             .unwrap()
     };
-    assert_eq!(find("sd").id, "acc/movie/sd");
+    let entry = find("sd");
+    assert_eq!(entry.id, "acc/movie/sd");
+    let run = store
+        .clone()
+        .open_playback(
+            "srv".into(),
+            "acc".into(),
+            None,
+            entry.source,
+            None,
+            Some(entry.id),
+        )
+        .unwrap();
+    run.record_stop(90_000, false, Some(100_000)).unwrap();
+    assert!(find("sd").played);
+    assert!(!find("hd").played);
     assert_eq!(find("absent").id, "acc/movie/hd");
     assert_eq!(
         d.playable("srv".into(), "movie".into(), "acc".into(), None)

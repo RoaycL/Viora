@@ -2,6 +2,7 @@ package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
 import android.text.InputType
+import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -14,11 +15,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import uniffi.viora_engine.AggregatedTitle
 import uniffi.viora_engine.ItemKind
+import uniffi.viora_engine.MediaLibrary
 import uniffi.viora_engine.ServerItem
 
 /** Keep a failure local to its row so that e.g. a TMDB timeout cannot hide the user's library. */
@@ -179,7 +182,7 @@ private fun MobileActivity.serverLibrary(server: String, name: String) = page(na
         if (libraries.isEmpty()) slot.addView(emptyState(Icon.VIDEO_LIBRARY_OUTLINED, "此账号暂无媒体库"), linear(FILL))
         val form = MobileForm(this, slot)
         for (item in libraries) form.entry(item.name, "", Icon.VIDEO_LIBRARY_OUTLINED) {
-            libraryWall(server, item.id, item.name)
+            libraryWall(server, item)
         }
     }
     load(body, "最近入库") { slot ->
@@ -187,26 +190,54 @@ private fun MobileActivity.serverLibrary(server: String, name: String) = page(na
     }
 }
 
-private fun MobileActivity.libraryWall(server: String, id: String, title: String) {
+private fun MobileActivity.libraryWall(server: String, library: MediaLibrary) {
     var sort = 0
     val labels = arrayOf("最近添加", "名称", "上映时间", "评分")
-    page(title) { body ->
+    page(library.name) { body ->
+        val data = LibraryWallData(browser, server, library) { card(it) }
         load(body, "影片") {
-            val items = browser.itemsOf(server, id)
+            data.load(sort)
             val change = button("按${labels[sort]}排序") {}
             body.addView(change, linear(FILL))
-            fun draw() = work {
-                val sorted = withContext(Dispatchers.Default) { sortLibrary(items, sort) }
-                change.text = "${items.size} 项  ·  按${labels[sort]}排序"
-                showGrid(body, sorted.map { card(ServerItem(server, it)) })
+            var drawing: Job? = null
+            var retry: View? = null
+            lateinit var fetchPage: suspend () -> Unit
+            fun draw(append: Boolean) {
+                change.text = "${data.total} 项  ·  按${labels[sort]}排序"
+                showGrid(body, data.cards, incremental = append, complete = data.next == null) {
+                    if (data.next != null && data.next != 0 && retry == null && drawing?.isActive != true) {
+                        drawing = work { fetchPage() }
+                    }
+                }
             }
-            var drawing = draw()
+            fetchPage = {
+                retry?.let(body::removeView)
+                retry = null
+                try {
+                    val append = data.next != 0
+                    data.load(sort)
+                    draw(append)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    retry = row("影片 · 点按重试", EngineBrowser.describe(failure), Icon.REFRESH, Tv.WARN) {
+                        drawing = work { fetchPage() }
+                    }.also { body.addView(it, linear(FILL)) }
+                }
+            }
+            draw(false)
             change.setOnClickListener {
                 AlertDialog.Builder(this).setTitle("排序").setSingleChoiceItems(labels, sort) { d, i ->
                     d.dismiss()
-                    drawing.cancel()
+                    if (sort == i) return@setSingleChoiceItems
+                    drawing?.cancel()
                     sort = i
-                    drawing = draw()
+                    data.reset()
+                    if (data.paged) {
+                        change.text = "按${labels[sort]}排序"
+                        clearLibraryGrid()
+                    }
+                    drawing = work { fetchPage() }
                 }.show()
             }
         }

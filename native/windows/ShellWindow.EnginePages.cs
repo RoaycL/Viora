@@ -655,12 +655,18 @@ internal sealed partial class ShellWindow
         private StackPanel? _head, _body;
         private Wall? _wall;
         private MediaItem[]? _items;
-        private int _sort;
+        private readonly List<MediaItem> _loaded = [];
+        private readonly HashSet<string> _ids = [];
+        private StackPanel? _retry;
+        private int? _next = 0, _total;
+        private bool _loading, _failed;
+        private int _sort, _generation;
 
         public override void Start()
         {
             _head = Section("head");
             _body = Section("wall", 12);
+            _retry = Section("retry");
             FirstLine = "wall";
             DrawHead();
             _ = Fill();
@@ -672,10 +678,22 @@ internal sealed partial class ShellWindow
             {
                 if (i == _sort) return;
                 _sort = i;
+                if (_items is null)
+                {
+                    _generation++;
+                    _next = 0;
+                    _total = null;
+                    _loading = false;
+                    if (_wall is not null) _wall.NearEnd = null;
+                    _wall = null;
+                    _loaded.Clear();
+                    _ids.Clear();
+                    _ = Fill();
+                }
+                else Show();
                 DrawHead();
-                Show();
             }))).ToList();
-            var (view, _) = Header(library.Name, _items is { } all ? $"{all.Length} 部" : "", 20, 24, chips.Select(c => c.Item2).ToArray());
+            var (view, _) = Header(library.Name, _total is int total ? $"{total} 部" : "", 20, 24, chips.Select(c => c.Item2).ToArray());
             ((StackPanel)view.Children[^1]).Spacing = 12;
             Set(_head!, Placed("head", view, chips, toTop: true));
         }
@@ -691,24 +709,52 @@ internal sealed partial class ShellWindow
 
         private async Task Fill()
         {
-            RemoveRow("wall", _body!);
-            _body!.Children.Add(Waiting(MediaCardShape.Poster, 3));
-            try { _items = await shell.Engine.ItemsOf(server, library.Id); }
+            if (_loading || _next is not int start) return;
+            _loading = true;
+            var generation = _generation;
+            if (_failed) RemoveRow("retry", _retry!);
+            _failed = false;
+            if (start == 0)
+            {
+                RemoveRow("wall", _body!);
+                _body!.Children.Add(Waiting(MediaCardShape.Poster, 3));
+            }
+            uniffi.viora_engine.LibraryPage page;
+            try { page = await shell.Engine.LibraryPageOf(server, library, (LibrarySort)_sort, start); }
             catch (Exception e) when (e is EngineException or InvalidOperationException)
             {
-                if (shell.Showing(this)) Set(_body, Failure("wall", EngineTrialSession.Describe(e), () => _ = Fill()));
+                if (generation != _generation || !shell.Showing(this)) return;
+                _loading = false;
+                _failed = true;
+                var id = start == 0 ? "wall" : "retry";
+                Set(start == 0 ? _body! : _retry!, Failure(id, EngineTrialSession.Describe(e), () => _ = Fill()));
                 return;
             }
-            if (!shell.Showing(this)) return;
-            DrawHead();
-            if (_items.Length == 0)
+            if (generation != _generation || !shell.Showing(this)) return;
+            _next = page.NextStart;
+            _loading = false;
+            if (page.Paged) _loaded.AddRange(page.Items.Where(i => _ids.Add(i.Id)));
+            else _items = page.Items;
+            if (start != 0)
             {
-                _body.Children.Clear();
+                _wall!.Extend(_loaded.Count);
+                return;
+            }
+            _total = page.Paged ? page.Total : page.Items.Length;
+            DrawHead();
+            if (page.Items.Length == 0)
+            {
+                _body!.Children.Clear();
                 _body.Children.Add(Hint(PlayerIcons.VideoLibraryOutlined, "这个媒体库是空的", "服务器扫描到影片以后会显示在这里", 80));
                 return;
             }
-            _wall = NewWall(_body, "wall", MediaCardShape.Poster);
-            Show();
+            _wall = NewWall(_body!, "wall", MediaCardShape.Poster);
+            if (page.Paged)
+            {
+                _wall.NearEnd = () => { if (!_failed && shell.Showing(this)) _ = Fill(); };
+                _wall.Show(_loaded.Count, i => shell.PosterCard(new ServerItem(server, _loaded[i])), i => _loaded[i].Id);
+            }
+            else Show();
             FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
 

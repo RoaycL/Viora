@@ -367,6 +367,41 @@ impl PlexClient {
             .collect())
     }
 
+    pub(crate) async fn library_page(
+        &self,
+        library: &MediaLibrary,
+        sort: crate::library::LibrarySort,
+        start: i32,
+        limit: i32,
+    ) -> Result<(Vec<MediaItem>, i32), Error> {
+        let path = format!("/library/sections/{}/all", encode(&library.id));
+        let query = [
+            ("type", Self::section_kind(library)?.into()),
+            ("sort", sort.plex().into()),
+            ("includeGuids", "1".into()),
+            ("X-Plex-Container-Start", start.to_string()),
+            ("X-Plex-Container-Size", limit.to_string()),
+        ];
+        let c = self.container(&path, &query).await?;
+        if c.get("offset").is_some_and(|v| json_i32(v) != Some(start)) {
+            return Err(invalid("library", "wrong_offset"));
+        }
+        let total = json_i32(&c["totalSize"]).ok_or_else(|| invalid("library", "invalid_total"))?;
+        let items = metadata(&c)?
+            .iter()
+            .map(|row| parse_item(row).ok_or_else(|| invalid("library", "missing_key")))
+            .collect::<Result<_, _>>()?;
+        Ok((items, total))
+    }
+
+    fn section_kind(library: &MediaLibrary) -> Result<&'static str, Error> {
+        match library.collection_type.as_deref() {
+            Some("movies") => Ok("1"),
+            Some("tvshows") => Ok("2"),
+            _ => Err(Error::InvalidResponse("plex: unknown section type".into())),
+        }
+    }
+
     /// Whole section, complete or an error (same paging rules as Emby).
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
         let library = self
@@ -384,11 +419,7 @@ impl PlexClient {
         library: &MediaLibrary,
     ) -> Result<Vec<MediaItem>, Error> {
         let path = format!("/library/sections/{}/all", encode(&library.id));
-        let kind = match library.collection_type.as_deref() {
-            Some("movies") => "1",
-            Some("tvshows") => "2",
-            _ => return Err(Error::InvalidResponse("plex: unknown section type".into())),
-        };
+        let kind = Self::section_kind(library)?;
         let mut staged = Vec::new();
         let mut bytes = 0;
         let mut seen = HashSet::new();

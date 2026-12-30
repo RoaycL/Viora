@@ -925,6 +925,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_closed || !ReferenceEquals(_stream, old) || !ReferenceEquals(_mpv, mpv)) return false;
             var start = skipped?.EndMs ?? candidate.StartMs;
             paused = mpv.Paused;
+            var previousDuration = (long)(_durationS * 1000);
             Report();
             _loaded = _clockReady = false;
             _candidateLoaded = false;
@@ -935,7 +936,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_closed || !ReferenceEquals(_stream, old)) return false;
             candidate.Activate?.Invoke();
             _openingMedia = null;
-            _ = old.Recorder.Stop(at, ended: false);
+            _ = old.Recorder.Stop(at, ended: false, durationMs: previousDuration);
             var active = candidate;
             candidate = null;
             Adopt(active, transcoded: false);
@@ -1643,7 +1644,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _report.Stop();
         if (_stream is not { } stream || stream.Recorder.Closed) return;
         var at = ended && _durationS > 0 ? (long)(_durationS * 1000) : ActualPosition();
-        _ = stream.Recorder.Stop(at, ended);
+        _ = stream.Recorder.Stop(at, ended, (long)(_durationS * 1000));
     }
 
     /// <summary>Leaves the player: the window goes back to how it was, and the page is taken off.</summary>

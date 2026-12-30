@@ -985,6 +985,41 @@ impl EmbyClient {
             .map(drop)
     }
 
+    pub(crate) async fn library_page(
+        &self,
+        library: &MediaLibrary,
+        sort: crate::library::LibrarySort,
+        start: i32,
+        limit: i32,
+    ) -> Result<(Vec<MediaItem>, i32), Error> {
+        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let (field, order) = sort.emby();
+        let mut query = vec![
+            ("ParentId", library.id.clone()),
+            ("Recursive", "true".into()),
+            ("IncludeItemTypes", "Movie,Series".into()),
+            ("EnableTotalRecordCount", "true".into()),
+            ("SortBy", field.into()),
+            ("SortOrder", order.into()),
+            ("StartIndex", start.to_string()),
+            ("Limit", limit.to_string()),
+            ("Fields", self.fields()),
+        ];
+        query.extend(Self::image_query());
+        let page: RawPage<RawItem> = self
+            .call(reqwest::Method::GET, &path, &query, None, true)
+            .await?;
+        let invalid =
+            || Error::InvalidResponse("library: missing page data or wrong offset".into());
+        if page.start_index.is_some_and(|n| n != start) {
+            return Err(invalid());
+        }
+        Ok((
+            parse_items(page.items.ok_or_else(invalid)?)?,
+            page.total_record_count.ok_or_else(invalid)?,
+        ))
+    }
+
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
         self.catalog(vec![("ParentId", library_id.to_owned())])
             .await

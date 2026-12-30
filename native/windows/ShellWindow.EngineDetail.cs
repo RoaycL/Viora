@@ -325,29 +325,22 @@ internal sealed partial class ShellWindow
             }
             try
             {
-                // An episode needs its parent series' IDs. Other cards can use
-                // their existing IDs while metadata and artwork are in flight.
-                if (Ids() is (null, null)) await details;
-                if (!_open) return;
-                var requested = Ids();
                 void Show(IReadOnlyList<ServerItem> copies)
                 {
-                    if (!_open) return;
-                    // A late IMDb ID can link more copies without another sync.
-                    var now = Ids();
-                    if (now != requested) copies = Engine.LocalCopiesOf(Origin(), series, now.Tmdb, now.Imdb);
-                    if (_copies.Select(Key).SequenceEqual(copies.Select(Key))) return;
+                    if (!_open || _copies.Select(Key).SequenceEqual(copies.Select(Key))) return;
                     _copies = [.. copies];
                     foreach (var copy in _copies) if (!_episodes.ContainsKey(Key(copy))) AskEpisodes(copy);
                     ShowBelow();
                 }
-                async Task RefreshCopies() => Show(await Engine.CopiesOf(Origin(), series, requested.Tmdb, requested.Imdb, Show));
-                async Task Supplement()
-                {
-                    await details;
-                    if (_open && Ids() != requested) Show(_copies);
-                }
-                await Task.WhenAll(RefreshCopies(), Supplement());
+                // Publish indexed hits before metadata arrives. Use fresh names
+                // and IDs for the one live search, including TMDB-only cards.
+                TmdbCard? Card() => _home is null ? _tmdb?.Card ?? _card : null;
+                if (!IsEpisode || _parent is not null)
+                    Show(Engine.LocalCopiesOf(Origin(), EngineTrialSession.DetailProbe(Origin(), series, Ids().Tmdb, Ids().Imdb, Card())));
+                await details;
+                if (!_open || IsEpisode && _parent is null) return;
+                var ids = Ids();
+                Show(await Engine.CopiesOf(Origin(), series, ids.Tmdb, ids.Imdb, Show, Card()));
             }
             finally { _copiesKnown = true; }
         }

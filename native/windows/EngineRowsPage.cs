@@ -136,6 +136,15 @@ internal abstract class EngineRowsPage : Grid
             _canvas.Loaded += (_, _) => UpdateVisible();
         }
 
+        public Action? NearEnd { get; set; }
+
+        // Existing cells retain their keys, focus and artwork on append.
+        public void Extend(int count)
+        {
+            _count = count;
+            Resize();
+        }
+
         public void Show(IReadOnlyList<MediaCard> cards) =>
             Show(cards.Count, i => cards[i], i => cards[i].Key);
 
@@ -203,6 +212,7 @@ internal abstract class EngineRowsPage : Grid
                 for (var i = first; i < end; i++) Get(i).Picture?.Show(true);
             }
             finally { _arranging = false; }
+            if (_count > 0 && end >= _count - _columns) NearEnd?.Invoke();
         }
 
         private Cell Get(int index)
