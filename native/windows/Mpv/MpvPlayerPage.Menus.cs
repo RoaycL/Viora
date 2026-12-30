@@ -483,9 +483,9 @@ internal sealed partial class MpvPlayerPage
         }
         p.Stepper("时间偏移", PlayerRules.Shift(_danmaku.ShiftMs / 1000.0, "延后", "提前"), way => Shift(_danmaku.ShiftMs / 1000.0 + way * spec.Fine), () => Shift(0));
         p.Divider();
-        p.Command(PlayerIcons.Search, $"搜索「{target.Title}」并选择", _ => { _menu.CloseAll(); _ = SearchDanmaku(context, target, target.Title); });
-        p.Command(PlayerIcons.Keyboard, "按关键词搜索…", _ => { _menu.CloseAll(); _ = AskDanmakuKeyword(context, target); });
-        p.Command(PlayerIcons.Refresh, "重新自动匹配", _ => { _menu.CloseAll(); _ = LoadDanmaku(context, context.Danmaku, announce: true); }, opens: false);
+        p.Command(PlayerIcons.Search, $"搜索「{target.Title}」并选择", at => { _menu.CloseAll(); _ = SearchDanmaku(context, target, target.Title); });
+        p.Command(PlayerIcons.Keyboard, "按关键词搜索…", at => { _menu.CloseAll(); _ = AskDanmakuKeyword(context, target); });
+        p.Command(PlayerIcons.Refresh, "重新自动匹配", at => { _menu.CloseAll(); _ = LoadDanmaku(context, context.Danmaku, announce: true); }, opens: false);
     }
 
     private async Task AskDanmakuKeyword(PlayerContext context, DanmakuTarget target)
