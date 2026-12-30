@@ -140,6 +140,7 @@ internal sealed partial class MpvPlayerPage
         Action? act = key switch
         {
             VirtualKey.Enter when _countdown is not null => () => { StopCountdown(); PlayNeighbour(1); },
+            VirtualKey.Enter when _retryEpisode is not null && (_skipHost.Visibility == Visibility.Visible || _error.Visibility == Visibility.Visible) => Retry,
             VirtualKey.Enter when _skip is { } skip && SkipShown => () => DoSkip(skip),
             VirtualKey.S when _skip is { } skip => () => DoSkip(skip),
             VirtualKey.Enter or VirtualKey.Space or VirtualKey.K or (VirtualKey)179 => TogglePause,

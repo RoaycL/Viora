@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
 
 namespace Viora.WinUI;
 
@@ -302,21 +303,21 @@ internal sealed partial class ShellWindow
 
         async Task Fill(string server, ServerItem[] batch)
         {
+            // Not answered, or answered after 首页 was left, is not "no quality": the next visit to 首页 asks again.
+            void Release() { foreach (var card in batch) owner.QualityAsked.Remove(KeyOf(card)); }
             try
             {
                 var versions = await Engine.VersionsOf(server, batch.Select(o => o.Item.Id).ToArray());
-                if (versions is null)
+                if (versions is null || !Alive())
                 {
-                    // Not answered is not "no quality": the next visit to 首页 asks again.
-                    foreach (var card in batch) owner.QualityAsked.Remove(KeyOf(card));
+                    Release();
                     return;
                 }
-                if (!Alive()) return;
                 // A detail or playback request may have filled the badge meanwhile.
                 foreach (var card in batch)
                     if (!owner.Quality.ContainsKey(KeyOf(card))) HomeQuality(owner, server, card.Item, versions);
             }
-            catch (Exception e) when (Expected(e)) { }
+            catch (Exception e) when (Expected(e)) { Release(); }
         }
     }
 
@@ -513,7 +514,7 @@ internal sealed partial class ShellWindow
                 var list = new ListView { ItemsSource = session.Sources.Select(SourceCaption).ToList(), SelectedIndex = 0 };
                 try
                 {
-                    var dialog = new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root };
+                    var dialog = PlayerUi.Dress(new ContentDialog { Title = "选择版本", Content = list, PrimaryButtonText = "播放", CloseButtonText = "取消", XamlRoot = root });
                     if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
                 }
                 catch (Exception e) when (e.HResult == unchecked((int)0x80070490))

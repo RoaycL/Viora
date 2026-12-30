@@ -93,6 +93,13 @@ internal object PlayerRules {
 
     fun seasonLabel(season: Int) = if (season == 0) "特别篇" else "第 $season 季"
 
+    fun episodeShort(episode: MediaItem, current: MediaItem?): String {
+        val number = episode.episodeNumber ?: return "下一集"
+        val season = episode.seasonNumber ?: 1
+        val changed = current != null && (current.seasonNumber ?: 1) != season
+        return join(" ", if (changed) seasonLabel(season) else null, "第 $number 集")
+    }
+
     /** In order, 特别篇 last. */
     fun seasons(episodes: List<MediaItem>): List<Int> =
         episodes.map { it.seasonNumber ?: 1 }.distinct().sortedBy { if (it == 0) Int.MAX_VALUE else it }

@@ -14,16 +14,21 @@ namespace Viora.WinUI.Mpv;
 /// <summary>Playback menus, sliders, source drawer and episode strip.</summary>
 internal sealed partial class MpvPlayerPage
 {
-    private static string Mark(bool on) => on ? "  ✓" : "";
+    /// <summary>A setting row: its name, the current value at the end, and a submenu of values.</summary>
+    private static PlayerMenuItem Sub(string name, string icon, string value, string title, Func<IReadOnlyList<PlayerMenuItem>> items) =>
+        PlayerMenuItem.Sub(name, icon, title, items) with { Value = value };
 
     private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
     {
         if (_closed || _mini || !IsLoaded) return;
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
+        _menuKeyboard = keyboard;
         // Leave space for the current HDR brightness, track label and submenu arrow.
         _menu.Open(title, items, at, keyboard, width: 400);
     }
+
+    private bool _menuKeyboard;
 
     /// <summary>Where a menu opens when no button did: a third down the middle.</summary>
     private Rect Center => new(_design.Width / 2, _design.Height / 3, 0, 0);
@@ -39,31 +44,31 @@ internal sealed partial class MpvPlayerPage
         var items = new List<PlayerMenuItem>
         {
             audio == 0
-                ? new("音轨 · 0 条", PlayerIcons.Audiotrack, () => Toast("没有可选的音轨"))
-                : PlayerMenuItem.Sub($"音轨 · {audio} 条", PlayerIcons.Audiotrack, "音轨", AudioItems),
-            PlayerMenuItem.Sub($"字幕 · {tracks.Count(t => t.Type == "sub")} 条", PlayerIcons.Subtitles, "字幕", SubtitleItems),
+                ? new("音轨", PlayerIcons.Audiotrack, () => Toast("没有可选的音轨")) { Value = "0 条" }
+                : new("音轨", PlayerIcons.Audiotrack, () => OpenAudioMenu(_menuKeyboard)) { Value = $"{audio} 条", ClosesAll = true, Opens = true },
+            new("字幕", PlayerIcons.Subtitles, () => OpenSubtitleMenu(_menuKeyboard)) { Value = $"{tracks.Count(t => t.Type == "sub")} 条", ClosesAll = true, Opens = true },
         };
         if (_context is { } context)
         {
             items.Add(_engine.DanmakuReady
-                ? PlayerMenuItem.Sub($"弹幕 · {DanmakuStatus}", PlayerIcons.ChatOutlined, DanmakuTitle, DanmakuItems)
-                : new($"弹幕 · {DanmakuStatus}", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu()));
-            items.Add(new("切换资源（所有服务器）", PlayerIcons.SwapHoriz, OpenSources) { ClosesAll = true });
-            if (IsEpisode) items.Add(new("选集", PlayerIcons.VideoLibraryOutlined, OpenEpisodes) { ClosesAll = true });
+                ? new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu(_menuKeyboard)) { Value = DanmakuStatus, ClosesAll = true, Opens = true }
+                : new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu()) { Value = DanmakuStatus });
+            items.Add(new("切换资源（所有服务器）", PlayerIcons.SwapHoriz, OpenSources) { ClosesAll = true, Opens = true });
+            if (IsEpisode) items.Add(new("选集", PlayerIcons.VideoLibraryOutlined, OpenEpisodes) { ClosesAll = true, Opens = true });
         }
-        items.Add(PlayerMenuItem.Sub($"倍速 · {PlayerRules.Rate(_rate)}x", PlayerIcons.Speed, "倍速", RateItems));
+        items.Add(Sub("倍速", PlayerIcons.Speed, $"{PlayerRules.Rate(_rate)}x", "倍速", RateItems));
         if (Chapters() is { Count: >= 2 } chapters)
-            items.Add(PlayerMenuItem.Sub($"章节 · {chapters.Count} 个", PlayerIcons.BookmarksOutlined, "章节", ChapterItems));
-        items.Add(PlayerMenuItem.Sub($"睡眠定时 · {PlayerSleep.Label}", PlayerIcons.BedtimeOutlined, "睡眠定时", SleepItems));
-        items.Add(PlayerMenuItem.Sub($"画面比例 · {Fits[_fit]}", PlayerIcons.AspectRatio, "画面比例",
-            () => Fits.Select((label, i) => new PlayerMenuItem(label + Mark(i == _fit), PlayerIcons.AspectRatio, () => SetFit(i))).ToList()));
+            items.Add(Sub("章节", PlayerIcons.BookmarksOutlined, $"{chapters.Count} 个", "章节", ChapterItems));
+        items.Add(Sub("睡眠定时", PlayerIcons.BedtimeOutlined, PlayerSleep.Label, "睡眠定时", SleepItems));
+        items.Add(Sub("画面比例", PlayerIcons.AspectRatio, Fits[_fit], "画面比例",
+            () => Fits.Select((label, i) => PlayerMenuItem.Option(label, i == _fit, () => SetFit(i))).ToList()));
         items.Add(PlayerMenuItem.Sub("画面增强", PlayerIcons.AutoAwesome, "画面增强 · 下次打开生效", PictureItems));
         if (IsEpisode) items.Add(new("上一集", PlayerIcons.SkipPrevious, () => PlayNeighbour(-1)) { ClosesAll = true });
         if (_context is { } title && _durationS > 0)
-            items.Add(PlayerMenuItem.Sub("片头片尾标记" + (_mark.IsEmpty ? "" : " · 已标记"), PlayerIcons.BookmarkAddOutlined,
+            items.Add(Sub("片头片尾标记", PlayerIcons.BookmarkAddOutlined, _mark.IsEmpty ? "" : "已标记",
                 $"片头片尾标记（{(IsEpisode ? $"第 {title.Item.SeasonNumber ?? 0} 季各集通用" : "这部电影")}）", MarkItems));
         var policy = _prefs.HardwareDecoding ? "硬解优先" : "仅软解";
-        items.Add(new($"{policy} · {DecoderStatus()}", PlayerIcons.DeveloperBoard, ToggleDecoding));
+        items.Add(new(policy, PlayerIcons.DeveloperBoard, ToggleDecoding) { Value = DecoderStatus() });
         items.Add(new("媒体信息", PlayerIcons.InfoOutlined, ToggleInfo));
         return items;
     }
@@ -85,7 +90,7 @@ internal sealed partial class MpvPlayerPage
     private PlayerMenuItem Setting(string key, string label, string detail)
     {
         var on = _engine.Local(key);
-        return new(label + Mark(on), PlayerIcons.Tune, () =>
+        return PlayerMenuItem.Option(label, on, () =>
         {
             try { _engine.SetLocal(key, !on); }
             catch (EngineException e)
@@ -100,7 +105,7 @@ internal sealed partial class MpvPlayerPage
                 Toast("AI 弹幕防遮挡" + (_avoidPeople ? "已开启" : "已关闭"));
             }
             else Toast($"{label}已{(on ? "关闭" : "开启")}，下次打开播放器生效", 4);
-        }) { Detail = detail };
+        }) with { Detail = detail };
     }
 
     // The driver compiles the shader after accepting the option. Do not
@@ -163,17 +168,16 @@ internal sealed partial class MpvPlayerPage
     {
         var chapters = Chapters();
         var now = chapters.FindLastIndex(c => c.Start <= _positionS + 0.5);
-        return chapters.Select((c, i) => new PlayerMenuItem(
-            $"{PlayerRules.Clock(c.Start)}  {(c.Name.Length == 0 ? $"第 {i + 1} 章" : c.Name)}{Mark(i == now)}",
-            PlayerIcons.BookmarkBorder, () => SeekTo(c.Start))).ToList();
+        return chapters.Select((c, i) => PlayerMenuItem.Option(c.Name.Length == 0 ? $"第 {i + 1} 章" : c.Name, i == now, () => SeekTo(c.Start))
+            with { Value = PlayerRules.Clock(c.Start) }).ToList();
     }
 
     private IReadOnlyList<PlayerMenuItem> SleepItems()
     {
         var items = new List<PlayerMenuItem>
         {
-            new("关闭" + Mark(!PlayerSleep.Active), PlayerIcons.TimerOffOutlined, () => { PlayerSleep.Clear(); _sleepStopped = false; Toast("已关闭睡眠定时"); }),
-            new((IsEpisode ? "本集播完" : "播完") + Mark(PlayerSleep.EndOfItem), PlayerIcons.StopCircleOutlined, () =>
+            PlayerMenuItem.Option("关闭", !PlayerSleep.Active, () => { PlayerSleep.Clear(); _sleepStopped = false; Toast("已关闭睡眠定时"); }),
+            PlayerMenuItem.Option(IsEpisode ? "本集播完" : "播完", PlayerSleep.EndOfItem, () =>
             {
                 PlayerSleep.AfterItem();
                 _sleepStopped = false;
@@ -181,13 +185,13 @@ internal sealed partial class MpvPlayerPage
                 Toast(IsEpisode ? "本集播完后停止，不自动播下一集" : "播完后停止");
             }),
         };
-        items.AddRange(PlayerSleep.Presets.Select(m => new PlayerMenuItem($"{m} 分钟", PlayerIcons.TimerOutlined, () =>
+        items.AddRange(PlayerSleep.Presets.Select(m => PlayerMenuItem.Option($"{m} 分钟", false, () =>
         {
             PlayerSleep.In(m);
             _sleepStopped = false;
             Toast($"{m} 分钟后暂停播放");
         })));
-        if (PlayerSleep.Deadline is not null) items.Add(new($"现在：{PlayerSleep.Label}", PlayerIcons.BedtimeOutlined));
+        if (PlayerSleep.Deadline is not null) items.Add(new("现在", PlayerIcons.BedtimeOutlined) { Value = PlayerSleep.Label });
         return items;
     }
 
@@ -196,30 +200,49 @@ internal sealed partial class MpvPlayerPage
     private void OpenRateMenu() => OpenMenu("倍速", RateItems, RectOf(_rateButton));
 
     private IReadOnlyList<PlayerMenuItem> RateItems() => PlayerRules.Rates.Select(r =>
-        new PlayerMenuItem($"{r.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture)}x{Mark(Math.Abs(_rate - r) < 0.001)}",
-            PlayerIcons.Speed, () => { _rate = r; SetRate(r); })).ToList();
+        PlayerMenuItem.Option($"{r.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture)}x", Math.Abs(_rate - r) < 0.001,
+            () => { _rate = r; SetRate(r); })).ToList();
 
     // ---- 音轨 ----
 
-    private void OpenAudioMenu()
+    private void OpenAudioMenu(bool keyboard = false)
     {
-        if (_mpv?.Tracks().Any(t => t.Type == "audio") != true) Toast("没有可选的音轨");
-        else OpenMenu("音轨", AudioItems, RectOf(_audioButton.View));
+        if (_mpv?.Tracks().Any(t => t.Type == "audio") != true) { Toast("没有可选的音轨"); return; }
+        if (_closed || _mini || !IsLoaded) return;
+        if (_panel is PlayerSourcesPanel) ClosePanel();
+        ShowOsd();
+        _menu.OpenPanel(new PlayerControlPanel(AudioPanel), RectOf(_audioButton.View), keyboard, width: 480);
     }
 
     // A pick reaches mpv a moment later; the menu that stays open shows it at once.
     private long? _audioPick, _subtitlePick;
     private bool _subtitlePicked;
 
-    private IReadOnlyList<PlayerMenuItem> AudioItems()
+    /// <summary>The 音轨 panel: tracks as cards, then 音画同步 as a stepper.</summary>
+    private void AudioPanel(PlayerControlPanel p)
     {
         var tracks = _mpv?.Tracks().Where(t => t.Type == "audio").ToList() ?? [];
         var now = tracks.Any(t => t.Id == _audioPick) ? _audioPick : tracks.FirstOrDefault(t => t.Selected)?.Id;
-        var items = tracks.Select(t => new PlayerMenuItem(t.Label + Mark(t.Id == now), PlayerIcons.GraphicEq, () => PickAudio(t.Id))).ToList();
-        items.Add(new($"音画同步 · {PlayerRules.AudioDelay(_prefs.AudioDelayMs / 1000.0)}", PlayerIcons.Sync, () =>
-            Adjust(AdjustSpec.AudioDelay, _prefs.AudioDelayMs / 1000.0, v => _mpv?.Set("audio-delay", Number(v)), v => _prefs.AudioDelayMs = (int)Math.Round(v * 1000)))
-            { ClosesAll = true });
-        return items;
+        var current = tracks.FirstOrDefault(t => t.Id == now);
+        p.Header("音轨", $"{tracks.Count} 条音轨{(current is null ? "" : " · 正在播放 " + TrackName(current))}");
+        foreach (var t in tracks)
+        {
+            var meta = new List<string>();
+            if (!string.IsNullOrWhiteSpace(t.Title) && !string.IsNullOrWhiteSpace(t.Language) && t.Language != "und") meta.Add(t.Language!);
+            if (t.Channels is > 0 and var ch) meta.Add(ch switch { 1 => "单声道", 2 => "立体声", 6 => "5.1", 8 => "7.1", _ => $"{ch} 声道" });
+            if (t.External) meta.Add("外挂");
+            p.Choice(TrackName(t), string.Join(" · ", meta), t.Codec?.ToUpperInvariant(), t.Id == now, () => { PickAudio(t.Id); p.Refresh(); });
+        }
+        p.Divider();
+        var spec = AdjustSpec.AudioDelay;
+        void Delay(double seconds)
+        {
+            var v = spec.Snap(seconds);
+            _mpv?.Set("audio-delay", Number(v));
+            _prefs.AudioDelayMs = (int)Math.Round(v * 1000);
+            p.Refresh();
+        }
+        p.Stepper("音画同步", PlayerRules.AudioDelay(_prefs.AudioDelayMs / 1000.0), way => Delay(_prefs.AudioDelayMs / 1000.0 + way * spec.Fine), () => Delay(0));
     }
 
     private void PickAudio(long id)
@@ -239,63 +262,106 @@ internal sealed partial class MpvPlayerPage
 
     // ---- 字幕 ----
 
-    private void OpenSubtitleMenu() => OpenMenu("字幕", SubtitleItems, RectOf(_subtitleButton.View));
+    /// <summary>The 字幕 panel: tracks as cards on top, then every setting inline, below the 字幕 button.</summary>
+    private void OpenSubtitleMenu(bool keyboard = false)
+    {
+        if (_closed || _mini || !IsLoaded) return;
+        if (_panel is PlayerSourcesPanel) ClosePanel();
+        ShowOsd();
+        _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), RectOf(_subtitleButton.View), keyboard, width: 500);
+    }
 
     private double _subtitleDelay;
 
-    private IReadOnlyList<PlayerMenuItem> SubtitleItems()
+    private void SubtitlePanel(PlayerControlPanel p)
     {
         var tracks = _mpv?.Tracks().Where(t => t.Type == "sub").ToList() ?? [];
         var second = _mpv?.SecondSubtitle;
         var now = _subtitlePicked && (_subtitlePick is null || tracks.Any(t => t.Id == _subtitlePick))
             ? _subtitlePick : tracks.FirstOrDefault(t => t.Selected && t.Id != second)?.Id;
-        var items = new List<PlayerMenuItem> { new("关闭字幕" + Mark(now is null), PlayerIcons.SubtitlesOff, () => PickSubtitle(null)) };
-        items.AddRange(tracks.Select(t => new PlayerMenuItem(t.Label + Mark(t.Id == now), PlayerIcons.ClosedCaption, () => PickSubtitle(t.Id))));
-        if (tracks.Count > 1)
-        {
-            items.Add(PlayerMenuItem.Sub($"第二字幕 · {tracks.FirstOrDefault(t => t.Id == second)?.Label ?? "关"}", PlayerIcons.Subtitles,
-                "第二字幕（双语：显示在主字幕下方；只支持文字字幕）", () =>
-            {
-                var current = _mpv?.SecondSubtitle;
-                void Pick(long? id) { if (_mpv is { } mpv) { mpv.SecondSubtitle = id; PlaceSubtitles(); } }
-                return
-                [
-                    new("关闭" + Mark(current is null), PlayerIcons.SubtitlesOff, () => Pick(null)),
-                    .. tracks.Where(t => t.IsText && t.Id != now)
-                        .Select(t => new PlayerMenuItem(t.Label + Mark(t.Id == current), PlayerIcons.Subtitles, () => Pick(t.Id))),
-                ];
-            }));
-        }
-        if (_context is not null)
-        {
-            items.Add(PlayerMenuItem.Sub("在线搜索字幕", PlayerIcons.TravelExplore, "在线搜索字幕", () =>
+        void Then(Action change) { change(); p.Refresh(); }
+
+        var current = tracks.FirstOrDefault(t => t.Id == now);
+        p.Header("字幕", tracks.Count == 0 ? "这个视频没有字幕" : $"{tracks.Count} 条字幕 · {(current is null ? "当前关闭" : "正在显示 " + TrackName(current))}",
+            _context is null ? null : "在线搜索", PlayerIcons.TravelExplore, at => _menu.OpenBeside(at, "在线搜索字幕", () =>
             [
                 new("中文字幕", PlayerIcons.Translate, () => _ = SearchSubtitles(SubtitleLanguage.Chinese, "中文")) { ClosesAll = true },
                 new("英文字幕", PlayerIcons.Translate, () => _ = SearchSubtitles(SubtitleLanguage.English, "英文")) { ClosesAll = true },
             ]));
-        }
-        items.Add(Choice("字幕大小", PlayerIcons.FormatSize, PlayerPreferences.SubtitleScales, () => _prefs.SubtitleScale,
-            v => { _prefs.SubtitleScale = v; StyleSubtitles(); }));
-        items.Add(PlayerMenuItem.Sub($"字幕样式 · {_prefs.SubtitleLook.Label}", PlayerIcons.TextFormat,
-            "字幕样式（ASS 等自带样式的字幕按字幕自己的样式）", LookItems));
-        items.Add(Choice("HDR 字幕亮度", PlayerIcons.Brightness6, PlayerPreferences.HdrBrightness, () => _prefs.HdrSubtitleBrightness, v =>
+        p.Choice("关闭字幕", "不显示字幕", null, now is null, () => Then(() => PickSubtitle(null)));
+        foreach (var t in tracks)
+            p.Choice(TrackName(t), TrackMeta(t), CodecTag(t.Codec), t.Id == now, () => Then(() => PickSubtitle(t.Id)));
+
+        p.Divider();
+        PlayerControlPanel.Segment[] Values((double, string)[] options, double value, Action<double> write, Func<string, string>? text = null) =>
+            options.Select(o => new PlayerControlPanel.Segment(text?.Invoke(o.Item2) ?? o.Item2, o.Item1 == value, () => Then(() => write(o.Item1)))).ToArray();
+        p.Segments("大小", Values(PlayerPreferences.SubtitleScales, _prefs.SubtitleScale, v => { _prefs.SubtitleScale = v; StyleSubtitles(); }));
+        var look = _prefs.SubtitleLook;
+        void Use(SubtitleLook next) => Then(() => { _prefs.SubtitleLook = next; StyleSubtitles(); });
+        p.Swatches("颜色", SubtitleLook.Colors.Select(o => (o.Item1, o.Item2, o.Item1 == look.Color, (Action)(() => Use(look with { Color = o.Item1 })))).ToList());
+        p.Segments("边框", SubtitleLook.Edges.Select(o => new PlayerControlPanel.Segment(o.Item2, o.Item1 == look.Edge, () => Use(look with { Edge = o.Item1 }))).ToArray());
+        if (look.Edge != "box")
+            p.Segments(look.Edge == "shadow" ? "阴影" : "粗细",
+                SubtitleLook.Outlines.Select(o => new PlayerControlPanel.Segment(o.Item2, o.Item1 == look.Outline, () => Use(look with { Outline = o.Item1 }))).ToArray());
+        p.Segments("HDR 亮度", Values(PlayerPreferences.HdrBrightness, _prefs.HdrSubtitleBrightness, v =>
         {
             _prefs.HdrSubtitleBrightness = v;
             StyleSubtitles();
-            var hdr = _context is { } c && PlayerRules.Range(c.Source) != "SDR";
-            Toast($"HDR 字幕亮度：{Math.Round(v * 100)}%{(hdr ? "" : "（播放 HDR 片源时生效）")}");
-        }, "HDR 字幕亮度（只对 HDR / 杜比视界片源生效）"));
-        items.Add(new($"字幕位置 · {PlayerRules.SubtitleLift(_prefs.SubtitlePosition)}", PlayerIcons.VerticalAlignCenter, () =>
-            Adjust(AdjustSpec.SubtitleLift, Math.Clamp(100 - _prefs.SubtitlePosition, 0, 60), v => { _liftPreview = 100 - (int)Math.Round(v); PlaceSubtitles(); }, v =>
+            if (!(_context is { } c && PlayerRules.Range(c.Source) != "SDR")) Toast("HDR 字幕亮度只在播放 HDR / 杜比视界片源时生效");
+        }, label => label.Replace("（原样）", "")));
+        p.Slider("位置", 0, 60, 1, Math.Clamp(100 - _prefs.SubtitlePosition, 0, 60), v => v == 0 ? "默认" : $"上移 {Math.Round(v)}%",
+            v => { _liftPreview = 100 - (int)Math.Round(v); PlaceSubtitles(); },
+            v =>
             {
                 _prefs.SubtitlePosition = 100 - (int)Math.Round(v);
                 _liftPreview = null;
                 PlaceSubtitles();
-            })) { ClosesAll = true });
-        items.Add(new($"字幕延迟 · {PlayerRules.Shift(_subtitleDelay, "推后", "提前")}", PlayerIcons.Schedule, () =>
-            Adjust(AdjustSpec.SubtitleDelay, _subtitleDelay, SetSubtitleDelay, SetSubtitleDelay)) { ClosesAll = true });
-        return items;
+            });
+        p.Stepper("延迟", PlayerRules.Shift(_subtitleDelay, "推后", "提前"),
+            way => Then(() => SetSubtitleDelay(Math.Clamp(_subtitleDelay + way * 0.1, -10, 10))), () => Then(() => SetSubtitleDelay(0)));
+        if (tracks.Count(t => t.IsText) > 1 || tracks.Count > 1)
+        {
+            p.Divider();
+            p.Link("第二字幕（双语）", tracks.FirstOrDefault(t => t.Id == second) is { } s2 ? TrackName(s2) : "关", at => _menu.OpenBeside(at,
+                "第二字幕：显示在主字幕下方，只支持文字字幕", () =>
+                {
+                    var on = _mpv?.SecondSubtitle;
+                    void Pick(long? id) { if (_mpv is { } mpv) { mpv.SecondSubtitle = id; PlaceSubtitles(); } }
+                    return
+                    [
+                        PlayerMenuItem.Option("关闭", on is null, () => Pick(null)),
+                        .. tracks.Where(t => t.IsText && t.Id != now).Select(t => PlayerMenuItem.Option(TrackName(t), t.Id == on, () => Pick(t.Id))),
+                    ];
+                }));
+        }
     }
+
+    private static string TrackName(MpvTrack t) =>
+        !string.IsNullOrWhiteSpace(t.Title) ? t.Title!.Trim()
+        : !string.IsNullOrWhiteSpace(t.Language) && t.Language != "und" ? t.Language!
+        : $"轨道 {t.Id}";
+
+    private static string TrackMeta(MpvTrack t)
+    {
+        var parts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(t.Title) && !string.IsNullOrWhiteSpace(t.Language) && t.Language != "und") parts.Add(t.Language!);
+        parts.Add(t.External ? "外挂" : "内嵌");
+        if (!t.IsText) parts.Add("图形字幕");
+        return string.Join(" · ", parts);
+    }
+
+    private static string? CodecTag(string? codec) => codec?.ToLowerInvariant() switch
+    {
+        null or "" => null,
+        "subrip" or "srt" => "SRT",
+        "ass" or "ssa" => "ASS",
+        "webvtt" => "VTT",
+        "hdmv_pgs_subtitle" => "PGS",
+        "dvd_subtitle" => "VobSub",
+        "dvb_subtitle" => "DVB",
+        "mov_text" => "TX3G",
+        var other => other.ToUpperInvariant(),
+    };
 
     private void PickSubtitle(long? id)
     {
@@ -325,26 +391,6 @@ internal sealed partial class MpvPlayerPage
     {
         SetSubtitleDelay(_subtitleDelay + by);
         Toast("字幕延迟：" + PlayerRules.Shift(_subtitleDelay, "推后", "提前"));
-    }
-
-    /// <summary>A setting with a few fixed values, as a submenu that ticks the current one.</summary>
-    private static PlayerMenuItem Choice(string name, string icon, (double, string)[] options, Func<double> read, Action<double> write, string? title = null, string? rowIcon = null) =>
-        PlayerMenuItem.Sub($"{name} · {PlayerPreferences.Label(options, read())}", icon, title ?? name,
-            () => options.Select(o => new PlayerMenuItem(o.Item2 + Mark(o.Item1 == read()), rowIcon ?? icon, () => write(o.Item1))).ToList());
-
-    private IReadOnlyList<PlayerMenuItem> LookItems()
-    {
-        var look = _prefs.SubtitleLook;
-        void Use(SubtitleLook next) { _prefs.SubtitleLook = next; StyleSubtitles(); }
-        var items = SubtitleLook.Colors.Select(o => new PlayerMenuItem($"颜色 · {o.Item2}{Mark(o.Item1 == look.Color)}", PlayerIcons.FormatColorText,
-            () => Use(look with { Color = o.Item1 }))).ToList();
-        items.AddRange(SubtitleLook.Edges.Select(o => new PlayerMenuItem($"边框 · {o.Item2}{Mark(o.Item1 == look.Edge)}", PlayerIcons.BorderStyle,
-            () => Use(look with { Edge = o.Item1 }))));
-        if (look.Edge != "box")
-            items.AddRange(SubtitleLook.Outlines.Select(o => new PlayerMenuItem(
-                $"{(look.Edge == "shadow" ? "阴影" : "描边")}粗细 · {o.Item2}{Mark(o.Item1 == look.Outline)}", PlayerIcons.LineWeight,
-                () => Use(look with { Outline = o.Item1 }))));
-        return items;
     }
 
     /// <summary>The server's plugins, OpenSubtitles and 射手网: the results open as a menu; the one picked is added and shown at once.</summary>
@@ -392,54 +438,65 @@ internal sealed partial class MpvPlayerPage
 
     // ---- 弹幕 ----
 
-    private string DanmakuTitle => _danmakuTrack is { } track ? $"弹幕 · {track.Source}" : "弹幕";
-
     private string DanmakuStatus => _danmakuLoading ? "加载中…"
         : _danmakuTrack is { } track ? $"{(DanmakuOn ? "开" : "关")} · {track.Comments.Length} 条"
         : !_engine.DanmakuReady ? "未配置服务器" : _danmakuError is null ? "未加载" : "未匹配";
 
-    private void OpenDanmakuMenu()
+    private void OpenDanmakuMenu(bool keyboard = false)
     {
         if (_context is null) return;
-        if (!_engine.DanmakuReady) Toast("还没有配置弹幕服务器：设置 → 接口与网络");
-        else OpenMenu(DanmakuTitle, DanmakuItems, RectOf(_danmakuButton.View));
+        if (!_engine.DanmakuReady) { Toast("还没有配置弹幕服务器：设置 → 接口与网络"); return; }
+        if (_closed || _mini || !IsLoaded) return;
+        if (_panel is PlayerSourcesPanel) ClosePanel();
+        ShowOsd();
+        _menu.OpenPanel(new PlayerControlPanel(DanmakuPanel), RectOf(_danmakuButton.View), keyboard, width: 500);
     }
 
-    private IReadOnlyList<PlayerMenuItem> DanmakuItems()
+    /// <summary>The 弹幕 panel: on/off, the look inline, the time shift as a stepper, then finding other comments.</summary>
+    private void DanmakuPanel(PlayerControlPanel p)
     {
-        if (_context is not { } context) return [];
+        if (_context is not { } context) return;
         var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
-        var items = new List<PlayerMenuItem>();
-        if (_danmakuTrack is not null)
-            items.Add(new(DanmakuOn ? "隐藏弹幕" : "显示弹幕", DanmakuOn ? PlayerIcons.SpeakerNotesOffOutlined : PlayerIcons.SpeakerNotesOutlined, ToggleDanmaku));
-        items.Add(Setting(AvoidPeople, "AI 弹幕防遮挡", "本机识别画面中的人物，不上传画面"));
-        PlayerMenuItem Style(string name, string icon, (double, string)[] options, Func<double> read, Action<double> write) =>
-            Choice(name, icon, options, read, v => { write(v); ApplyDanmakuStyle(); ShowDanmaku(true); }, "弹幕" + name, PlayerIcons.ChatOutlined);
-        items.Add(Style("显示区域", PlayerIcons.Height, PlayerPreferences.DanmakuAreas, () => _prefs.DanmakuArea, v => _prefs.DanmakuArea = v));
-        items.Add(Style("字号", PlayerIcons.FormatSize, PlayerPreferences.DanmakuFonts, () => _prefs.DanmakuFont, v => _prefs.DanmakuFont = v));
-        items.Add(Style("不透明度", PlayerIcons.Opacity, PlayerPreferences.DanmakuOpacities, () => _prefs.DanmakuOpacity, v => _prefs.DanmakuOpacity = v));
-        items.Add(Style("滚动速度", PlayerIcons.Speed, PlayerPreferences.DanmakuSpeeds, () => _prefs.DanmakuSpeed, v => _prefs.DanmakuSpeed = v));
-        items.Add(new($"搜索「{target.Title}」并选择", PlayerIcons.Search, () => _ = SearchDanmaku(context, target, target.Title)) { ClosesAll = true });
-        items.Add(new("按关键词搜索…", PlayerIcons.Keyboard, () => _ = AskDanmakuKeyword(context, target)) { ClosesAll = true });
-        items.Add(new($"时间偏移 · {PlayerRules.Shift(_danmaku.ShiftMs / 1000.0, "延后", "提前")}", PlayerIcons.Schedule, () =>
-            Adjust(AdjustSpec.DanmakuShift, _danmaku.ShiftMs / 1000.0, v => _danmaku.ShiftMs = (long)Math.Round(v * 1000), v =>
+        p.Header("弹幕", _danmakuTrack is { } track ? $"{track.Source} · {track.Comments.Length} 条" : DanmakuStatus);
+        if (_danmakuTrack is not null) p.Toggle("显示弹幕", null, DanmakuOn, () => { ToggleDanmaku(); p.Refresh(); });
+        var avoid = Setting(AvoidPeople, "AI 弹幕防遮挡", "本机识别画面中的人物，不上传画面");
+        p.Toggle(avoid.Label, avoid.Detail, avoid.Ticked == true, () => { avoid.Run?.Invoke(); p.Refresh(); });
+        p.Divider();
+        void Style((double, string)[] options, double value, Action<double> write, string label) =>
+            p.Segments(label, options.Select(o => new PlayerControlPanel.Segment(o.Item2, o.Item1 == value, () =>
             {
-                _danmaku.ShiftMs = (long)Math.Round(v * 1000);
-                _engine.SetDanmakuShift(target, _danmaku.ShiftMs);
-            })) { ClosesAll = true });
-        items.Add(new("重新自动匹配", PlayerIcons.Refresh, () => _ = LoadDanmaku(context, context.Danmaku, announce: true)));
-        return items;
+                write(o.Item1);
+                ApplyDanmakuStyle();
+                ShowDanmaku(true);
+                p.Refresh();
+            })).ToArray());
+        Style(PlayerPreferences.DanmakuAreas, _prefs.DanmakuArea, v => _prefs.DanmakuArea = v, "显示区域");
+        Style(PlayerPreferences.DanmakuFonts, _prefs.DanmakuFont, v => _prefs.DanmakuFont = v, "字号");
+        Style(PlayerPreferences.DanmakuOpacities, _prefs.DanmakuOpacity, v => _prefs.DanmakuOpacity = v, "不透明度");
+        Style(PlayerPreferences.DanmakuSpeeds, _prefs.DanmakuSpeed, v => _prefs.DanmakuSpeed = v, "滚动速度");
+        var spec = AdjustSpec.DanmakuShift;
+        void Shift(double seconds)
+        {
+            _danmaku.ShiftMs = (long)Math.Round(spec.Snap(seconds) * 1000);
+            _engine.SetDanmakuShift(target, _danmaku.ShiftMs);
+            p.Refresh();
+        }
+        p.Stepper("时间偏移", PlayerRules.Shift(_danmaku.ShiftMs / 1000.0, "延后", "提前"), way => Shift(_danmaku.ShiftMs / 1000.0 + way * spec.Fine), () => Shift(0));
+        p.Divider();
+        p.Command(PlayerIcons.Search, $"搜索「{target.Title}」并选择", at => { _menu.CloseAll(); _ = SearchDanmaku(context, target, target.Title); });
+        p.Command(PlayerIcons.Keyboard, "按关键词搜索…", at => { _menu.CloseAll(); _ = AskDanmakuKeyword(context, target); });
+        p.Command(PlayerIcons.Refresh, "重新自动匹配", at => { _menu.CloseAll(); _ = LoadDanmaku(context, context.Danmaku, announce: true); }, opens: false);
     }
 
     private async Task AskDanmakuKeyword(PlayerContext context, DanmakuTarget target)
     {
         var box = new TextBox { Text = target.Title, PlaceholderText = "输入作品名，比如中文名或别名" };
         box.SelectAll();
-        var dialog = new ContentDialog
+        var dialog = PlayerUi.Dress(new ContentDialog
         {
             Title = "搜索弹幕", Content = box, PrimaryButtonText = "搜索", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,
-        };
+        });
         _dialog = true;
         ShowPointer(true);
         try
@@ -484,8 +541,8 @@ internal sealed partial class MpvPlayerPage
                     _ = LoadDanmaku(context, async () => (await _engine.DanmakuPick(target, work, episodes[i], i), _engine.DanmakuShiftOf(target)), announce: true);
                 }
                 if (episodes.Length == 1) { Load(0); return; }
-                OpenMenu($"选择集 · {work.Title}", () => episodes.Select((e, i) => new PlayerMenuItem(
-                    e.Title + Mark(target.Episode is { } n && e.Number == n), PlayerIcons.PlayCircleOutline, () => Load(i)) { ClosesAll = true }).ToList(),
+                OpenMenu($"选择集 · {work.Title}", () => episodes.Select((e, i) => PlayerMenuItem.Option(
+                    e.Title, target.Episode is { } n && e.Number == n, () => Load(i)) with { ClosesAll = true }).ToList(),
                     RectOf(_danmakuButton.View));
             }
             catch (Exception e) when (e is not OutOfMemoryException) { if (Same()) Toast("获取集列表失败：" + EngineTrialSession.Describe(e), 4); }
@@ -526,11 +583,11 @@ internal sealed partial class MpvPlayerPage
             items.Add(new("清除片头标记", PlayerIcons.BackspaceOutlined, () => Save(m with { IntroStartMs = null, IntroEndMs = null }, "已清除片头标记"))
                 { Detail = $"手动标记：{C(m.IntroStartMs ?? 0)}–{(m.IntroEndMs is { } e ? C(e) : "未标结束")}" });
         items.Add(PlayerMenuItem.Sub("片头固定为开头 N 秒", PlayerIcons.FirstPage, "片头固定为开头多少秒", () => new long[] { 30, 45, 60, 75, 90, 105, 120, 150, 180 }
-                .Select(s => new PlayerMenuItem($"{s} 秒（跳到 {C(s * 1000)}）{Mark(_mark.IntroEndMs == s * 1000 && (_mark.IntroStartMs ?? 0) == 0)}", PlayerIcons.TimerOutlined,
-                    () => Save(new ManualMark(null, s * 1000, _mark.CreditsFromEndMs), $"片头 00:00–{C(s * 1000)}"))).ToList(),
+                .Select(s => PlayerMenuItem.Option($"{s} 秒", _mark.IntroEndMs == s * 1000 && (_mark.IntroStartMs ?? 0) == 0,
+                    () => Save(new ManualMark(null, s * 1000, _mark.CreditsFromEndMs), $"片头 00:00–{C(s * 1000)}")) with { Value = "跳到 " + C(s * 1000) }).ToList(),
             m.IntroEndMs is { } fixedEnd && (m.IntroStartMs ?? 0) == 0 ? $"现在：开头 {fixedEnd / 1000} 秒" : "不用播放到那里，直接选秒数"));
         items.Add(PlayerMenuItem.Sub("片尾固定为结尾 N 秒", PlayerIcons.LastPage, "片尾固定为结尾多少秒", () => new long[] { 30, 60, 90, 120, 150, 180, 240, 300 }
-                .Select(s => new PlayerMenuItem($"{s} 秒{Mark(_mark.CreditsFromEndMs == s * 1000)}", PlayerIcons.TimerOutlined,
+                .Select(s => PlayerMenuItem.Option($"{s} 秒", _mark.CreditsFromEndMs == s * 1000,
                     () => Save(_mark with { CreditsFromEndMs = s * 1000 }, $"片尾从结尾前 {C(s * 1000)} 开始"))).ToList(),
             m.CreditsFromEndMs is { } tail ? $"现在：结尾 {tail / 1000} 秒" : "不用播放到那里，直接选秒数"));
         if (m.CreditsFromEndMs is { } fromEnd)

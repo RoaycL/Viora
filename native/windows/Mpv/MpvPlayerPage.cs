@@ -56,7 +56,11 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly Grid _osd = new() { OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(250) } };
     private readonly GradientStop _shadeStop = new() { Color = PlayerUi.Argb(0), Offset = 0.62 };
     private readonly TextBlock _title = PlayerUi.Text(32, bold: true);
-    private readonly TextBlock _download = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
+    private readonly TextBlock _download = PlayerUi.Text(20, color: 0xD9FFFFFF, tabular: true);
+    // 「已缓冲 5 分 38 秒」 as an icon and 5:38; the speed while downloading. The words stay in the tooltip.
+    private readonly Border _downloadIcon = new() { Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center };
+    private readonly StackPanel _downloadView = new() { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+    private string? _downloadGlyph;
     private readonly TextBlock _clock = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
     private readonly TextBlock _positionText = PlayerUi.Text(24, bold: true, tabular: true);
     private readonly TextBlock _durationText = PlayerUi.Text(24, bold: true, tabular: true);
@@ -131,7 +135,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private Task<MediaItem[]>? _episodes;
     private string? _episodesOf;
-    private MediaItem? _next, _previous;
+    private MediaItem? _next, _previous, _retryEpisode;
     private Task<IReadOnlyList<PlayerSource>>? _elsewhere;
 
     public MpvPlayerPage(PlayerHost host, EngineTrialSession engine)
@@ -260,9 +264,11 @@ internal sealed partial class MpvPlayerPage : Grid
         var close = new PlayerUi.IconButton(PlayerIcons.Close, "关闭", Close);
         var small = new PlayerUi.IconButton(PlayerIcons.PictureInPictureAlt, "小窗播放", ToggleMini, 30);
         _title.Margin = new Thickness(16, 0, 24, 0);
-        _download.Margin = new Thickness(0, 0, 24, 0);
+        _downloadView.Margin = new Thickness(0, 0, 24, 0);
+        _downloadView.Children.Add(_downloadIcon);
+        _downloadView.Children.Add(_download);
         _clock.Margin = new Thickness(20, 0, 0, 0);
-        Line(top, 1, close.View, _title, _download, _danmakuButton.View, small.View, _fullButton.View, _audioButton.View,
+        Line(top, 1, close.View, _title, _downloadView, _danmakuButton.View, small.View, _fullButton.View, _audioButton.View,
             _subtitleButton.View, _moreButton.View, _clock);
         HoverKeepsOsd(top);
         _osd.Children.Add(top);
@@ -291,6 +297,23 @@ internal sealed partial class MpvPlayerPage : Grid
     }
 
     /// <summary>One row of children; column <paramref name="star"/> takes the free width.</summary>
+    private void ShowDownload(double? speed, double ahead)
+    {
+        var words = PlayerRules.DownloadStatus(speed, ahead);
+        _downloadView.Visibility = words is null ? Visibility.Collapsed : Visibility.Visible;
+        if (words is null) return;
+        var buffered = words.StartsWith("已缓冲", StringComparison.Ordinal);
+        _download.Text = buffered ? PlayerRules.Clock(Math.Floor(ahead)) : words;
+        var glyph = buffered ? PlayerIcons.DownloadDone : PlayerIcons.Downloading;
+        if (glyph != _downloadGlyph)
+        {
+            _downloadGlyph = glyph;
+            _downloadIcon.Child = PlayerIcons.Create(glyph, 22, PlayerUi.Brush(0xD9FFFFFF));
+        }
+        ToolTipService.SetToolTip(_downloadView, buffered ? words : "下载速度 " + words);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_downloadView, buffered ? words : "下载速度 " + words);
+    }
+
     private static void Line(Grid row, int star, params FrameworkElement[] children)
     {
         for (int i = 0; i < children.Length; i++)
@@ -549,6 +572,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _segmentSession = _prefs.Skips.Session(_context?.Item);
         _mark = new();
         StopCountdown();
+        ClearEpisodeRetry();
         ShowSkip(null);
         _sleepStopped = false;
         PlayerSleep.EndOfItem = false;
@@ -806,6 +830,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Fail(string message)
     {
+        ClearEpisodeRetry();
         // The mini overlay owns the whole hit area, including the retry and back buttons.
         LeaveMini();
         StopOutput();
@@ -817,6 +842,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private void Retry()
     {
         if (_switching || _stream is not { } stream) return;
+        if (_retryEpisode is { } episode) { _ = GoTo(episode); return; }
         _tried.Clear();
         _error.Visibility = Visibility.Collapsed;
         var at = _finished ? 0 : RecoveryPosition(stream);
@@ -882,6 +908,8 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_stream is null) return;
         var context = _context;
+        StopCountdown();
+        ClearEpisodeRetry();
         StopReporting(ended: true);
         if (_switching) return;
         bool Sleeping()
@@ -889,7 +917,6 @@ internal sealed partial class MpvPlayerPage : Grid
             if (!PlayerSleep.EndOfItem && !_sleepStopped) return false;
             if (PlayerSleep.EndOfItem) Toast("睡眠定时：本集已播完，已停止播放", 5);
             PlayerSleep.Clear();
-            StopCountdown();
             return true;
         }
         if (Sleeping()) return;
@@ -902,9 +929,12 @@ internal sealed partial class MpvPlayerPage : Grid
     private long? Runtime(PlayerContext context) => _durationS > 0 ? (long)(_durationS * 1000)
         : context.Source.RuntimeMs is > 0 ? context.Source.RuntimeMs : context.Item.RuntimeMs;
 
+    private sealed record EpisodeFailure(string Code, string Reason);
+
     // Keep playing and reporting throughout resolution. Once mpv must replace
     // the file, retain the old relay and recorder until the new clock starts.
-    private async Task<bool> HandOver(Func<Task<ServerStream?>> prepare, bool sameTitle = false, bool quiet = false, string? notice = null)
+    private async Task<bool> HandOver(Func<Task<ServerStream?>> prepare, bool sameTitle = false, bool quiet = false,
+        string? notice = null, Action<EpisodeFailure>? episodeFailed = null)
     {
         if (_closed || _switching || _stream is not { } old) return false;
         _switching = true;
@@ -916,10 +946,16 @@ internal sealed partial class MpvPlayerPage : Grid
         var started = Environment.TickCount64;
         var paused = false;
         var at = 0L;
+        var previousDuration = 0L;
         try
         {
             candidate = await prepare();
-            if (candidate is null || _closed || !ReferenceEquals(_stream, old)) return false;
+            if (_closed || !ReferenceEquals(_stream, old)) return false;
+            if (candidate is null)
+            {
+                episodeFailed?.Invoke(new("noStream", "服务器没有返回这一集的播放地址"));
+                return false;
+            }
             at = RecoveryPosition(old);
             var restart = false;
             if (sameTitle && _context is { } from && candidate.Context is { } to)
@@ -930,10 +966,10 @@ internal sealed partial class MpvPlayerPage : Grid
                 candidate = candidate with { StartMs = restart ? 0 : at };
             }
 
-            if (!_loaded || _finished || _deferredError.HasValue || old.Recorder.Closed || _mpv is not { } mpv)
+            bool Live() => _loaded && !_finished && !_deferredError.HasValue && !old.Recorder.Closed;
+            if (_mpv is not { } mpv || episodeFailed is null && !Live())
             {
-                // Already stopped (EOF, failed initial open, replay): no live
-                // stream to roll back to. Keep automatic decoder fallback.
+                // Replays and source changes keep automatic decoder fallback.
                 candidate.Activate?.Invoke();
                 Open(candidate);
                 candidate = null;
@@ -944,7 +980,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_closed || !ReferenceEquals(_stream, old) || !ReferenceEquals(_mpv, mpv)) return false;
             var start = skipped?.EndMs ?? candidate.StartMs;
             paused = mpv.Paused;
-            var previousDuration = (long)(_durationS * 1000);
+            previousDuration = (long)(_durationS * 1000);
             Report();
             _loaded = _clockReady = false;
             _candidateLoaded = false;
@@ -956,7 +992,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_closed || !ReferenceEquals(_stream, old)) return false;
             candidate.Activate?.Invoke();
             _openingMedia = null;
-            _ = old.Recorder.Stop(at, ended: false, durationMs: previousDuration);
+            if (!old.Recorder.Closed) _ = old.Recorder.Stop(at, ended: false, durationMs: previousDuration);
             var active = candidate;
             candidate = null;
             Adopt(active, transcoded: false);
@@ -976,16 +1012,30 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            if (_closed) return false;
-            var restore = _openingMedia is not null;
-            AppLog.Write($"operation=playback stage=switch outcome=failed rollback={restore} elapsedMs={Environment.TickCount64 - started} errorCode={e.GetType().Name}");
-            if (restore)
+            if (_closed || !ReferenceEquals(_stream, old)) return false;
+            var loading = _openingMedia is not null;
+            if (loading && episodeFailed is not null && candidate is { } next)
+            {
+                // The viewer is moving on: never fall back to the old episode's credits. Open the
+                // episode the ordinary way so transcoding and the other versions still get a turn.
+                AppLog.Write($"operation=playback stage=nextEpisode outcome=reopen elapsedMs={Environment.TickCount64 - started} errorCode={e.GetType().Name}");
+                _openingMedia = null;
+                if (!old.Recorder.Closed) _ = old.Recorder.Stop(at, ended: false, durationMs: previousDuration);
+                candidate = null;
+                next.Activate?.Invoke();
+                Open(next);
+                return true;
+            }
+            if (episodeFailed is null)
+                AppLog.Write($"operation=playback stage=switch outcome=failed rollback={loading} elapsedMs={Environment.TickCount64 - started} errorCode={e.GetType().Name}");
+            if (loading)
             {
                 _openingMedia = null;
                 Open(old with { StartMs = at }, _transcoded, paused);
                 Toast("切换失败，正在恢复原视频", 4);
             }
-            else if (!quiet && ReferenceEquals(_stream, old))
+            if (episodeFailed is not null) episodeFailed(new("prepare", EngineTrialSession.Describe(e)));
+            else if (!loading && !quiet)
             {
                 if (_loaded && !_finished) Toast("切换失败，继续播放原视频", 4);
                 else Fail(EngineTrialSession.Describe(e));
@@ -1007,11 +1057,44 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private async Task GoTo(MediaItem episode)
     {
-        if (_context is not { } context) return;
+        if (_closed || _switching || _context is not { } context) return;
+        if (_retryEpisode is not null) _error.Visibility = Visibility.Collapsed;
+        ClearEpisodeRetry();
         var local = context.Playback.Offline;
-        if (!await HandOver(() => context.PrepareEpisode(episode), quiet: local,
-                notice: PlayerRules.Switching(episode, context.Item)) &&
-            local && !_closed && _finished && ReferenceEquals(context, _context)) Close();
+        EpisodeFailure? failure = null;
+        var opened = await HandOver(() => context.PrepareEpisode(episode), quiet: local,
+            notice: PlayerRules.Switching(episode, context.Item), episodeFailed: local ? null : error => failure = error);
+        if (opened || _closed || _switching || !ReferenceEquals(context, _context)) return;
+        if (local && _finished) Close();
+        else if (failure is not null) NextEpisodeFailed(episode, failure);
+    }
+
+    private void NextEpisodeFailed(MediaItem episode, EpisodeFailure failure)
+    {
+        _goingOn = false;
+        AppLog.Write($"operation=playback stage=nextEpisode outcome=failed finished={_finished} reason={failure.Code}");
+        var label = PlayerRules.EpisodeShort(episode, _context?.Item) + "打不开";
+        var message = $"{label}：{failure.Reason}";
+        _toast.Visibility = Visibility.Collapsed;
+        ShowSkip(null);
+        if (_finished || !_loaded || _error.Visibility == Visibility.Visible)
+        {
+            Fail(message);
+            _retryEpisode = episode;
+            return;
+        }
+        _retryEpisode = episode;
+        _skipHost.Children.Add(SkipPill(label + " · 重试", PlayerIcons.Refresh, null, Retry));
+        PlaceRightOverlays();
+        Toast(message, 6);
+    }
+
+    private void ClearEpisodeRetry()
+    {
+        if (_retryEpisode is null) return;
+        _retryEpisode = null;
+        _skipHost.Children.Clear();
+        PlaceRightOverlays();
     }
 
     private void PlayNeighbour(int step)
@@ -1107,8 +1190,7 @@ internal sealed partial class MpvPlayerPage : Grid
             PreloadNext();
             _slowTick = now.AddSeconds(1);
             _clock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
-            if (_osdShown) _download.Text = PlayerRules.DownloadStatus(_loaded ? _mpv?.GetDouble("cache-speed") : null, _cacheS - _positionS) ?? "";
-            _download.Visibility = _download.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (_osdShown) ShowDownload(_loaded ? _mpv?.GetDouble("cache-speed") : null, _cacheS - _positionS);
             if (_info.Visibility == Visibility.Visible) ShowInfo();
         }
         if (PlayerSleep.Due) Sleep();
@@ -1183,6 +1265,7 @@ internal sealed partial class MpvPlayerPage : Grid
         var step = session.Poll(actual, (long)(_durationS * 1000), !_paused && !_buffering,
             Environment.TickCount64, _neighboursPending ? null : _next is not null);
         if (step.SeekMs is long target) SeekChecked(target);
+        if (_retryEpisode is not null) return;
         var action = step.Action;
         if (action is { Automatic: true })
         {
@@ -1256,7 +1339,8 @@ internal sealed partial class MpvPlayerPage : Grid
     }
 
     /// <summary>The 「跳过」 pill leaves the picture after three seconds and comes back with the controls.</summary>
-    private bool SkipShown => _countdown is not null || _skip is not null && (_osdShown || (DateTime.UtcNow - _skipSince).TotalSeconds < SkipButtonSeconds);
+    private bool SkipShown => _countdown is not null || _retryEpisode is not null && _error.Visibility == Visibility.Collapsed ||
+        _skip is not null && (_osdShown || (DateTime.UtcNow - _skipSince).TotalSeconds < SkipButtonSeconds);
 
     private void PlaceRightOverlays()
     {
@@ -1745,6 +1829,8 @@ internal sealed partial class MpvPlayerPage : Grid
             case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
             case "picture": OpenMenu("画面增强 · 下次打开生效", PictureItems, RectOf(_moreButton.View), keyboard: true); break;
             case "subtitles": OpenSubtitleMenu(); break;
+            case "audio": OpenAudioMenu(); break;
+            case "danmaku": OpenDanmakuMenu(); break;
             case "sources": OpenSources(); break;
             case "info": ToggleInfo(); _seekBar.ShotHover(0.4); break;
             case "seek":

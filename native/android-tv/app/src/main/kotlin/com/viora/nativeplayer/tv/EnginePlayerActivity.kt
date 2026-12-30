@@ -528,12 +528,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         }
     }
 
-    private fun fail(message: String) {
+    private fun fail(message: String, title: String = "无法播放", retry: (() -> Unit)? = null) {
         val at = positionMs
         stopPlayer()
         startAt = at
         broken = true
-        AppLog.write("player: $message")
+        if (retry == null) AppLog.write("player: $message")
         hideOsd()
         stage.closeAll()
         val sheet = column {
@@ -543,9 +543,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val again = PillButton(this, "重试", Icon.REFRESH) {
             stage.close(sheet)
             tried.clear()
-            source?.let { open(it, at, same = true) } ?: begin()
+            retry?.invoke() ?: source?.let { open(it, at, same = true) } ?: begin()
         }
-        sheet.addView(text(36, face = Tv.BOLD, value = "无法播放"))
+        sheet.addView(text(36, face = Tv.BOLD, value = title))
         sheet.addView(text(22, Tv.TEXT2, lines = 5, value = message, height = 1.5f), linear(FILL, top = 16))
         sheet.addView(text(20, Tv.TEXT3, lines = 3, value = if (!intent.hasExtra(DOWNLOAD)) "可以重试，或回到详情页换一个版本或服务器。" else "可以重试，或返回下载页检查文件状态。", height = 1.5f), linear(FILL, top = 10))
         sheet.addView(row {
@@ -997,8 +997,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val o = source ?: return
         stopCountdown()
         val on = goingOn
+        goingOn = false
         val local = playback?.offline == true
         if (local) opening?.cancel() else stopPlayer()
+        broken = false
         osd.title(PlayerRules.title(episode))
         osd.panel(null)
         opening = scope.launch {
@@ -1014,11 +1016,15 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (!o.sameItem(source)) return@launch
+                goingOn = false
                 osd.title(PlayerRules.title(o.item))
                 if (local) {
-                    goingOn = false
                     if (on) finish()
-                } else fail(EngineBrowser.describe(failure))
+                } else {
+                    AppLog.write("player: next episode failed ${failure.javaClass.simpleName}")
+                    fail(EngineBrowser.describe(failure), "${PlayerRules.episodeShort(episode, o.item)}打不开") { play(episode) }
+                }
             }
         }
     }

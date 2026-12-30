@@ -218,11 +218,7 @@ internal abstract class EngineListPage : EngineRowsPage
         text.Margin = new Thickness(0, 12, 0, 32);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, HorizontalAlignment = HorizontalAlignment.Right, Children = { no, yes } };
         SetRow(actions, 1);
-        var panel = new Border
-        {
-            MaxWidth = 640, Margin = new Thickness(24), CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920), BorderBrush = PlayerUi.Brush(0x14FFFFFF), BorderThickness = new Thickness(1),
-            Padding = new Thickness(40, 36, 40, 32), VerticalAlignment = VerticalAlignment.Center,
-            Child = new Grid
+        var panel = PlayerUi.Popup(28, new Thickness(40, 36, 40, 32), new Grid
             {
                 RowDefinitions = { new RowDefinition(), new RowDefinition { Height = GridLength.Auto } },
                 Children =
@@ -234,8 +230,8 @@ internal abstract class EngineListPage : EngineRowsPage
                     },
                     actions,
                 },
-            },
-        };
+            });
+        (panel.MaxWidth, panel.Margin, panel.VerticalAlignment) = (640, new Thickness(24), VerticalAlignment.Center);
         var cover = new Grid { Background = PlayerUi.Brush(0x8C07080B), Children = { panel }, TabFocusNavigation = KeyboardNavigationMode.Cycle };
         cover.Tapped += (_, e) => { if (ReferenceEquals(e.OriginalSource, cover)) Answer(false); };
         cover.RightTapped += (_, e) => e.Handled = true;
@@ -362,12 +358,8 @@ internal abstract class EngineListPage : EngineRowsPage
             inside.Children.Add(bottom);
             stops.Add(buttons);
         }
-        var panel = new Border
-        {
-            MaxWidth = width, Margin = new Thickness(24, 60, 24, 60), CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0xF2171920),
-            BorderBrush = PlayerUi.Brush(0x14FFFFFF), BorderThickness = new Thickness(1), Padding = padding,
-            VerticalAlignment = VerticalAlignment.Center, Child = inside,
-        };
+        var panel = PlayerUi.Popup(28, padding, inside);
+        (panel.MaxWidth, panel.Margin, panel.VerticalAlignment) = (width, new Thickness(24, 60, 24, 60), VerticalAlignment.Center);
         var cover = new Grid { Background = PlayerUi.Brush(0x8C07080B), Children = { panel }, TabFocusNavigation = KeyboardNavigationMode.Cycle };
         cover.Tapped += (_, e) => { if (ReferenceEquals(e.OriginalSource, cover)) CloseForm(); };
         cover.RightTapped += (_, e) => e.Handled = true;

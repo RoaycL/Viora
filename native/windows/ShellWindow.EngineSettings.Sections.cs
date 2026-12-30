@@ -158,6 +158,7 @@ internal sealed partial class ShellWindow
                     XamlRoot = root, Title = "压缩本地数据库", PrimaryButtonText = "完成", IsPrimaryButtonEnabled = false,
                     Content = "正在整理索引并回收空间，请稍候。完成前请勿退出应用。"
                 };
+                PlayerUi.Dress(progress);
                 var running = true;
                 progress.Closing += (_, e) => e.Cancel = running && !shell._exiting;
                 var shown = progress.ShowAsync();
@@ -172,6 +173,7 @@ internal sealed partial class ShellWindow
                 if (shell._exiting || !IsLoaded || XamlRoot != root) return;
                 progress.IsPrimaryButtonEnabled = true;
                 progress.Content = result;
+                PlayerUi.Dress(progress);
                 await shown;
             }), action: "压缩", icon: PlayerIcons.CleaningServicesOutlined);
         }
