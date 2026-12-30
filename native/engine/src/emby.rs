@@ -585,6 +585,22 @@ impl EmbyClient {
             .next())
     }
 
+    pub(crate) async fn versions_of(
+        &self,
+        ids: &[String],
+    ) -> Result<(Vec<MediaItem>, Vec<MediaSource>), Error> {
+        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let query = [
+            ("Ids", ids.join(",")),
+            ("Fields", "MediaSources,MediaStreams,OfficialRating".into()),
+        ];
+        let page: RawPage<RawVersions> = self
+            .call(reqwest::Method::GET, &path, &query, None, true)
+            .await?;
+        let rows = page.items.ok_or(Error::InvalidResponse(String::new()))?;
+        Ok(parse_versions(ids, rows))
+    }
+
     /// `is_playback`: true when actually starting playback (the server
     /// prepares a session); false to list versions on a detail page.
     pub async fn playback_info(
@@ -1201,6 +1217,31 @@ fn parse_range(raw: &RawStream) -> VideoRange {
     }
 }
 
+fn parse_versions(ids: &[String], rows: Vec<RawVersions>) -> (Vec<MediaItem>, Vec<MediaSource>) {
+    let mut items = Vec::new();
+    let mut sources = Vec::new();
+    for mut row in rows {
+        let Some(item) = parse_item(row.item).filter(|i| ids.contains(&i.id)) else {
+            continue;
+        };
+        let versions = row.media_sources.unwrap_or_default();
+        // Item-level streams describe the main file, never every cut.
+        let single = versions.len() == 1;
+        for mut source in versions {
+            if (single || source.id.as_ref() == Some(&item.id))
+                && source.media_streams.as_ref().is_none_or(Vec::is_empty)
+            {
+                source.media_streams = row.media_streams.take();
+            }
+            if let Some(source) = parse_source(&item.id, source) {
+                sources.push(source);
+            }
+        }
+        items.push(item);
+    }
+    (items, sources)
+}
+
 fn parse_source(item_id: &str, raw: RawSource) -> Option<MediaSource> {
     let streams = raw
         .media_streams
@@ -1407,6 +1448,15 @@ struct RawItem {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
+struct RawVersions {
+    #[serde(flatten)]
+    item: RawItem,
+    media_sources: Option<Vec<RawSource>>,
+    media_streams: Option<Vec<RawStream>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
 struct RawPlaybackInfo {
     media_sources: Option<Vec<RawSource>>,
     play_session_id: Option<String>,
@@ -1454,6 +1504,26 @@ mod tests {
 
     fn identity() -> ClientIdentity {
         ClientIdentity::new("install", "Living room", "0.18.0")
+    }
+
+    #[test]
+    fn versions_of_keeps_streams_with_their_own_cut() {
+        let rows = serde_json::from_value(json!([
+            {"Id":"a", "Type":"Movie", "OfficialRating":"PG", "MediaSources":[
+                {"Id":"alt"}, {"Id":"a"}, {"Id":"hd", "MediaStreams":[{"Type":"Video","Width":1920}]}
+            ], "MediaStreams":[{"Type":"Video","Width":3840,"VideoRangeType":"HDR10"}]},
+            {"Id":"b", "MediaSources":[{"Id":"file"}], "MediaStreams":[{"Type":"Video","Width":1280}]},
+            {"Id":"extra", "MediaSources":[{"Id":"other"}]}
+        ])).unwrap();
+        let (items, sources) = parse_versions(&["a".into(), "b".into()], rows);
+        assert_eq!(items[0].official_rating.as_deref(), Some("PG"));
+        assert_eq!(sources.len(), 4);
+        assert!(sources[0].streams.is_empty());
+        assert_eq!(sources[1].streams[0].range, VideoRange::Hdr10);
+        assert_eq!(sources[2].streams[0].width, Some(1920));
+        assert_eq!(sources[2].streams[0].range, VideoRange::Sdr);
+        assert_eq!(sources[3].item_id, "b");
+        assert_eq!(sources[3].streams[0].width, Some(1280));
     }
 
     #[test]

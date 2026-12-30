@@ -8,7 +8,8 @@ use common::{identity, query, serve};
 
 use serde_json::{json, Value};
 use viora_engine::emby::EmbyClient;
-use viora_engine::models::{ItemKind, ServerKind};
+use viora_engine::ffi::ServerAccount;
+use viora_engine::models::{ItemKind, ServerKind, VideoRange};
 use viora_engine::Error;
 
 fn item(id: &str) -> Value {
@@ -430,6 +431,69 @@ fn playback_body() -> String {
         }]
     })
     .to_string()
+}
+
+#[tokio::test]
+async fn versions_of_validates_the_batch_before_reading() {
+    let account = ServerAccount::new(
+        ServerKind::Emby,
+        "https://media.example".into(),
+        "alice".into(),
+        identity(),
+    )
+    .unwrap();
+    assert!(account.versions_of(vec![]).await.unwrap().is_empty());
+    for ids in [
+        vec!["a".into(), " ".into()],
+        vec!["a,b".into()],
+        vec!["a".into(); 51],
+    ] {
+        assert!(matches!(
+            account.versions_of(ids).await,
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn versions_of_reads_both_items_in_one_get_without_playback() {
+    for (kind, path) in [
+        (ServerKind::Emby, "/emby/Users/u/Items"),
+        (ServerKind::Jellyfin, "/Users/u/Items"),
+    ] {
+        let (base, log) = serve(Box::new(|_| {
+            let playback: Value = serde_json::from_str(&playback_body()).unwrap();
+            (
+                200,
+                json!({"Items":[
+                    {"Id":"b", "Type":"Episode", "MediaSources":playback["MediaSources"]},
+                    {"Id":"a", "Type":"Movie", "MediaSources":[{"Id":"src2"}]}
+                ]})
+                .to_string(),
+            )
+        }));
+        let account = ServerAccount::new(kind, base, "alice".into(), identity()).unwrap();
+        account.restore("u".into(), "tok".into()).await.unwrap();
+        let sources = account
+            .versions_of(vec!["a".into(), "missing".into(), "b".into()])
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 2);
+        let src = sources.iter().find(|s| s.item_id == "b").unwrap();
+        assert_eq!(src.id, "src1");
+        assert_eq!(src.streams[0].width, Some(3840));
+        assert_eq!(src.streams[0].range, VideoRange::DolbyVision);
+        assert!(sources.iter().any(|s| s.item_id == "a" && s.id == "src2"));
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let seen = &log[0];
+        assert_eq!(seen.method, "GET");
+        assert_eq!(seen.target.split('?').next(), Some(path));
+        assert_eq!(query(&seen.target, "Ids").as_deref(), Some("a,missing,b"));
+        let fields = query(&seen.target, "Fields").unwrap();
+        assert!(fields.split(',').any(|f| f == "MediaSources"));
+        assert!(fields.split(',').any(|f| f == "MediaStreams"));
+    }
 }
 
 #[tokio::test]

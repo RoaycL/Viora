@@ -318,6 +318,18 @@ internal sealed partial class EngineTrialSession
             ? local : [];
     }
 
+    /// <summary>The versions of several titles on one server, read without preparing playback. Null when the server did not answer.</summary>
+    public async Task<MediaSource[]?> VersionsOf(string server, IReadOnlyList<string> ids)
+    {
+        try
+        {
+            if (await CardAccount(server) is not { } account) return null;
+            var sources = await account.VersionsOf(ids.ToArray());
+            return ReferenceEquals(account, AccountOf(server)) ? sources : null;
+        }
+        catch (Exception e) when (e is EngineException or TimeoutException or FormException) { return null; }
+    }
+
     /// <summary>The versions of one movie or episode on its server.</summary>
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
     {
