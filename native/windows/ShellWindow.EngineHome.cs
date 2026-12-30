@@ -472,6 +472,7 @@ internal sealed partial class ShellWindow
     // touched until the caller explicitly adopts the returned stream.
     private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false, DownloadEntry? requested = null)
     {
+        var started = Environment.TickCount64;
         if (_exiting) return null;
         if (_openingStream) throw new FormException("正在打开视频，请稍后重试");
         _engineHome?.StopTrailer();
@@ -493,7 +494,7 @@ internal sealed partial class ShellWindow
                 try
                 {
                     if (Cancelled()) return null;
-                    var disk = BuildStream(engine, local, new Uri(local.Url), []);
+                    var disk = BuildStream(engine, local, new Uri(local.Url), [], started);
                     local = null; // The recorder owns any restored account.
                     return disk;
                 }
@@ -539,7 +540,7 @@ internal sealed partial class ShellWindow
             }
             if (Cancelled()) return null;
             engine.CheckCurrent(session);
-            var stream = BuildStream(engine, playback, url, subtitles);
+            var stream = BuildStream(engine, playback, url, subtitles, started);
             session = null; // The recorder owns all relays from here.
             return stream;
         }
@@ -550,7 +551,7 @@ internal sealed partial class ShellWindow
         }
     }
 
-    private ServerStream BuildStream(EngineTrialSession engine, TrialPlayback playback, Uri url, List<Uri> subtitles)
+    private ServerStream BuildStream(EngineTrialSession engine, TrialPlayback playback, Uri url, List<Uri> subtitles, long started)
     {
         var session = playback.Session;
         var server = playback.ServerId;
@@ -559,7 +560,7 @@ internal sealed partial class ShellWindow
         IReadOnlyList<PlayerSource> sources = playback.Download is { } file ? [engine.SourceOf(file)]
             : session is not null ? engine.SourcesHere(session) : [];
         var agent = engine.PlayerUserAgent(server);
-        return new ServerStream(url, PlayerRules.Title(item), playback.StartMs, engine.BeginPlayback(playback),
+        var stream = new ServerStream(url, PlayerRules.Title(item), playback.StartMs, engine.BeginPlayback(playback),
             at => PrepareStream(new ServerItem(server, item), source.Id, at, requested: playback.Download),
             session is null ? null : async at =>
             {
@@ -590,6 +591,9 @@ internal sealed partial class ShellWindow
                 UserAgent = agent,
             },
         };
+        stream.Recorder.Startup = new(started, session?.InfoReady ?? started, Environment.TickCount64,
+            session?.InfoCacheHit == true, playback.Offline, sources.Count > 0 ? sources[0].Kind : null);
+        return stream;
     }
 
     private async Task<ServerOnlineSubtitles> OnlineSubtitlesFor(TrialPlayback playback, SubtitleLanguage language)

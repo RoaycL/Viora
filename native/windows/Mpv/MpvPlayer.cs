@@ -125,7 +125,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
     }
 
     /// <summary>Opens <paramref name="url"/> with these request headers, from <paramref name="startMs"/>; subtitles are added once it is loaded.</summary>
-    public void Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null, bool paused = false)
+    /// <returns>The monotonic tick at which loadfile was issued.</returns>
+    public long Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null, bool paused = false)
     {
         // Header values go in one comma-separated list; a value with a comma would split, so it is left out.
         var fields = (headers ?? new Dictionary<string, string>())
@@ -139,11 +140,13 @@ internal sealed unsafe class MpvPlayer : IDisposable
         MpvNative.SetPropertyString(_ctx, "start", _pendingStart is { } s ? s.ToString("0.###", CultureInfo.InvariantCulture) : "none");
         _pendingSubtitles = subtitles?.ToArray() ?? [];
         MpvNative.SetPropertyString(_ctx, "pause", paused ? "yes" : "no");
+        var issued = Environment.TickCount64;
         if (!Command("loadfile", url, "replace"))
         {
             _awaitingStart = false;
             throw new InvalidOperationException("播放器未接受打开请求");
         }
+        return issued;
     }
 
     public bool Command(params string[] args)

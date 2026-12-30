@@ -47,6 +47,7 @@ import uniffi.viora_engine.syncApplyPayload
 import uniffi.viora_engine.syncBuildPayload
 import uniffi.viora_engine.ServerRecord
 import uniffi.viora_engine.Store
+import android.os.SystemClock
 import android.util.Log
 import uniffi.viora_engine.SegmentConfig
 import uniffi.viora_engine.SegmentType
@@ -189,6 +190,7 @@ internal class EngineBrowser(
     private val indexing = HashMap<Pair<ServerAccount, String>, Deferred<Unit>>()
     /** Sign-ins and index reads go on when the page that asked for them is gone. */
     internal val work = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val playbackInfos = PlaybackInfoCache<PlaybackInfo>(work, SystemClock::elapsedRealtime) { it.sources.isNotEmpty() }
 
     /** The server opened last: the home page starts with it and its versions come first. */
     @Volatile var serverId: String? = null
@@ -459,6 +461,7 @@ internal class EngineBrowser(
     /** Login and session restore share this path. Replaying a failed stop must not delay either. */
     private fun connected(id: String, next: Opened) {
         indexed.remove(id)
+        playbackInfos.clear(id)
         opened.put(id, next)?.account?.close()
         work.launch {
             try {
@@ -494,6 +497,7 @@ internal class EngineBrowser(
         synchronized(opening) {
             opening.remove(id)
             indexed.remove(id)
+            playbackInfos.clear(id)
             opened.remove(id)
         }?.account?.close()
     }
@@ -649,6 +653,12 @@ internal class EngineBrowser(
         if (account == null || scope.isNullOrEmpty() || scope != scopeOf(id) || account !== accountOf(id)) {
             throw FormException("服务器账号已切换，请使用原账号重新选择影片")
         }
+    }
+
+    internal fun playbackInfoCache(): PlaybackInfoCache<PlaybackInfo>? {
+        if (options.preload) return playbackInfos
+        playbackInfos.clear()
+        return null
     }
 
     internal fun selectedSource(info: PlaybackInfo, sourceId: String): MediaSource =
@@ -860,8 +870,18 @@ internal class EngineBrowser(
         }
         val account = on(chosen.serverId)
         requireOwner(chosen.serverId, chosen.accountScope, account)
-        // Asked again: the server ties its reports to this play session.
-        val info = account.playbackInfo(chosen.item.id, true)
+        val started = SystemClock.elapsedRealtime()
+        val cached = playbackInfoCache()?.take(chosen.serverId, chosen.accountScope, chosen.item.id, account)
+        // A prepared answer that failed or came back empty is asked for again, never shown as an error.
+        val reused = cached?.let {
+            try { it.await().takeIf { info -> info.sources.isNotEmpty() } }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { null }
+        }
+        val info = reused ?: account.playbackInfo(chosen.item.id, true)
+        val elapsed = SystemClock.elapsedRealtime() - started
+        AppLog.write("operation=playback playbackInfoMs=$elapsed cache=${if (reused == null) "miss" else "hit"}")
+        if (reused != null) requireOwner(chosen.serverId, chosen.accountScope, account)
         val source = selectedSource(info, chosen.source.id)
         val request = forPlayback(chosen.serverId, account.streamRequest(source, info.playSessionId))
         val subtitles = source.streams.filter { it.kind == StreamKind.SUBTITLE && it.isExternal }.mapNotNull { stream ->
@@ -962,6 +982,7 @@ internal class EngineBrowser(
         val previous = synchronized(opening) {
             opening.clear()
             indexed.clear()
+            playbackInfos.clear()
             opened.values.toList().also { opened.clear() }
         }
         previous.forEach { it.account.close() }

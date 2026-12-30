@@ -535,7 +535,7 @@ internal sealed partial class ShellWindow
             if (o is not null && _warmed == o.VersionKey) return;
             _warming?.Cancel();
             _warmed = null;
-            if (o is null || Loading || _busy || !_open) return;
+            if (o is null || _busy || !_open) return;
             _warmed = o.VersionKey;
             using var stop = _warming = new CancellationTokenSource();
             try

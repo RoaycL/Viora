@@ -463,9 +463,12 @@ internal suspend fun EngineBrowser.sourcesOf(server: String, item: MediaItem): L
     val record = store.server(server) ?: return emptyList()
     val account = on(server)
     val scope = scopeOf(server)
-    val sources = account.playbackInfo(item.id, true).sources
+    val info = playbackInfoCache()?.sources(server, scope, item.id, account) {
+        requireOwner(server, scope, account)
+        account.playbackInfo(item.id, true)
+    } ?: account.playbackInfo(item.id, true)
     requireOwner(server, scope, account)
-    return sources.map { PlayerSource(server, nameOf(record), record.kind, item, it, scope) }
+    return info.sources.map { PlayerSource(server, nameOf(record), record.kind, item, it, scope) }
 }
 
 /** Give automatic failover the replies already received at its deadline. The manual panel can wait for slow indexes. */

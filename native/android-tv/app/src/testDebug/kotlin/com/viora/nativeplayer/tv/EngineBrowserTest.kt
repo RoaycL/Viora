@@ -61,6 +61,8 @@ class EngineBrowserTest {
     @Volatile private var refuseStop = false
     private val wallQueries = Collections.synchronizedList(mutableListOf<String>())
     @Volatile private var refusePage = false
+    private val playbackRequests = AtomicInteger()
+    @Volatile private var stoppedSession: String? = null
     private val stoppedTicks = Collections.synchronizedList(mutableListOf<Long>())
 
     @Before
@@ -136,9 +138,11 @@ class EngineBrowserTest {
                                          {"Type":"Subtitle","Index":3,"Codec":"PGSSUB","Language":"eng","IsExternal":false}]},
                         {"Id":"src2","Container":"mkv","Protocol":"File","SupportsDirectPlay":true,
                          "MediaStreams":[{"Type":"Video","Index":0,"Codec":"hevc","Width":3840,"Height":2160}]}
-                    ],"PlaySessionId":"ps1"}"""
+                    ],"PlaySessionId":"ps${playbackRequests.incrementAndGet()}"}"""
                 path == "/Sessions/Playing/Stopped" -> {
-                    stoppedTicks += JSONObject(body).getLong("PositionTicks")
+                    val report = JSONObject(body)
+                    stoppedSession = report.optString("PlaySessionId")
+                    stoppedTicks += report.getLong("PositionTicks")
                     (if (refuseStop) 503 else 204) to ""
                 }
                 path.startsWith("/Sessions/Playing") -> 204 to ""
@@ -1048,6 +1052,7 @@ class EngineBrowserTest {
                 val playing = browser.sourcesOf(first, home.item).first()
                 val noIds = home.copy(item = home.item.copy(tmdbId = " ", imdbId = ""))
                 assertEquals(listOf("src1", "src2"), browser.sourcesEverywhere(noIds).map { it.source.id })
+                browser.playback(playing) // Consume the local session before simulating an outage.
                 server.createContext("/Items/m1/PlaybackInfo") { exchange ->
                     exchange.requestBody.readBytes()
                     exchange.sendResponseHeaders(503, -1)
@@ -1389,6 +1394,32 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun sourceLookupsShareOneSessionButAnotherPlayAsksAgain() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val versions = browser.movie()
+            browser.sourcesOf(browser.serverId!!, versions.first().item)
+            assertEquals("ps1", browser.playback(versions.first()).playSessionId)
+            assertEquals("ps2", browser.playback(versions.last()).playSessionId)
+            assertEquals("ps3", browser.playback(versions.first()).playSessionId)
+        }
+    }
+
+    @Test
+    fun disablingPreloadBypassesAndDropsEarlierAnswers() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val version = browser.movie().first()
+            browser.options.preload = false
+            browser.sourcesOf(version.serverId, version.item)
+            browser.sourcesOf(version.serverId, version.item)
+            assertEquals("ps4", browser.playback(version).playSessionId)
+            browser.options.preload = true
+            assertEquals("ps5", browser.playback(version).playSessionId)
+        }
+    }
+
+    @Test
     fun movieOpensAtSavedPositionAndReportsToTheServer() = runBlocking {
         browser().use { browser ->
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
@@ -1432,9 +1463,10 @@ class EngineBrowserTest {
             assertTrue("second lookup is cached", browser.segments(playback, 7_200_000L, offline).isNotEmpty())
         }
         assertEquals(
-            listOf("POST /Items/m1/PlaybackInfo", "POST /Items/m1/PlaybackInfo", "POST /Sessions/Playing", "POST /Sessions/Playing/Stopped"),
+            listOf("POST /Items/m1/PlaybackInfo", "POST /Sessions/Playing", "POST /Sessions/Playing/Stopped"),
             seen.drop(3).filter { it.startsWith("POST") },
         )
+        assertEquals("ps1", stoppedSession)
         assertEquals("one lookup reaches the server", 1, seen.count { it == "GET /MediaSegments/m1" })
     }
 

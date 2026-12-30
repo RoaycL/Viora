@@ -55,6 +55,9 @@ static async Task Serve(HttpListener http, CancellationToken shutdown, Func<Http
     }
 }
 
+await PreloadTest.Offline(Check);
+if (args is ["--preload-offline"]) return;
+
 var (listener, port) = Listen();
 using var _1 = listener;
 var address = $"http://127.0.0.1:{port}";
@@ -487,7 +490,19 @@ try
         lock (seen) Check(backdrop is not null && seen.Any(x => x.EndsWith("/Items/m1/Images/Backdrop/0")),
             "backdrop fetched from the server, cached by identity");
         Check(Path.GetFileName(backdrop!) != Path.GetFileName(poster) && !backdrop!.Contains("tag="), "backdrop file is its own, no URL in the name");
-        using var info = await trial.Versions(new ServerItem(trial.ServerId!, items[0]));
+        var selected = new ServerItem(trial.ServerId!, items[0]);
+        int InfoRequests() { lock (seen) return seen.Count(r => r.EndsWith("/Items/m1/PlaybackInfo")); }
+        var beforeInfo = InfoRequests();
+        await trial.SourcesOf(selected.ServerId, selected.Item);
+        using var info = await trial.Versions(selected);
+        Check(info.InfoCacheHit && InfoRequests() == beforeInfo + 1, "detail and play share one PlaybackInfo request");
+        using (var retry = await trial.Versions(selected))
+            Check(!retry.InfoCacheHit && InfoRequests() == beforeInfo + 2, "reopening asks for fresh PlaybackInfo");
+        await trial.NextSources(selected.ServerId, selected.Item, 30_000);
+        trial.Options.Preload = false;
+        using (var disabled = await trial.Versions(selected, nextEpisode: true))
+            Check(!disabled.InfoCacheHit && InfoRequests() == beforeInfo + 4, "disabling preload bypasses a prepared episode");
+        trial.Options.Preload = true;
         try { await trial.Open(info, "removed"); Check(false, "an explicit version is never silently replaced"); }
         catch (FormException e) { Check(e.Message.Contains("版本"), "a removed version requires a new choice"); }
         var playback = await trial.Open(info, info.Sources[0].Id);
