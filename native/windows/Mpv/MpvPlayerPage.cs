@@ -56,7 +56,11 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly Grid _osd = new() { OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(250) } };
     private readonly GradientStop _shadeStop = new() { Color = PlayerUi.Argb(0), Offset = 0.62 };
     private readonly TextBlock _title = PlayerUi.Text(32, bold: true);
-    private readonly TextBlock _download = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
+    private readonly TextBlock _download = PlayerUi.Text(20, color: 0xD9FFFFFF, tabular: true);
+    // 「已缓冲 5 分 38 秒」 as an icon and 5:38; the speed while downloading. The words stay in the tooltip.
+    private readonly Border _downloadIcon = new() { Width = 22, Height = 22, VerticalAlignment = VerticalAlignment.Center };
+    private readonly StackPanel _downloadView = new() { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+    private string? _downloadGlyph;
     private readonly TextBlock _clock = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
     private readonly TextBlock _positionText = PlayerUi.Text(24, bold: true, tabular: true);
     private readonly TextBlock _durationText = PlayerUi.Text(24, bold: true, tabular: true);
@@ -259,9 +263,11 @@ internal sealed partial class MpvPlayerPage : Grid
         var close = new PlayerUi.IconButton(PlayerIcons.Close, "关闭", Close);
         var small = new PlayerUi.IconButton(PlayerIcons.PictureInPictureAlt, "小窗播放", ToggleMini, 30);
         _title.Margin = new Thickness(16, 0, 24, 0);
-        _download.Margin = new Thickness(0, 0, 24, 0);
+        _downloadView.Margin = new Thickness(0, 0, 24, 0);
+        _downloadView.Children.Add(_downloadIcon);
+        _downloadView.Children.Add(_download);
         _clock.Margin = new Thickness(20, 0, 0, 0);
-        Line(top, 1, close.View, _title, _download, _danmakuButton.View, small.View, _fullButton.View, _audioButton.View,
+        Line(top, 1, close.View, _title, _downloadView, _danmakuButton.View, small.View, _fullButton.View, _audioButton.View,
             _subtitleButton.View, _moreButton.View, _clock);
         HoverKeepsOsd(top);
         _osd.Children.Add(top);
@@ -290,6 +296,23 @@ internal sealed partial class MpvPlayerPage : Grid
     }
 
     /// <summary>One row of children; column <paramref name="star"/> takes the free width.</summary>
+    private void ShowDownload(double? speed, double ahead)
+    {
+        var words = PlayerRules.DownloadStatus(speed, ahead);
+        _downloadView.Visibility = words is null ? Visibility.Collapsed : Visibility.Visible;
+        if (words is null) return;
+        var buffered = words.StartsWith("已缓冲", StringComparison.Ordinal);
+        _download.Text = buffered ? PlayerRules.Clock(Math.Floor(ahead)) : words;
+        var glyph = buffered ? PlayerIcons.DownloadDone : PlayerIcons.Downloading;
+        if (glyph != _downloadGlyph)
+        {
+            _downloadGlyph = glyph;
+            _downloadIcon.Child = PlayerIcons.Create(glyph, 22, PlayerUi.Brush(0xD9FFFFFF));
+        }
+        ToolTipService.SetToolTip(_downloadView, buffered ? words : "下载速度 " + words);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_downloadView, buffered ? words : "下载速度 " + words);
+    }
+
     private static void Line(Grid row, int star, params FrameworkElement[] children)
     {
         for (int i = 0; i < children.Length; i++)
@@ -1087,8 +1110,7 @@ internal sealed partial class MpvPlayerPage : Grid
             PreloadNext();
             _slowTick = now.AddSeconds(1);
             _clock.Text = DateTime.Now.ToString("HH:mm", CultureInfo.InvariantCulture);
-            if (_osdShown) _download.Text = PlayerRules.DownloadStatus(_loaded ? _mpv?.GetDouble("cache-speed") : null, _cacheS - _positionS) ?? "";
-            _download.Visibility = _download.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (_osdShown) ShowDownload(_loaded ? _mpv?.GetDouble("cache-speed") : null, _cacheS - _positionS);
             if (_info.Visibility == Visibility.Visible) ShowInfo();
         }
         if (PlayerSleep.Due) Sleep();
