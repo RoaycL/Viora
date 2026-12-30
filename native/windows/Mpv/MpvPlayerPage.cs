@@ -803,7 +803,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _error.Visibility = Visibility.Collapsed;
         var at = _finished ? 0 : RecoveryPosition(stream);
         _loaded = false;
-        _ = HandOver(() => stream.Replay(at));
+        _ = HandOver(() => stream.Replay(at), notice: "正在重新加载…");
     }
 
     /// <summary>The original can't be played here: once, ask the server to transcode and go on from the same spot.</summary>
@@ -886,14 +886,14 @@ internal sealed partial class MpvPlayerPage : Grid
 
     // Keep playing and reporting throughout resolution. Once mpv must replace
     // the file, retain the old relay and recorder until the new clock starts.
-    private async Task<bool> HandOver(Func<Task<ServerStream?>> prepare, bool sameTitle = false, bool quiet = false)
+    private async Task<bool> HandOver(Func<Task<ServerStream?>> prepare, bool sameTitle = false, bool quiet = false, string? notice = null)
     {
         if (_closed || _switching || _stream is not { } old) return false;
         _switching = true;
         ClosePanel();
         StopCountdown();
         CancelPreload();
-        if (!quiet) Toast(sameTitle ? "正在连接新片源…" : "正在打开视频…", 5);
+        if (!quiet) Toast(notice ?? (sameTitle ? "正在切换片源…" : "正在打开视频…"), 5);
         ServerStream? candidate = null;
         var started = Environment.TickCount64;
         var paused = false;
@@ -990,7 +990,8 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_context is not { } context) return;
         var local = context.Playback.Offline;
-        if (!await HandOver(() => context.PrepareEpisode(episode), quiet: local) &&
+        if (!await HandOver(() => context.PrepareEpisode(episode), quiet: local,
+                notice: PlayerRules.Switching(episode, context.Item)) &&
             local && !_closed && _finished && ReferenceEquals(context, _context)) Close();
     }
 
@@ -1436,7 +1437,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_durationS > 0) seconds = Math.Clamp(seconds, 0, Math.Max(0, _durationS - 1));
         if (_finished && _stream is { } stream)
         {
-            _ = HandOver(() => stream.Replay((long)(seconds * 1000)));
+            _ = HandOver(() => stream.Replay((long)(seconds * 1000)), notice: "正在重新播放…");
             return;
         }
         _segmentSession?.ManualSeek();
@@ -1481,7 +1482,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_mpv is null || !_loaded) return;
         if (_finished && _stream is { } stream)
         {
-            _ = HandOver(() => stream.Replay(0));
+            _ = HandOver(() => stream.Replay(0), notice: "正在从头播放…");
             return;
         }
         _mpv.Paused = !_paused;

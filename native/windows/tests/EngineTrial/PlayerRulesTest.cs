@@ -17,6 +17,12 @@ internal static class PlayerRulesTest
         check(PlayerRules.Title(Item("m", ItemKind.Movie, "片", year: 2020)) == "片 (2020)", "movie title carries its year");
         check(PlayerRules.Title(Item("e", ItemKind.Episode, "开端", 2, 3)) == "剧 第 2 季 第 3 集 - 开端", "episode title");
         check(PlayerRules.Title(Item("e", ItemKind.Episode, "第 3 集", 1, 3)) == "剧 第 3 集", "season 1 and a plain name are left out");
+        check(PlayerRules.Switching(Item("e", ItemKind.Episode, "开端", 1, 3), Item("c", ItemKind.Episode, "", 1, 2)) == "即将播放 第 3 集 · 开端",
+            "switching names the episode");
+        check(PlayerRules.Switching(Item("e", ItemKind.Episode, "第3集", 1, 3), Item("c", ItemKind.Episode, "", 1, 2)) == "即将播放 第 3 集",
+            "switching does not repeat a plain name");
+        check(PlayerRules.Switching(Item("e", ItemKind.Episode, "重逢", 2, 1), Item("c", ItemKind.Episode, "", 1, 12)) == "即将播放 第 2 季 第 1 集 · 重逢",
+            "switching names a new season");
         check(PlayerRules.EpisodeLabel(Item("e", ItemKind.Episode, "第3集", 1, 3)) == "第 3 集", "episode label does not repeat itself");
 
         MediaItem[] all = [Item("s0", ItemKind.Episode, season: 0, episode: 1), Item("b1", ItemKind.Episode, season: 2, episode: 1),
