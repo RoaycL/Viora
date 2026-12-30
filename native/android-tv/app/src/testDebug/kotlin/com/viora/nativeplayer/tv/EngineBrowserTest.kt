@@ -458,6 +458,14 @@ class EngineBrowserTest {
             }
             assertTrue("offline playback reports nothing", seen.none { it.contains("Sessions") })
             assertEquals(entry.id, browser.playableDownload(entry.id, target).id)
+            try {
+                browser.settings.enableParental(12, "1234", blockUnrated = true)
+                assertTrue(browser.downloadsShown(target).isEmpty())
+                assertTrue(runCatching { browser.playableDownload(entry.id, target) }.exceptionOrNull() is FormException)
+                assertTrue(runCatching { browser.openPlayback(offline).close() }.exceptionOrNull() is FormException)
+            } finally {
+                browser.settings.disableParental("1234")
+            }
             File(entry.path).writeText("truncated")
             val truncated = runCatching { browser.playableDownload(entry.id, target) }.exceptionOrNull()
             assertTrue(truncated is FormException && truncated.message!!.contains("不完整"))
@@ -1123,6 +1131,7 @@ class EngineBrowserTest {
         browser().use { browser ->
             browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
             browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            browser.setAggregate(browser.serverId!!, false)
             // What is still being watched, then what was finished.
             val history = browser.history()
             assertEquals(listOf("m1") to listOf("m2"), history.resume.map { it.item.id } to history.played.map { it.item.id })

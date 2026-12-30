@@ -175,7 +175,7 @@ internal sealed partial class EngineTrialSession
     private async Task<ServerFeed> Everywhere(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
         Action<ServerFeed>? partial = null, Task<bool>? homeReady = null, string? only = null)
     {
-        var records = VisibleServers().Where(r => only is null ? r.Aggregate : r.Id == only).ToArray();
+        var records = VisibleServers().Where(r => only is null || r.Id == only).ToArray();
         var requests = records.ToDictionary(r => r.Id, r => BeginFeed(r.Id, kind));
 
         var snapshots = records.Select(r =>

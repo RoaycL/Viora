@@ -16,6 +16,11 @@ use crate::Error;
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_REPLAY_AGE: i64 = 3 * 24 * 60 * 60 * 1000;
 
+fn played_after_pending(last_played_ms: i64, pending_ms: i64) -> bool {
+    // Allow two minutes of clock skew between the device and the server.
+    last_played_ms.saturating_sub(pending_ms) > 2 * 60 * 1000
+}
+
 pub(crate) struct Delivery<'a> {
     pub server: &'a str,
     pub scope: &'a str,
@@ -674,7 +679,7 @@ impl Store {
             .user_data
             .as_ref()
             .and_then(|u| u.last_played_ms)
-            .is_some_and(|t| t > saved.at)
+            .is_some_and(|t| played_after_pending(t, saved.at))
         {
             self.ack(scope, &saved.item, &saved.revision, true)?;
             return Ok("remote_newer");
@@ -707,4 +712,13 @@ impl Store {
         self.ack(scope, &saved.item, &saved.revision, false)?;
         Ok("confirmed")
     }
+}
+
+#[test]
+fn replay_tolerates_up_to_two_minutes_of_clock_skew() {
+    let pending = 1_000_000;
+    assert!(!played_after_pending(pending - 1, pending));
+    assert!(!played_after_pending(pending + 1, pending));
+    assert!(!played_after_pending(pending + 120_000, pending));
+    assert!(played_after_pending(pending + 120_001, pending));
 }

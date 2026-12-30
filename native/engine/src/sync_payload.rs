@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::error::EngineError as Error;
 use crate::models::ServerKind;
+use crate::settings_sync::kids_mode;
 use crate::store::{storage, ServerLine, ServerRecord, Store};
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -48,8 +49,10 @@ pub(crate) fn server_values(
     db: &rusqlite::Connection,
     passwords: HashMap<String, String>,
 ) -> Result<Value, Error> {
+    let kids = kids_mode(db)?;
     let servers: Vec<Value> = Store::read_servers(db)?
         .into_iter()
+        .filter(|s| !kids || !s.adult)
         .map(|s| {
             json!({
                 "type": s.kind.key(),
@@ -120,6 +123,7 @@ pub(crate) fn merge_servers(
     if incoming.is_empty() && !replace {
         return Ok(merge);
     }
+    let kids = kids_mode(tx)?;
     let mut list = Store::read_servers(tx)?;
     let mut kept = HashSet::new();
     for (n, raw) in incoming.iter().enumerate() {
@@ -172,6 +176,10 @@ pub(crate) fn merge_servers(
             Some(i) => {
                 let old = &list[i];
                 kept.insert(old.id.clone());
+                // A legacy copy must not unhide this server and re-export its password.
+                if kids && old.adult {
+                    continue;
+                }
                 let old_password = passwords.get(&old.id).cloned().unwrap_or_default();
                 let password = if incoming_password.is_empty() {
                     old_password.clone()
@@ -246,7 +254,10 @@ pub(crate) fn merge_servers(
         }
     }
     if replace {
-        for gone in list.iter().filter(|s| !kept.contains(&s.id)) {
+        for gone in list
+            .iter()
+            .filter(|s| (!kids || !s.adult) && !kept.contains(&s.id))
+        {
             Store::delete_server(tx, &gone.id)?;
             merge.removed_ids.push(gone.id.clone());
         }

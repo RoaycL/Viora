@@ -910,6 +910,15 @@ internal class EngineBrowser(
 
     /** Only a player that is ready to show the title owns a run. Preloading never claims one. */
     internal fun openPlayback(playback: Playback): PlaybackRun {
+        // The account or kids mode can change while the player prepares the file.
+        if (playback.offline) {
+            val parental = settings.parental()
+            val server = record(playback.serverId)
+            val allowed = if (server == null) !parental.enabled else
+                (!parental.enabled || !server.adult) && scopeOf(server) == playback.accountScope &&
+                    parental.allowsDownload(playback.item)
+            if (!allowed) throw FormException("此下载已删除或账号已切换，请刷新")
+        }
         val account = if (playback.offline) null else accountOf(playback.serverId).also {
             requireOwner(playback.serverId, playback.accountScope, it)
         }

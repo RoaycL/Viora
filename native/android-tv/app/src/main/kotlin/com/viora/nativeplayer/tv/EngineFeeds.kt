@@ -28,6 +28,7 @@ import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.ExternalRating
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
+import uniffi.viora_engine.ParentalConfig
 import uniffi.viora_engine.PlaybackRequest
 import uniffi.viora_engine.RatingKind
 import uniffi.viora_engine.RatingQuery
@@ -43,6 +44,7 @@ import uniffi.viora_engine.TmdbEpisode
 import uniffi.viora_engine.TmdbPersonPage
 import uniffi.viora_engine.UserData
 import uniffi.viora_engine.groupTitles
+import uniffi.viora_engine.parentalAllowsItem
 import uniffi.viora_engine.parentalServerVisible
 import uniffi.viora_engine.tmdbEnabled
 
@@ -105,7 +107,7 @@ private class ServerReply(
 private suspend fun EngineBrowser.everywhere(
     read: suspend (String, ServerAccount) -> List<MediaItem>, partial: (suspend (ServerFeed) -> Unit)? = null,
 ): ServerFeed = coroutineScope {
-    val records = visibleServers().filter { it.aggregate }
+    val records = visibleServers()
     val replies = mutableMapOf<String, ServerReply>()
     // Keep configured order for ties. An account can be removed while waiting on another one.
     fun feed(): ServerFeed {
@@ -606,11 +608,14 @@ internal suspend fun EngineBrowser.resumeDownload(entry: DownloadEntry, dir: jav
     downloads(dir).resume(entry.id, request)
 }
 
+internal fun ParentalConfig.allowsDownload(item: MediaItem?): Boolean =
+    !enabled || (item != null && parentalAllowsItem(this, item, null))
+
 /** Downloads to list, newest first: of the account now used on each server, and what kids mode allows. */
 internal fun EngineBrowser.downloadsShown(dir: java.io.File): List<DownloadEntry> {
     val entries = downloads(dir).entries()
     if (entries.isEmpty()) return entries
-    val kids = settings.parental().enabled
+    val parental = settings.parental()
     // The queue updates several times per second. Resolve each server's account once
     // for this draw, and distinguish hidden (null) from removed (absent) servers.
     val wanted = entries.mapTo(HashSet()) { it.serverId }
@@ -618,7 +623,8 @@ internal fun EngineBrowser.downloadsShown(dir: java.io.File): List<DownloadEntry
         server.id to if (parentalServerVisible(server)) scopeOf(server) else null
     }
     return entries.filter { e ->
-        if (e.serverId in owners) owners[e.serverId] == e.account else !kids
+        if (e.serverId in owners) owners[e.serverId] == e.account && parental.allowsDownload(e.item)
+        else !parental.enabled
     }.sortedByDescending { it.addedMs }
 }
 
