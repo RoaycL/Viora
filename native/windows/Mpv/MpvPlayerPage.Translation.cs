@@ -40,6 +40,7 @@ internal sealed partial class MpvPlayerPage
             return;
         }
         var current = _stream;
+        var request = _subtitleRequest;
         _dialog = true;
         try
         {
@@ -72,6 +73,7 @@ internal sealed partial class MpvPlayerPage
             };
             ShowPointer(true);
             if (await dialog.ShowAsync() != ContentDialogResult.Primary || _closed || !IsLoaded ||
+                !_loaded || _switching || request != _subtitleRequest ||
                 !ReferenceEquals(mpv, _mpv) || !ReferenceEquals(current, _stream) || main != mpv.Subtitles.Main) return;
             var target = languages[language.SelectedIndex];
             var translator = new SubtitleTranslator(int.Parse(port.Text), model.Text, target);
@@ -110,6 +112,7 @@ internal sealed partial class MpvPlayerPage
         {
             if (!ReferenceEquals(active, _translator) || _closed) return;
             StopTranslation();
+            _menu.RefreshPanel(SubtitlePanel);
             AppLog.Write($"operation=subtitle_translation stage=request outcome=failed errorCode={e.GetType().Name}");
             Toast(e is HttpRequestException or TaskCanceledException
                 ? "本机翻译服务不可用，请检查端口和模型名称" : "翻译服务返回异常，已恢复原字幕", 5);

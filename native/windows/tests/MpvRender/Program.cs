@@ -71,10 +71,23 @@ static async Task Check(string mode, string clip, bool enhanced)
     // A probe forces a redraw. Wait for the decoder to actually start before
     // requesting the paused picture, just like the real player's handover.
     var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var firstPresent = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+    int presentCount = 0;
+    player.FileLoaded += () =>
+    {
+        long loaded = Environment.TickCount64;
+        renderer.OnNextPresentation(when =>
+        {
+            Interlocked.Increment(ref presentCount);
+            firstPresent.TrySetResult(when - loaded);
+        });
+    };
     player.PlaybackRestarted += () => started.TrySetResult();
     player.Load(clip, null, 0, paused: true);
     await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
     await WaitForFrame(0, true);
+    var afterLoaded = await firstPresent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    if (afterLoaded < 0) throw new InvalidOperationException("Reported a frame from before file load");
 
     // Compare a continuous run before sizing or seeking resets the timing counters.
     player.Paused = false;
@@ -122,7 +135,8 @@ static async Task Check(string mode, string clip, bool enhanced)
     var frames = await Task.WhenAll(probes).WaitAsync(TimeSpan.FromSeconds(10));
     if (!IsFrame(frames[^1], false) || frames.Any(f => f.HasValue && !IsFrame(f, false)))
         throw new InvalidOperationException($"Overlapping probes returned stale pixels, last={Describe(frames[^1])}");
-    Console.WriteLine($"PASS requested={mode} actual={renderer.PathName} fallback={mode != renderer.PathName} " +
+    if (Volatile.Read(ref presentCount) != 1) throw new InvalidOperationException("First frame reported more than once");
+    Console.WriteLine($"PASS requested={mode} actual={renderer.PathName} fallback={mode != renderer.PathName} firstPresentMs={afterLoaded} " +
                       $"seeks=2 resizes=3 probes={frames.Length} readbacks={frames.Count(f => f.HasValue)}");
 
     if (mode == "finish") await SubtitleTrackTest.Run(player, clip);

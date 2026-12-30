@@ -122,6 +122,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
         Interlocked.Exchange(ref _subtitleCommand, null)?.Result.TrySetResult(false);
         Set("secondary-sid", "no");
         Set("sid", "auto");
+        Set("aid", "auto");
         _awaitingStart = true;
         _pendingStart = startMs > 0 ? startMs / 1000.0 : null;
         MpvNative.SetPropertyString(_ctx, "start", _pendingStart is { } s ? s.ToString("0.###", CultureInfo.InvariantCulture) : "none");

@@ -476,9 +476,9 @@ internal sealed partial class MpvPlayerPage : Grid
         Buffer(mpv);
         if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
         mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
+        _startup = stream.Recorder.Startup;
         var issued = mpv.Load(stream.Url.AbsoluteUri, stream.Context?.UserAgent is { Length: > 0 } agent ? new Dictionary<string, string> { ["User-Agent"] = agent } : null,
             startMs, stream.Subtitles.Select(u => u.IsFile ? u.LocalPath : u.AbsoluteUri), paused);
-        _startup = stream.Recorder.Startup;
         _startup?.Load(issued);
     }
 
@@ -756,21 +756,25 @@ internal sealed partial class MpvPlayerPage : Grid
             if (b) CancelPreload();
         });
         mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
-        mpv.FileLoaded += () => Timed(at =>
+        // Arm on the mpv thread. A busy dispatcher can miss the only frame of a paused open.
+        var queue = DispatcherQueue;
+        mpv.FileLoaded += () =>
         {
-            if (_startup is { } timing && _renderer is { } renderer)
+            var at = Environment.TickCount64;
+            var timing = _startup;
+            Ui(() =>
             {
-                timing.FileLoaded(at);
-                var queue = DispatcherQueue;
-                renderer.OnNextPresentation(when => queue.TryEnqueue(() =>
-                {
-                    if (!_closed && ReferenceEquals(timing, _startup) && ReferenceEquals(renderer, _renderer))
-                        timing.Presented(when);
-                }));
-            }
-            if (_openingMedia is null) LoadedMedia(mpv);
-            else _candidateLoaded = true;
-        });
+                timing?.FileLoaded(at);
+                if (_openingMedia is null) LoadedMedia(mpv);
+                else _candidateLoaded = true;
+            });
+            if (timing is null || !ReferenceEquals(mpv, _mpv) || _renderer is not { } renderer) return;
+            renderer.OnNextPresentation(when => queue.TryEnqueue(() =>
+            {
+                if (!_closed && ReferenceEquals(timing, _startup) && ReferenceEquals(renderer, _renderer))
+                    timing.Presented(when);
+            }));
+        };
         mpv.VideoChanged += () => Ui(VideoChanged);
         mpv.TracksChanged += () => Ui(() => { PickSubtitle(); PlaceSubtitles(); });
         mpv.SecondTextChanged += text => Ui(() =>
@@ -1483,6 +1487,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (result == DanmakuResult.Applied && _comments.Track is { } track)
         {
             _danmaku.Comments = track.Comments;
+            if (announce) ShowDanmaku(true);
             try
             {
                 _danmaku.ShiftMs = _engine.DanmakuShiftOf(target);
@@ -1503,6 +1508,7 @@ internal sealed partial class MpvPlayerPage : Grid
                 ? $"{_comments.Status}：{EngineTrialSession.Describe(e)}" : _comments.Status ?? "未匹配");
         }
         ShowDanmakuState();
+        _menu.RefreshPanel(DanmakuPanel);
     }
 
     private void ShowDanmakuState()

@@ -299,6 +299,11 @@ internal sealed partial class MpvPlayerPage
                 PlayerMenuItem.Option("关闭副字幕", second is null && TranslationText is null, () => PickSubtitle(null, true)),
                 .. tracks.Where(t => t.IsText && t.Id != now).Select(t => PlayerMenuItem.Option(TrackName(t), t.Id == second && TranslationText is null, () => PickSubtitle(t.Id, true))),
             ]));
+        p.Link("导入字幕文件", "本机", at => _menu.OpenBeside(at, "选择本机字幕", () =>
+        [
+            new("设为主字幕", PlayerIcons.Subtitles, () => _ = ImportLocalSubtitle(false)) { ClosesAll = true },
+            new("设为副字幕", PlayerIcons.SubtitlesOutlined, () => _ = ImportLocalSubtitle(true)) { ClosesAll = true },
+        ]));
         TranslationMenu(p);
         p.Divider();
         PlayerControlPanel.Segment[] Values((double, string)[] options, double value, Action<double> write, Func<string, string>? text = null) =>
@@ -466,6 +471,34 @@ internal sealed partial class MpvPlayerPage
         }
     }
 
+    private async Task ImportLocalSubtitle(bool secondary)
+    {
+        if (_dialog || _closed || !_loaded || _switching || !IsLoaded) return;
+        int request = ++_subtitleRequest;
+        _dialog = true;
+        try
+        {
+            ShowPointer(true);
+            var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(_host.Window.Id) { CommitButtonText = "载入字幕" };
+            foreach (string extension in new[] { ".srt", ".vtt", ".ass", ".ssa" }) picker.FileTypeFilter.Add(extension);
+            var file = await picker.PickSingleFileAsync();
+            if (file is null || _closed || request != _subtitleRequest || !_loaded || _switching) return;
+            var name = System.IO.Path.GetFileName(file.Path);
+            await ImportSubtitle(file.Path, name, "und", secondary, request);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (_closed || request != _subtitleRequest) return;
+            AppLog.Write($"operation=playback stage=subtitleFile outcome=failed errorCode={e.GetType().Name}");
+            Toast("无法载入字幕文件，请检查格式和读取权限");
+        }
+        finally
+        {
+            _dialog = false;
+            if (!_closed && IsLoaded) Focus(FocusState.Programmatic);
+        }
+    }
+
     private async Task<bool> ImportSubtitle(string path, string label, string language, bool secondary, int request)
     {
         if (_mpv is not { } mpv) return false;
@@ -527,7 +560,6 @@ internal sealed partial class MpvPlayerPage
             {
                 write(o.Item1);
                 ApplyDanmakuStyle();
-                ShowDanmaku(true);
                 p.Refresh();
             })).ToArray());
         Style(PlayerPreferences.DanmakuAreas, _prefs.DanmakuArea, v => _prefs.DanmakuArea = v, "显示区域");
@@ -604,7 +636,6 @@ internal sealed partial class MpvPlayerPage
                 void Load(int i)
                 {
                     if (!Same()) return;
-                    ShowDanmaku(true);
                     _ = LoadDanmaku(context, target, () => _engine.DownloadDanmaku(work, episodes[i]), announce: true,
                         shift => _engine.RememberDanmaku(target, work, episodes[i], i, shift));
                 }

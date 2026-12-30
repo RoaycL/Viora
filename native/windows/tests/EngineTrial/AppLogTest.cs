@@ -33,6 +33,7 @@ internal static class AppLogTest
         sink.Log(Level.Warn, "operation=danmaku_search serverIndex=3 errorCode=transport");
         sink.Log(Level.Warn, "emby Items stage=page offset=0 count=missing reason=malformed_page");
         sink.Log(Level.Debug, "provider=plex stage=page reason=never-log-this");
+        sink.Log(Level.Info, "operation=preload stage=handoff outcome=hit copied=65536 url=never-log-this");
         sink.Log(Level.Warn, "provider=plexish stage=page reason=never-log-this");
         sink.Log(Level.Warn, "provider=fnos operation=/private/list reason=never-log-this");
         sink.Log(Level.Warn, "operation=download stage=transfer outcome=error https://example.invalid/never-log-this reason=never-log-this");
@@ -63,7 +64,9 @@ internal static class AppLogTest
         check(Has(("mode", "Auto"), ("attempt", "2"), ("retry", "true")) && Has(("serverIndex", "3")) &&
               Has(("stage", "check"), ("retry", "proxy")) && Has(("hop", "2"), ("status", "302")) &&
               Has(("received", "100"), ("expected", "200")), "engine logs preserve bounded retry, server and update diagnostics");
-        check(engine.Length == 11 && !AppLog.Text("").Contains("never-log-this") && lines.All(l => !l.Contains("never-log-this")),
+        check(Has(("operation", "preload"), ("stage", "handoff"), ("outcome", "hit"), ("copied", "65536")),
+            "the engine reports consumed preload bytes separately from attempted reads");
+        check(engine.Length == 12 && !AppLog.Text("").Contains("never-log-this") && lines.All(l => !l.Contains("never-log-this")),
             "engine log export and disk reject private details, free text, debug and unknown provider prefixes");
         check(records.Count(r => r.GetProperty("kind").GetString() == "app") == 50 &&
             records.First().GetProperty("kind").GetString() == "start" && records.Last().GetProperty("kind").GetString() == "exit" &&

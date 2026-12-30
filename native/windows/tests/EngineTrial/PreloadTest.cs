@@ -145,9 +145,14 @@ internal sealed class PreloadTest
         var timing = new PlaybackStartup(10, 11, 13, cacheHit: true, local: false, ServerKind.Emby) { IntroReady = 16 };
         timing.Load(20);
         timing.Restarted(21);
+        timing.Presented(24);
         timing.FileLoaded(25);
         timing.Restarted(31);
+        timing.Presented(38);
         timing.Restarted(42);
+        var presentations = AppLog.Text("").Split('\n').Where(line => line.Contains("stage=present ")).ToArray();
+        check(presentations.Length == 1 && presentations[0].Contains("afterLoadedMs=13 totalMs=28 loadTick=20"),
+            "presentation time is distinct from the playback restart event");
         var logs = AppLog.Text("").Split('\n').Where(line => line.Contains("stage=startup")).ToArray();
         check(logs.Length == 1 && logs[0].Contains("info=1 cache=hit stream=2 intro=3 load=4 loaded=5 firstFrame=6 total=21 local=false serverKind=Emby"),
             "startup logs adjacent intervals once after file load, ignoring seeks");

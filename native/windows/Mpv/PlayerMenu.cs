@@ -68,6 +68,12 @@ internal sealed class PlayerMenu : Grid
     public event Action? Closed;
     public bool IsOpen => _levels.Count > 0;
 
+    public void RefreshPanel(Action<PlayerControlPanel> build)
+    {
+        if (_levels.Count != 0 && _levels[^1].Panel is PlayerControlPanel panel && panel.Builds(build))
+            panel.Refresh();
+    }
+
     public PlayerMenu()
     {
         Visibility = Visibility.Collapsed;

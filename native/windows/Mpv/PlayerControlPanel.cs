@@ -63,6 +63,8 @@ internal sealed class PlayerControlPanel : IPlayerMenuPanel
         Rebuild();
     }
 
+    public bool Builds(Action<PlayerControlPanel> build) => _build == build;
+
     /// <summary>Shows the new values; the keyboard stays on the same row.</summary>
     public void Refresh()
     {
