@@ -618,6 +618,9 @@ mod tests {
     fn versions_parse_and_order() {
         assert!(v("0.17.6-beta1").ordering(&v("0.17.6-beta2")).is_lt());
         assert!(v("0.17.6-beta2").ordering(&v("0.17.6")).is_lt());
+        // Beta numbers compare as numbers, not text: beta9 < beta10.
+        assert!(v("0.18.0-beta9+94").ordering(&v("0.18.0-beta10+95")).is_lt());
+        assert!(v("0.18.0-beta10").ordering(&v("0.18.0-beta9")).is_gt());
         assert!(v("v1.2.3+45").ordering(&v("1.2.3")).is_gt());
         assert_eq!(v("1.2.3-beta.2+7").beta, Some(2));
         assert_eq!(AppVersion::parse("1.2.3-rc1"), None);
