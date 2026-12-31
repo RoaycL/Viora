@@ -13,7 +13,7 @@ def shell(*args):
     return subprocess.check_output(["adb", "shell", *args], timeout=30, text=True)
 
 
-def system_ui_wait(tree):
+def system_dialog(tree):
     # The AOSP runner can show a system ANR over the already loaded home page.
     # Never acknowledge a dialog for Viora or click a bare "Wait" button.
     system = [n for n in tree.iter("node") if n.get("package") in ("android", "com.android.systemui")]
@@ -26,16 +26,17 @@ def system_ui_wait(tree):
     focus = re.search(r"mCurrentFocus=.*Application Not Responding: ([^}\s]+)", shell("dumpsys", "window"))
     if not focus or focus[1] != owner[dialogs.pop()]:
         return None
-    return next((n for n in system if n.get("resource-id") == "android:id/aerr_wait"
-                 and n.get("text") == "Wait" and n.get("enabled") == "true"), None)
+    for button in system:
+        if (button.get("resource-id") == "android:id/aerr_wait" and
+                button.get("text") == "Wait" and button.get("enabled") == "true"):
+            return focus[1], button
+    return None
 
 
 def find(label, *, click=False, rotation=None):
     print(f"Checking {label!r} (rotation={rotation}, tap={click})", flush=True)
     deadline = time.monotonic() + 40
-    # Quickstep can report a second ANR after the first rotation. Allow one
-    # verified system wait per lookup, without renewing the deadline.
-    waited = False
+    handled = False
     while time.monotonic() < deadline:
         time.sleep(0.7)
         path = "/data/local/tmp/viora-mobile-ui.xml"
@@ -45,14 +46,23 @@ def find(label, *, click=False, rotation=None):
         if "</hierarchy>" not in result:
             continue
         tree = ElementTree.fromstring(result)
-        if not waited and (wait := system_ui_wait(tree)) is not None:
-            waited = True
-            print(f"Emulator system dialog before {label!r}. Waiting once.", flush=True)
-            capture(f"system-ui-wait-{tree.get('rotation', 'unknown')}")
-            x1, y1, x2, y2 = map(int, re.findall(r"\d+", wait.get("bounds")))
-            if x2 <= x1 or y2 <= y1:
-                raise SystemExit("Invalid system wait button bounds.")
-            shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+        if not handled and (dialog := system_dialog(tree)) is not None:
+            handled = True
+            owner, wait = dialog
+            capture(f"system-dialog-{tree.get('rotation', 'unknown')}")
+            if owner == "com.android.launcher3":
+                # Wait reschedules Quickstep's ANR every few seconds. Stop only
+                # the stalled launcher by package, never the foreground app.
+                if shell("getprop", "ro.kernel.qemu").strip() != "1":
+                    raise SystemExit("Launcher recovery requires a disposable emulator.")
+                print("Closing unresponsive Quickstep on the upgrade emulator.", flush=True)
+                shell("am", "force-stop", "com.android.launcher3")
+            else:
+                print("Emulator System UI is not responding. Waiting once.", flush=True)
+                x1, y1, x2, y2 = map(int, re.findall(r"\d+", wait.get("bounds")))
+                if x2 <= x1 or y2 <= y1:
+                    raise SystemExit("Invalid system wait button bounds.")
+                shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
             continue
         if rotation is not None and tree.get("rotation") != str(rotation):
             continue
