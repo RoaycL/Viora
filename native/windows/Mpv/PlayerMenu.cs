@@ -61,6 +61,8 @@ internal sealed class PlayerMenu : Grid
         public double Width { get; init; }
         /// <summary>Instead of rows: a panel with its own controls (字幕).</summary>
         public IPlayerMenuPanel? Panel { get; init; }
+        /// <summary>The border that holds <see cref="Panel"/>'s view now; emptied before the view moves to a new surface.</summary>
+        public Border? Host { get; set; }
     }
 
     private readonly List<Level> _levels = [];
@@ -162,8 +164,12 @@ internal sealed class PlayerMenu : Grid
         if (level.Panel is { } panel)
         {
             panel.Rebuild();
+            // The panel keeps one view for its whole life. A XAML element can only have one parent,
+            // and FrameworkElement.Parent is not reliable once the old surface left the tree, so the
+            // surface it sat in is remembered and emptied explicitly (else Border.Child throws E_INVALIDARG).
+            if (level.Host is { } host) host.Child = null;
             if (panel.View.Parent is Border old) old.Child = null;
-            Place(level, panel.View, new Thickness(0), 22);
+            level.Host = Place(level, panel.View, new Thickness(0), 22);
             return;
         }
         var rows = new StackPanel();
@@ -193,7 +199,7 @@ internal sealed class PlayerMenu : Grid
     }
 
     /// <summary>Every popup's surface (menus, panels): the player's glass, measured and kept inside the window.</summary>
-    private void Place(Level level, UIElement body, Thickness padding, double radius)
+    private Border Place(Level level, UIElement body, Thickness padding, double radius)
     {
         var glass = PlayerUi.Popup(radius, padding, body);
         var width = level.Width > 0 ? level.Width : _width;
@@ -209,6 +215,7 @@ internal sealed class PlayerMenu : Grid
         glass.Margin = new Thickness(
             Math.Clamp(at.X, Edge, Math.Max(Edge, ActualWidth - size.Width - Edge)),
             Math.Clamp(at.Y, Edge, Math.Max(Edge, ActualHeight - size.Height - Edge)), 0, 0);
+        return PlayerUi.PopupContent(glass);
     }
 
     private Border Row(Level level, int index)
@@ -316,8 +323,12 @@ internal sealed class PlayerMenu : Grid
         }
         if (item.ClosesAll) CloseAll();
         else Pop();
+        var below = _levels.Count > 0 ? _levels[^1] : null;
         item.Run?.Invoke();
-        if (_levels.Count > 0) Fill(_levels[^1]);
+        // Show the new value in the level below. When the action opened something of its own (a panel,
+        // another menu), that level was just built: building it a second time in the same tap is what
+        // crashed 更多 → 弹幕 / 音轨 / 字幕.
+        if (below is not null && _levels.Count > 0 && ReferenceEquals(_levels[^1], below)) Fill(below);
     }
 
     /// <summary>Closes the top level; the one below shows its new values.</summary>
@@ -350,6 +361,18 @@ internal sealed class PlayerMenu : Grid
         if (collapse) Visibility = Visibility.Collapsed;
         if (notify) Closed?.Invoke();
     }
+
+#if DEBUG
+    /// <summary>Taps the top level's row named <paramref name="label"/> as a pointer would (screenshot walk).</summary>
+    internal bool ShotPick(string label)
+    {
+        if (_levels.Count == 0) return false;
+        var top = _levels[^1];
+        for (int i = 0; i < top.Items.Count; i++)
+            if (!top.Items[i].IsSection && top.Items[i].Label == label) { Activate(top, i, keyboard: false); return true; }
+        return false;
+    }
+#endif
 
     /// <summary>True when the menu used the key; it takes every navigation key while it is open.</summary>
     public bool Key(VirtualKey key)

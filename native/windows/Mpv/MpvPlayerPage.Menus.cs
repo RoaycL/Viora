@@ -208,7 +208,7 @@ internal sealed partial class MpvPlayerPage
 
     // ---- 倍速 ----
 
-    private void OpenRateMenu() => OpenMenu("倍速", RateItems, RectOf(_rateButton));
+    private void OpenRateMenu() => OpenMenu("倍速", RateItems, RectOf(_rateButton.View));
 
     private IReadOnlyList<PlayerMenuItem> RateItems() => PlayerRules.Rates.Select(r =>
         PlayerMenuItem.Option($"{r.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture)}x", Math.Abs(_rate - r) < 0.001,
@@ -750,7 +750,7 @@ internal sealed partial class MpvPlayerPage
             _info.Visibility = Visibility.Collapsed;
             _osd.Children.Add(panel);
             _seekBar.InfoPanel = panel;
-            PlayerUi.SelectTextButton(_qualityButton, true);
+            _qualityButton.Select(true);
         }
         else
         {
@@ -772,7 +772,7 @@ internal sealed partial class MpvPlayerPage
             sources.Detach();
             _osd.Children.Remove(sources);
             _seekBar.InfoPanel = _info;
-            PlayerUi.SelectTextButton(_qualityButton, false);
+            _qualityButton.Select(false);
         }
         else
         {
