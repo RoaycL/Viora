@@ -198,14 +198,42 @@ internal sealed class SnapshotTest
             "removing the last two favorites in parallel leaves a confirmed empty snapshot on a 503");
         _reply = Reply.Full;
         await session.FavoritesEverywhere();
-        session.Settings.EnableParental(12, "1234", blockUnrated: true);
+        IReadOnlyList<AggregatedTitle>? shown = null;
+        var refreshed = await session.FavoritesEverywhere(rows => shown = rows);
+        check(shown is [{ Copies: [{ Item.Id: "favorite" }] }] && ReferenceEquals(shown, refreshed.Titles),
+            "an unchanged refresh reuses the grouped favorites already on screen");
+
+        // Simulate a busy UI dispatcher. Account and parental changes can be
+        // committed while the first snapshot is waiting to reach the page.
+        async Task ChangeWhileQueued(Func<Task> change, string why)
+        {
+            var dispatcher = new PausedDispatcher();
+            var previous = SynchronizationContext.Current;
+            var leaked = false;
+            Task<(IReadOnlyList<AggregatedTitle> Titles, IReadOnlyList<string> Missed)> visit;
+            SynchronizationContext.SetSynchronizationContext(dispatcher);
+            try { visit = session.FavoritesEverywhere(rows => leaked |= rows.Count != 0); }
+            finally { SynchronizationContext.SetSynchronizationContext(previous); }
+            var deliver = await dispatcher.Pending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            try { await change(); }
+            finally { deliver(); }
+            check((await visit.WaitAsync(TimeSpan.FromSeconds(5))).Titles.Count == 0 && !leaked, why);
+        }
+        await ChangeWhileQueued(() =>
+        {
+            session.Settings.EnableParental(12, "1234", blockUnrated: true);
+            return Task.CompletedTask;
+        }, "a queued unrestricted snapshot cannot appear after kids mode is enabled");
         try { await ExpectEmpty("enabling kids mode never flashes restricted history or favorites from the visible server"); }
         finally { session.Settings.DisableParental("1234"); }
         check((await session.HistoryEverywhere()).Resume.Count == 1 && (await session.FavoritesEverywhere()).Titles.Count == 1,
             "unrestricted history and favorites load again before changing accounts");
         var id = session.ServerId!;
-        var changed = await session.SaveServer(session.Draft(id) with { Password = "replacement" });
-        check(changed.Id == id && changed.UserId == "new", "the same server and user name can resolve to a different user ID");
+        await ChangeWhileQueued(async () =>
+        {
+            var changed = await session.SaveServer(session.Draft(id) with { Password = "replacement" });
+            check(changed.Id == id && changed.UserId == "new", "the same server and user name can resolve to a different user ID");
+        }, "a queued snapshot cannot cross a user ID change");
         _reply = Reply.Empty;
         await ExpectEmpty("a replacement account never sees the previous owner's history or favorites, even in the first callback");
 

@@ -246,7 +246,8 @@ internal fun MobileActivity.manageServer(id: String) {
                 app.refresh()
             }
             section("片库")
-            toggle("参与跨服资源聚合", server.aggregate) { browser.setAggregate(id, it) }
+            toggle("参与全局搜索", !browser.local("search_excluded.$id")) { browser.setLocal("search_excluded.$id", !it) }
+            toggle("参与同片查找", server.aggregate) { browser.setAggregate(id, it) }
             entry(if (server.indexEnabled) "停用索引" else "启用索引", "电影 ${server.movieCount ?: "—"}  ·  剧集 ${server.seriesCount ?: "—"}", Icon.VIDEO_LIBRARY_OUTLINED, MINT) {
                 fun change() = app.work {
                     try { browser.setIndexed(id, !server.indexEnabled) } finally {

@@ -297,7 +297,7 @@ fn search_by_chinese_pinyin_and_initials() {
 }
 
 #[test]
-fn detail_copies_match_any_shared_id_or_normalized_alias_and_year() {
+fn detail_copies_reject_conflicts_even_when_another_id_matches() {
     let store = seeded();
     let movie = |id, name, year, tmdb| item(id, name, ItemKind::Movie, year, tmdb, 1);
     let mut rows = vec![
@@ -330,7 +330,7 @@ fn detail_copies_match_any_shared_id_or_normalized_alias_and_year() {
         .map(|c| c.item.id)
         .collect();
     result.sort();
-    assert_eq!(result, ["alias", "imdb", "name", "tmdb", "tvdb"]);
+    assert_eq!(result, ["alias", "name", "tmdb", "tvdb"]);
 }
 
 #[test]
@@ -1071,4 +1071,212 @@ fn explicit_compaction_preserves_search_and_never_overwrites_a_busy_catalog() {
     drop(db);
     drop(store);
     std::fs::remove_file(path).unwrap();
+}
+
+fn movie_probe() -> TitleProbe {
+    TitleProbe {
+        kind: ItemKind::Movie,
+        name: "沙丘".into(),
+        original_title: Some("Dune".into()),
+        year: Some(2021),
+        tmdb_id: None,
+        imdb_id: None,
+        tvdb_id: None,
+    }
+}
+
+#[test]
+fn ambiguous_alias_cannot_bridge_ids_or_remakes_in_either_order() {
+    use viora_engine::index::{confirmed_copies, same_playback_item, same_title};
+    let movie = |id, name, year, tmdb| item(id, name, ItemKind::Movie, year, tmdb, 1);
+    let mut a = movie("a", "沙丘", 2021, Some("1"));
+    a.original_title = Some("DUNE".into());
+    let weak = movie("b", "Dune!", 2021, None);
+    let b = movie("c", "Dune", 2021, Some("2"));
+    assert!(same_title(a.clone(), weak.clone()));
+    assert!(same_playback_item(a.clone(), weak.clone(), false));
+    let rows = vec![
+        copy("s", a.clone()),
+        copy("t", weak.clone()),
+        copy("u", b.clone()),
+    ];
+    assert_eq!(
+        ids(&group_titles(rows.clone())),
+        [vec!["s/a", "t/b"], vec!["u/c"]]
+    );
+    for reversed in [false, true] {
+        let mut candidates = rows.clone();
+        if reversed {
+            candidates.reverse();
+        }
+        assert!(confirmed_copies(movie_probe(), candidates.clone()).is_empty());
+        let probe = TitleProbe {
+            tmdb_id: Some("1".into()),
+            ..movie_probe()
+        };
+        let versions = confirmed_copies(probe, candidates);
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().all(|v| v.item.id != "c"));
+    }
+    let neighbor = movie("d", "Dune", 2022, None);
+    assert!(same_title(a.clone(), neighbor.clone()));
+    assert!(!same_playback_item(a.clone(), neighbor.clone(), false));
+    let probe = TitleProbe {
+        year: None,
+        ..movie_probe()
+    };
+    assert!(confirmed_copies(
+        probe,
+        vec![
+            copy("x", neighbor),
+            copy("y", movie("e", "Dune", 1984, None))
+        ]
+    )
+    .is_empty());
+
+    let mut other = a.clone();
+    other.imdb_id = Some("tt2".into());
+    a.imdb_id = Some("tt1".into());
+    assert!(!same_title(a.clone(), other.clone()));
+    assert!(!same_playback_item(a.clone(), other.clone(), true));
+    assert_eq!(group_titles(vec![copy("s", a), copy("t", other)]).len(), 2);
+}
+
+#[test]
+fn episode_preferences_belong_to_the_show_and_handover_checks_sequence() {
+    use viora_engine::index::{playback_title_key, same_playback_item};
+    let mut ep = item("e", "第 1 集", ItemKind::Episode, 2024, Some("87"), 0);
+    ep.season_number = Some(2);
+    ep.episode_number = Some(1);
+    ep.series_id = Some("local".into());
+    let mut remote = ep.clone();
+    remote.series_id = Some("elsewhere".into());
+    remote.id = "other".into();
+    assert_eq!(playback_title_key(ep.clone()), "episode:series:local");
+    assert!(same_playback_item(ep.clone(), remote.clone(), false));
+    remote.tmdb_id = None;
+    assert!(!same_playback_item(ep.clone(), remote.clone(), false));
+    assert!(same_playback_item(ep.clone(), remote.clone(), true));
+    remote.episode_number = Some(2);
+    assert!(!same_playback_item(ep.clone(), remote.clone(), true));
+    remote.episode_number = Some(1);
+    remote.season_number = Some(1);
+    assert!(!same_playback_item(ep.clone(), remote.clone(), true));
+    remote.season_number = Some(2);
+    remote.tmdb_id = Some("88".into());
+    assert!(!same_playback_item(ep.clone(), remote, true));
+    ep.series_id = None;
+    assert_eq!(playback_title_key(ep), "episode:item:e");
+    let title = item("x", "Dune", ItemKind::Movie, 2021, Some("87"), 0);
+    assert_eq!(playback_title_key(title), "movie:tmdb:87");
+    let mut series = item("x", "ＤＵＮＥ！", ItemKind::Series, 2021, None, 0);
+    assert_eq!(playback_title_key(series.clone()), "series:year:2021:dune");
+    series.year = None;
+    assert!(playback_title_key(series).is_empty());
+}
+
+#[test]
+fn parent_lookup_is_server_local_and_expires_on_account_replacement() {
+    let store = seeded();
+    let lookup = |s: &str| store.index_item(s.into(), "1".into());
+    let a = lookup("a").unwrap().unwrap();
+    assert_eq!(a.kind, ItemKind::Series);
+    assert!(lookup("b").unwrap().is_none());
+    assert!(lookup(" ").is_err());
+    store
+        .bind_index_accounts([("a".into(), "new".into())].into())
+        .unwrap();
+    assert!(lookup("a").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn copy_search_keeps_partial_and_empty_success_but_surfaces_total_failure() {
+    let (base, _) = serve(Box::new(|seen| {
+        match query(&seen.target, "SearchTerm").as_deref() {
+            Some("Dune") => (
+                200,
+                json!({"Items":[{"Name":"Dune","Type":"Movie","Id":"m","ProductionYear":2021}]})
+                    .to_string(),
+            ),
+            Some("empty") => (200, json!({"Items":[]}).to_string()),
+            _ => (503, "{}".into()),
+        }
+    }));
+    let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+    account.restore("u".into(), "tok".into()).await.unwrap();
+    let mut probe = movie_probe();
+    assert_eq!(
+        account.search_copies(probe.clone()).await.unwrap()[0].id,
+        "m"
+    );
+    probe.original_title = Some("empty".into());
+    assert!(account
+        .search_copies(probe.clone())
+        .await
+        .unwrap()
+        .is_empty());
+    probe.original_title = Some("also-fails".into());
+    assert!(account.search_copies(probe.clone()).await.is_err());
+    probe.original_title = None;
+    assert!(account.search_copies(probe).await.is_err());
+}
+
+#[tokio::test]
+async fn id_lookup_only_follows_an_empty_search_and_rechecks_unfiltered_rows() {
+    for kind in [ServerKind::Emby, ServerKind::Jellyfin] {
+        let (base, log) = serve(Box::new(|seen| {
+            let response = if query(&seen.target, "AnyProviderIdEquals").is_some() {
+                // A server can silently ignore the filter and return a whole page.
+                json!({"Items":[
+                    {"Id":"ok","Type":"Movie","Name":"Another Translation","ProviderIds":{"Tmdb":"42","Imdb":"tt1"}},
+                    {"Id":"ok","Type":"Movie","Name":"Duplicate","ProviderIds":{"Tmdb":"42"}},
+                    {"Id":"conflict","Type":"Movie","Name":"Dune","ProviderIds":{"Tmdb":"10","Imdb":"tt1"}},
+                    {"Id":"no-id","Type":"Movie","Name":"Dune","ProductionYear":2021},
+                    {"Id":"series","Type":"Series","Name":"Dune","ProviderIds":{"Tmdb":"42"}}
+                ]})
+            } else {
+                match query(&seen.target, "SearchTerm").as_deref() {
+                    Some("hit") => {
+                        json!({"Items":[{"Id":"direct","Name":"hit","Type":"Movie","ProviderIds":{"Tmdb":"42"}}]})
+                    }
+                    Some("down" | "unavailable") => return (503, "{}".into()),
+                    _ => json!({"Items":[]}),
+                }
+            };
+            (200, response.to_string())
+        }));
+        let account = ServerAccount::new(kind, base, "me".into(), identity()).unwrap();
+        account.restore("u".into(), "tok".into()).await.unwrap();
+        let mut probe = TitleProbe {
+            tmdb_id: Some(" 42 ".into()),
+            imdb_id: Some("tt1".into()),
+            tvdb_id: Some("12,tmdb.10".into()),
+            ..movie_probe()
+        };
+        let translated = account.search_copies(probe.clone()).await.unwrap();
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].id, "ok");
+        probe.name = "hit".into();
+        assert_eq!(
+            account.search_copies(probe.clone()).await.unwrap()[0].id,
+            "direct"
+        );
+        probe.name = "down".into();
+        probe.original_title = Some("unavailable".into());
+        assert!(account.search_copies(probe).await.is_err());
+        let requests = log.lock().unwrap();
+        let filters: Vec<_> = requests
+            .iter()
+            .filter(|r| query(&r.target, "AnyProviderIdEquals").is_some())
+            .collect();
+        assert_eq!(filters.len(), 1);
+        let url = &filters[0].target;
+        assert_eq!(
+            query(url, "AnyProviderIdEquals").as_deref(),
+            Some("tmdb.42,imdb.tt1")
+        );
+        assert_eq!(query(url, "Limit").as_deref(), Some("20"));
+        assert!(query(url, "SearchTerm").is_none());
+        assert!(query(url, "Fields").unwrap().contains("ProviderIds"));
+    }
 }

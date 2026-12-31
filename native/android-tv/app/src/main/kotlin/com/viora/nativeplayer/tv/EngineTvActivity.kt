@@ -410,9 +410,8 @@ class EngineTvActivity : ComponentActivity() {
         if (page === top && !stage.covered && (currentFocus == null || !bar.hasFocus() && !page.view.hasFocus())) page.focusFirst()
     }
 
-    internal fun play(o: PlayerSource, startMs: Long? = null) {
-        browser.rememberServer(o.item, o.serverId)
-        startActivity(EnginePlayerActivity.intent(this, o, startMs))
+    internal fun play(o: PlayerSource, startMs: Long? = null, manual: Boolean = false) {
+        startActivity(EnginePlayerActivity.intent(this, o, startMs, manual))
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

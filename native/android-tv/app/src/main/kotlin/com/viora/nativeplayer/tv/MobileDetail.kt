@@ -125,7 +125,8 @@ private class MobileDetail(
                         val target = selection.episode
                         if (target?.number != null) {
                             for (item in browser.episodesOf(copy)) {
-                                if (item.episodeNumber == target.number && (item.seasonNumber ?: 1) == target.season)
+                                if (item.episodeNumber == target.number && (item.seasonNumber ?: 1) == target.season &&
+                                    uniffi.viora_engine.samePlaybackItem(first.item, item, true))
                                     loadSource(ServerItem(copy.serverId, item))
                             }
                         }
@@ -204,7 +205,8 @@ private class MobileDetail(
         if (!series) {
             // The local title index omits the other server's playback position.
             if (!own && copy.item.kind == ItemKind.MOVIE) request {
-                loadSource(ServerItem(copy.serverId, browser.item(copy.serverId, copy.item.id)))
+                val refreshed = browser.item(copy.serverId, copy.item.id)
+                if (uniffi.viora_engine.samePlaybackItem(copy.item, refreshed, false)) loadSource(ServerItem(copy.serverId, refreshed))
             } else loadSource(copy)
             return
         }
@@ -320,11 +322,12 @@ private class MobileDetail(
         val available = sources.toList()
         val server = home?.serverId
         rendering = app.work {
-            val ranked = withContext(Dispatchers.IO) { browser.ranked(available, server) }
+            var reason = ""
+            val ranked = withContext(Dispatchers.IO) { browser.ranked(available, server) { reason = it } }
             val chosen = selection.selected(ranked)
             val position = chosen?.let { quietly { withContext(Dispatchers.IO) { browser.resumeAcross(ranked, it) } } }
             val state = chosen?.takeIf(::downloadable)?.let { quietly { withContext(Dispatchers.IO) { browser.downloadOf(it, app.downloadDir)?.state } } }
-            draw(ranked, chosen, position, state)
+            draw(ranked, chosen, position, state, reason)
         }
     }
 
@@ -340,7 +343,7 @@ private class MobileDetail(
         }, linear(FILL))
     }
 
-    private fun draw(ranked: List<PlayerSource>, chosen: PlayerSource?, position: Long?, state: DownloadState?): Unit = with(app) {
+    private fun draw(ranked: List<PlayerSource>, chosen: PlayerSource?, position: Long?, state: DownloadState?, reason: String = ""): Unit = with(app) {
         controls.removeAllViews()
         versions.removeAllViews()
         downloadButton?.let(actions::removeView)
@@ -357,8 +360,7 @@ private class MobileDetail(
                     if (browser.localCopy(chosen.serverId, chosen.item.id, chosen.accountScope, chosen.source.id) == null)
                         browser.requireOwner(chosen.serverId, chosen.accountScope)
                     val start = ms ?: browser.resumeAcross(ranked, chosen)
-                    browser.rememberServer(chosen.item, chosen.serverId)
-                    play(EnginePlayerActivity.intent(app, chosen, start))
+                    play(EnginePlayerActivity.intent(app, chosen, start, selection.manual))
                 }
             }
             controls.addView(row {
@@ -378,7 +380,8 @@ private class MobileDetail(
         }
         if (ranked.isNotEmpty()) {
             fun caption(o: PlayerSource) = "${o.serverName} · ${EngineBrowser.versionCaption(o.source)}"
-            val title = if (ranked.size == 1) "播放版本" else "切换版本 · ${ranked.size} 个"
+            val why = if (selection.manual) "手动选择" else reason
+            val title = if (ranked.size == 1) "播放版本" else "切换版本 · ${ranked.size} 个 · $why"
             versions.addView(row(title, chosen?.let(::caption) ?: "上次选择的版本不可用，请重新选择", Icon.SWAP_HORIZ) {
                 app.versionPage(ranked, chosen) { picked ->
                     selection.choose(picked)

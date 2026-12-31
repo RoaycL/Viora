@@ -47,7 +47,7 @@ internal sealed partial class ShellWindow
             ("弹幕字号 / 不透明度 / 显示区域 / 速度", Danmaku, "字号 透明度 区域 速度 大小"), ("顶部 / 底部弹幕、繁简转换、弹幕颜色", Danmaku, "繁简 颜色 固定弹幕"),
             ("弹幕屏蔽词", Danmaku, "屏蔽 关键词 剧透"),
             ("播放 UA", Servers, "User-Agent UA 客户端"), ("客户端名称 / 设备名称", Servers, "Emby Jellyfin 设备"), ("API 与图片请求也使用播放 UA", Servers, "UA"),
-            ("聚合搜索", Servers, "搜索 服务器"), ("本地索引", Servers, "索引 搜索 拼音"), ("压缩本地数据库", Servers, "索引 磁盘 空间 清理 SQLite VACUUM"),
+            ("参与全局搜索", Servers, "聚合搜索 搜索 服务器"), ("参与同片查找", Servers, "聚合 播放 片源 服务器"), ("本地索引", Servers, "索引 搜索 拼音"), ("压缩本地数据库", Servers, "索引 磁盘 空间 清理 SQLite VACUUM"),
             ("反向代理", Network, "代理 proxy emby-reverse-proxy-go 线路"), ("跟随 Windows 系统代理", Network, "系统代理 Clash VPN proxy"),
             ("TMDB API", Network, "TMDB API Key 元数据 推荐 中文标题"), ("评分", Network, "OMDb Trakt MDBList IMDb 烂番茄"),
             ("在线字幕", Network, "字幕 射手网 assrt OpenSubtitles 下载 token 账号"), ("片头片尾数据库", Network, "TheIntroDB 代理"),

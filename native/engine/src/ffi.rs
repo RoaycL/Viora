@@ -58,6 +58,22 @@ impl Client {
         }
     }
 
+    pub(crate) async fn search(&self, term: &str, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        dispatch!(self, "search", c => c.search(term, limit).await)
+    }
+
+    pub(crate) async fn search_provider_ids(&self, ids: &str) -> Result<Vec<MediaItem>, Error> {
+        let Client::Emby(c) = self else {
+            return Ok(Vec::new());
+        };
+        let reply = c.search_provider_ids(ids).await;
+        match reply {
+            // Older servers can reject this optional filter.
+            Err(Error::InvalidArgument(_) | Error::ItemUnavailable(_)) => Ok(Vec::new()),
+            other => traced(self.name(), "search_provider_ids", other),
+        }
+    }
+
     async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
         dispatch!(self, "resume", c => c.resume(limit).await)
     }
@@ -126,6 +142,7 @@ fn limit_arg(limit: i32) -> Result<(), Error> {
 pub struct ServerAccount {
     client: RwLock<Client>,
     ratings_scope: OnceLock<String>,
+    address: String,
     kind: ServerKind,
     username: String,
 }
@@ -143,6 +160,17 @@ impl ServerAccount {
             Client::Plex(c) => c.session().map(|s| s.user_id.clone()),
             Client::Fnos(c) => c.session().map(|s| s.user_id),
         }
+    }
+
+    // Plex and fnOS reuse the device ID across servers. A marker read must
+    // belong to the current server and signed-in user, including after restore.
+    fn segment_scope(&self, client: &Client) -> String {
+        crate::store::account_scope(
+            self.address.clone(),
+            self.kind,
+            self.username.clone(),
+            Self::user_id(client),
+        )
     }
 
     fn verify_owner(&self, client: &Client, server: &str, scope: &str) -> Result<(), Error> {
@@ -197,7 +225,13 @@ impl ServerAccount {
         }
     }
 
-    fn kids(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
+    // One read guard for every term and the optional ID query. A restore
+    // must not mix results from different users into a single list.
+    pub(crate) async fn copy_client(&self) -> tokio::sync::RwLockReadGuard<'_, Client> {
+        self.client.read().await
+    }
+
+    pub(crate) fn kids(&self, items: Vec<MediaItem>) -> Vec<MediaItem> {
         crate::parental::filter(self.scope(), items)
     }
 
@@ -293,6 +327,7 @@ impl ServerAccount {
         Ok(Arc::new(Self {
             client: RwLock::new(client),
             ratings_scope: OnceLock::new(),
+            address,
             kind,
             username,
         }))
@@ -454,7 +489,7 @@ impl ServerAccount {
             return Ok(vec![]);
         }
         let client = self.client.read().await;
-        dispatch!(&*client, "search", c => c.search(term, limit).await).map(|v| self.kids(v))
+        client.search(term, limit).await.map(|v| self.kids(v))
     }
 
     pub async fn item(&self, id: String) -> Result<MediaItem, Error> {
@@ -471,10 +506,12 @@ impl ServerAccount {
         duration_ms: i64,
         config: SegmentConfig,
     ) -> Result<Vec<segments::SkipSegment>, Error> {
+        id_arg("item.id", &item.id)?;
         let Some(lookup) = Lookup::new(&item, &item, duration_ms) else {
             return Ok(vec![]);
         };
-        let account = self.device_id().await;
+        let client = self.client.read().await;
+        let account = self.segment_scope(&client);
         Ok(segments::cached(&store, &config, &lookup, &account, &source_id)?.unwrap_or_default())
     }
 
@@ -506,13 +543,15 @@ impl ServerAccount {
         // The databases know a series by the series' ids, not the episode's.
         let online = config.providers.iter().any(|p| p.enabled);
         let title = match (&item.kind, &item.series_id) {
-            (ItemKind::Episode, Some(series)) if online => {
+            (ItemKind::Episode, Some(series)) if online && !series.trim().is_empty() => {
                 let read = dispatch!(&*client, "item", c => c.item(series).await);
-                read.unwrap_or_else(|_| MediaItem {
-                    tmdb_id: None,
-                    imdb_id: None,
-                    ..item.clone()
-                })
+                read.ok()
+                    .filter(|title| title.kind == ItemKind::Series && title.id == *series)
+                    .unwrap_or_else(|| MediaItem {
+                        tmdb_id: None,
+                        imdb_id: None,
+                        ..item.clone()
+                    })
             }
             (ItemKind::Episode, _) => MediaItem {
                 tmdb_id: None,
@@ -528,11 +567,7 @@ impl ServerAccount {
                 from_cache: false,
             });
         };
-        let account = match &*client {
-            Client::Emby(c) => c.device_id().to_owned(),
-            Client::Plex(c) => c.device_id().to_owned(),
-            Client::Fnos(c) => c.device_id().to_owned(),
-        };
+        let account = self.segment_scope(&client);
         let markers = async { dispatch!(&*client, "markers", c => c.markers(&item.id).await) };
         segments::resolve(
             &store,

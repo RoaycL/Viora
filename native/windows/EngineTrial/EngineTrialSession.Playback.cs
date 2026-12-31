@@ -15,6 +15,7 @@ internal sealed class PlaybackStartup(long started, long info, long stream, bool
 {
     public long IntroReady { get; set; }
     private long _load;
+    public long? StartDelay(long at) => !_reported && _loaded is not null && at >= _load ? at - _load : null;
     private long? _loaded;
     private bool _reported;
 
@@ -75,11 +76,13 @@ internal sealed partial class EngineTrialSession
     // Each server item has one bookmark. Use the chosen file's duration even
     // when an earlier entry for the same item is a different cut.
     public long ResumeAt(IEnumerable<PlayerSource> options, PlayerSource? chosen) =>
-        _store.ResumeAcross(options.DistinctBy(o => (o.ServerId, o.Item.Id)).Select(o =>
+        _store.ResumeAcross(options.Where(o => chosen is null || chosen.SharesTimeline(o)).DistinctBy(o => (o.ServerId, o.Item.Id)).Select(o =>
         {
             var selected = chosen is not null && o.ServerId == chosen.ServerId && o.Item.Id == chosen.Item.Id;
             var version = selected ? chosen! : o;
-            return new ResumeCopy(ScopeOf(o.ServerId), o.Item.Id, version.Item.UserData, selected, version.RuntimeMs);
+            var scope = ScopeOf(o.ServerId);
+            if (version.Owner is not null && version.Owner != scope) scope = "";
+            return new ResumeCopy(scope, o.Item.Id, version.Item.UserData, selected, version.RuntimeMs);
         })
             .Where(copy => copy.AccountScope.Length > 0).ToArray());
 
@@ -138,7 +141,7 @@ internal sealed partial class EngineTrialSession
         if (playback.Session is { } session)
         {
             CheckCurrent(session);
-            run = _store.OpenPlayback(session.ServerId, ScopeOf(session.ServerId), session.Account, playback.Source, playback.PlaySessionId, null);
+            run = _store.OpenPlayback(session.ServerId, ScopeOf(session.ServerId), session.Transport, playback.Source, playback.PlaySessionId, null);
         }
         else if (playback.Download is { State: DownloadState.Done } entry)
         {
@@ -184,6 +187,11 @@ internal sealed partial class EngineTrialSession
                 if (!playback.Offline) engine.Owner(playback);
                 flush = kind == ReportKind.Stopped ? run.RecordStop(ms, ended, durationMs) : run.Record(kind, ms, paused, ended);
                 LastPosition = ms;
+                if (kind == ReportKind.Start && !playback.Offline && playback.Session is { RememberChoice: true })
+                {
+                    try { engine.RememberServer(playback.Item, playback.ServerId); }
+                    catch (EngineException error) { AppLog.Write($"operation=playback stage=preference outcome=failed errorCode={error.GetType().Name}"); }
+                }
                 if (!flush) return;
                 Interlocked.Increment(ref _references);
                 await run.Flush();

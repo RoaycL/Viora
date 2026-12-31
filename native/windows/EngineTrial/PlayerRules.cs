@@ -193,7 +193,6 @@ internal static class PlayerRules
     {
         if (item.Kind == ItemKind.Episode)
         {
-            if (!string.IsNullOrWhiteSpace(item.SeriesName)) return (item.Kind, null, "name", item.SeriesName, null);
             if (!string.IsNullOrWhiteSpace(item.SeriesId)) return (item.Kind, server, "series", item.SeriesId, null);
         }
         else
@@ -237,8 +236,27 @@ internal static class PlayerRules
         return all.OrderBy(s => s.Key == 0 ? int.MaxValue : s.Key).Select(s => (s.Key, s.Value)).ToList();
     }
 
+    internal static long Preference(MediaSource source, SourceOrder order) => order switch
+    {
+        SourceOrder.Bitrate => Math.Max(0, source.Bitrate ?? 0),
+        SourceOrder.Hdr => Range(source) != "SDR" ? 1 : 0,
+        SourceOrder.Subtitle or SourceOrder.Bilingual => source.Streams.Any(s =>
+            s.Kind == StreamKind.Subtitle && PreferredSubtitle(s, order == SourceOrder.Bilingual)) ? 1 : 0,
+        _ => 0,
+    };
+
+    private static bool PreferredSubtitle(MediaStream stream, bool bilingual)
+    {
+        var title = stream.Title?.ToLowerInvariant() ?? "";
+        var dual = title.Contains("双语") || title.Contains("雙語") || title.Contains("中英") || title.Contains("英中") ||
+            title.Contains("bilingual") || title.Contains("chs&eng") || title.Contains("cht&eng");
+        if (bilingual || dual) return dual;
+        return stream.Language?.ToLowerInvariant().Split('-', '_')[0] is "zh" or "chi" or "zho" or "chs" or "cht" or "cmn"
+            || title.Contains("中文") || title.Contains("简体") || title.Contains("繁體") || title.Contains("繁体");
+    }
+
     /// <summary>
-    /// 资源排序 (lib/data/aggregate/sources.dart): the server this title was last watched on, then by <paramref name="order"/>.
+    /// 指定服务器优先于该作品的上次选择，再按资源偏好排序。
     /// 画质: resolution, line speed, bitrate, with the server being browsed first; 速度: line speed first; 指定服务器: that one first.
     /// Lines within 80 ms of the fastest remaining measurement share a band.
     /// </summary>
@@ -252,7 +270,8 @@ internal static class PlayerRules
         var rows = options.DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id)).Select(o =>
         {
             var quality = Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 };
-            var priority = (o.ServerId == first, order == SourceOrder.Server && o.ServerId == pinned, order == SourceOrder.Speed ? 0 : quality);
+            var priority = (order == SourceOrder.Server && o.ServerId == pinned, o.ServerId == first,
+                Preference(o.Source, order), order == SourceOrder.Speed ? 0 : quality);
             long ms = latency?.Invoke(o.ServerId) is >= 0 and int measured ? measured : long.MaxValue;
             return (Source: o, Priority: priority, Ms: ms, Quality: quality);
         }).ToArray();

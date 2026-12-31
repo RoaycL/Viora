@@ -69,6 +69,12 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
     public ServerAccount Account => account;
     public MediaItem Item => item;
     public PlaybackInfo Info => info;
+    public bool RememberChoice { get; set; } = true;
+    public string? LineId { get; init; }
+    // A temporary route belongs to this viewing only. Never replace the shell's
+    // login, persist an automatic fallback or close a still playing stream.
+    public ServerAccount? Route { get; init; }
+    public ServerAccount Transport => Route ?? Account;
     public bool InfoCacheHit { get; init; }
     private PreparedHead? _head;
     public PreparedHead? Head { init => _head = value; }
@@ -130,6 +136,7 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
             // The last UniFFI handle drops LocalStream, which stops the listener.
             foreach (var relay in _relays) relay.Dispose();
             _relays.Clear();
+            Route?.Dispose();
         }
     }
 }
@@ -624,14 +631,15 @@ internal sealed partial class EngineTrialSession : IDisposable
         {
             var session = await next.Login(password);
             var libraries = await next.Libraries();
-            _account = next;
-            _userId = session.UserId;
-            ServerId = Remember(kind, url, user, password);
-            if (ServerId is not null)
+            var id = Remember(kind, url, user, password);
+            if (id is not null)
             {
-                _secrets.Put(SessionKey + ServerId, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
-                _ = ReplayPlayback(ServerId, next);
+                _secrets.Put(SessionKey + id, JsonSerializer.Serialize(new { userId = session.UserId, token = session.Token }));
+                // The index and manual marks must agree on the same signed-in account.
+                Change(id, record => record with { UserId = session.UserId });
             }
+            (_account, _userId, ServerId) = (next, session.UserId, id);
+            if (id is not null) _ = ReplayPlayback(id, next);
             return libraries;
         }
         catch
@@ -1043,7 +1051,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         async Task<IndexReply> Primary()
         {
-            if (!await ready || ServerId != primary || !all && (primary is null || Record(primary)?.Aggregate != true)) return new(false);
+            if (primary is not null && skipped?.Contains(primary) == true || !await ready || ServerId != primary || !all && (primary is null || Record(primary)?.Aggregate != true)) return new(false);
             return new(await EnsureIndex());
         }
         return [Primary(), .. PrepareOtherServers(all, primary, skipped)];
@@ -1116,14 +1124,16 @@ internal sealed partial class EngineTrialSession : IDisposable
     public Task<MediaItem[]> Episodes(MediaItem series) => Account.Episodes(series.Id, null);
 
     /// <summary>Bind the picker and all subsequent requests to the selected server and sign-in.</summary>
-    public async Task<PlaybackSession> Versions(ServerItem selected, bool allowSide = false, bool nextEpisode = false)
+    public async Task<PlaybackSession> Versions(ServerItem selected, bool allowSide = false, bool nextEpisode = false,
+        bool refresh = false, string? lineId = null)
     {
         if (!allowSide && selected.ServerId != ServerId) throw new FormException("请先切换到影片所在的服务器");
         // A signed-in side can already serve results while the primary is offline.
         var account = await CardAccount(selected.ServerId) ?? throw new FormException("这台服务器没有登录");
         var origin = _account;
+        if (lineId is not null) return await OnPlaybackLine(selected, account, lineId);
         var prepared = _playbackInfo.Take(account, selected.Item.Id, nextEpisode, out var head);
-        var cached = Options.Preload ? prepared : null;
+        var cached = !refresh && Options.Preload ? prepared : null;
         PlaybackInfo? info = null;
         if (cached is not null)
         {
@@ -1136,6 +1146,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         if (info.Sources.Length == 0) throw new FormException("服务器没有可播放的版本");
         var session = new PlaybackSession(selected.ServerId, account, selected.Item, info, _identity, origin)
         {
+            LineId = Record(selected.ServerId) is { } server ? VioraEngineMethods.BestLine(server)?.Id : null,
             InfoCacheHit = cached is not null,
             Head = cached is not null ? head : null,
         };
@@ -1143,22 +1154,47 @@ internal sealed partial class EngineTrialSession : IDisposable
         return session;
     }
 
+    private async Task<PlaybackSession> OnPlaybackLine(ServerItem selected, ServerAccount account, string lineId)
+    {
+        var id = selected.ServerId;
+        if (id != ServerId || Record(id) is not { } server || !VioraEngineMethods.ParentalServerVisible(server)
+            || server.Lines.FirstOrDefault(l => l.Id == lineId) is not { } line)
+            throw new FormException("线路已变更，请重新选择");
+        if (SavedSession(id) is not { } login || login.UserId != _userId)
+            throw new FormException("登录信息已变更，请重新登录后再切换线路");
+        var address = VioraEngineMethods.LineAddress(line, Settings.ProxyBase);
+        var route = new ServerAccount(server.Kind, address, server.Username, IdentityFor(server));
+        try
+        {
+            await route.Restore(login.UserId, login.Token).WaitAsync(SideTimeout);
+            var info = await route.PlaybackInfo(selected.Item.Id, true).WaitAsync(SideTimeout);
+            if (info.Sources.Length == 0) throw new FormException("此线路没有可播放的版本");
+            var session = new PlaybackSession(id, account, selected.Item, info, _identity, account)
+            {
+                LineId = line.Id, Route = route,
+            };
+            CheckCurrent(session);
+            if (Record(id) is not { } current || !current.Lines.Any(l => l.Id == line.Id && l.Url == line.Url && l.Proxied == line.Proxied))
+                throw new FormException("线路已变更，请重新选择");
+            return session;
+        }
+        catch { route.Dispose(); throw; }
+    }
+
     public void ActivatePlayback(PlaybackSession session)
     {
         CheckCurrent(session);
         if (session.ServerId != ServerId) MakeCurrent(session.ServerId, session.Account);
-        try { RememberServer(session.Item, session.ServerId); }
-        catch (EngineException error) { AppLog.Write($"operation=playback stage=preference outcome=failed errorCode={error.GetType().Name}"); }
     }
 
     private ServerAccount Owner(TrialPlayback playback) =>
         playback.Session is { } session && ReferenceEquals(session.Account, AccountOf(session.ServerId))
-            ? session.Account : throw new FormException("原播放账号已退出，请重新打开影片");
+            ? session.Transport : throw new FormException("原播放账号已退出，请重新打开影片");
 
     /// <summary>Only an unspecified version may default to the first one.</summary>
     private static MediaSource SelectSource(PlaybackInfo info, string? sourceId) =>
         info.Sources.FirstOrDefault(s => sourceId is null || s.Id == sourceId)
-        ?? throw new FormException("所选版本已不可用，请重新选择版本");
+        ?? throw new VersionUnavailable();
 
     public void CheckCurrent(PlaybackSession session)
     {
@@ -1170,7 +1206,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     public async Task<TrialPlayback> Open(PlaybackSession session, string? sourceId = null, long? atMs = null)
     {
         CheckCurrent(session);
-        var account = session.Account;
+        var account = session.Transport;
         var item = session.Item;
         var info = session.Info;
         var source = SelectSource(info, sourceId);

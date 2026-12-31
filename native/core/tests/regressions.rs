@@ -227,3 +227,23 @@ fn playback_target_clamps_after_wide_arithmetic_and_rejects_invalid_config() {
         assert_eq!(playback_buffer_bytes(mib, heap, ram, false, true), None);
     }
 }
+
+#[test]
+fn explicit_server_wins_and_memory_is_used_if_that_server_is_unavailable() {
+    let make = |server, quality| Source {
+        account: "user",
+        item: "film",
+        version: "video",
+        server,
+        latency_ms: None,
+        quality,
+        bitrate: 0,
+    };
+    let mut sources = [make("last", 2), make("highest", 3), make("pinned", 1)];
+    let order = Order::Server { pinned: "pinned" };
+    rank(&mut sources, order, Some("last")).unwrap();
+    assert_eq!(sources.map(|s| s.server), ["pinned", "last", "highest"]);
+    let mut online = [sources[2], sources[1]];
+    rank(&mut online, order, Some("last")).unwrap();
+    assert_eq!(online.map(|s| s.server), ["last", "highest"]);
+}

@@ -110,10 +110,10 @@ internal class CardMaker(private val app: EngineTvActivity) {
     }
 
     /** One title that may be on several servers: says on how many. */
-    fun poster(t: AggregatedTitle, changed: (() -> Unit)? = null): Card {
+    fun poster(t: AggregatedTitle, names: Map<String, String>? = null, changed: (() -> Unit)? = null): Card {
         val o = t.copies.first()
         val servers = t.copies.map { it.serverId }.distinct()
-        val where = if (servers.size > 1) "${servers.size} 台服务器" else browser.serverName(o.serverId)
+        val where = if (servers.size > 1) "${servers.size} 台服务器" else names?.get(o.serverId) ?: browser.serverName(o.serverId)
         val playable = o.item.kind == ItemKind.MOVIE || o.item.kind == ItemKind.EPISODE
         return Card(key(o), name(o), listOf(PlayerRules.posterLine(o.item), where).filter(String::isNotEmpty).joinToString(" · "), serverPic(o, Shape.POSTER.w),
             watched = o.item.userData?.played == true, onMenu = { menu(o, changed) }, onPlay = if (playable) ({ play(o) }) else null) { open(o) }

@@ -26,7 +26,7 @@ internal abstract class PlayerPanel : Grid
 
     // These are horizontal-only lists. WinUI already translates the vertical
     // wheel for them. A second handler also reversed native horizontal input.
-    private static ScrollViewer Horizontal(UIElement content) => new()
+    protected static ScrollViewer Horizontal(UIElement content) => new()
     {
         Content = content, IsTabStop = false,
         HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
@@ -170,12 +170,18 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
     private readonly TextBlock _summary = PlayerUi.Text(18, color: PlayerUi.TextSecondary);
     private readonly CancellationTokenSource _closed = new();
     private readonly List<PlayerSource> _options;
-    private string? _group, _note;
+    private readonly EngineTrialSession _engine;
+    private readonly string _home;
+    private readonly Button _retry;
+    private string? _group;
+    private enum Grouping { Resolution, Server, All }
+    private Grouping _by;
 
-    public PlayerSourcesPanel(string versionKey, IReadOnlyList<PlayerSource> known, Task<IReadOnlyList<PlayerSource>>? more,
-        long position, long? runtime, Action close, Action<PlayerSource> pick) : base(Orientation.Vertical)
+    public PlayerSourcesPanel(string versionKey, IReadOnlyList<PlayerSource> known, SourceSearch? more,
+        Func<SourceBatch, SourceSearch> retry, EngineTrialSession engine, string home, long position, long? runtime, Action close, Action<PlayerSource> pick) : base(Orientation.Vertical)
     {
         (_versionKey, _pick) = (versionKey, pick);
+        (_engine, _home) = (engine, home);
         (_position, _runtime) = (position, runtime);
         _options = known.DistinctBy(o => o.VersionKey).ToList();
         HorizontalAlignment = HorizontalAlignment.Right;
@@ -189,9 +195,47 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         title.Text = "片源与画质";
         var dismiss = new PlayerUi.IconButton(PlayerIcons.Close, "关闭片源面板", close, 24, 46).View;
         dismiss.HorizontalAlignment = HorizontalAlignment.Right;
-        var heading = new Grid { Children = { title, dismiss } };
-        Header.Spacing = 10;
-        var head = new StackPanel { Spacing = 8, Children = { heading, _summary, Header } };
+        Button Compact(string name, Action action)
+        {
+            var text = PlayerUi.Text(17);
+            text.Text = name;
+            var button = PlayerUi.TextButton(text, action);
+            button.Margin = new Thickness(0);
+            button.Padding = new Thickness(12, 6, 12, 6);
+            return button;
+        }
+        var modes = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 54, 0) };
+        foreach (var (mode, name) in new[] { (Grouping.Resolution, "画质"), (Grouping.Server, "服务器"), (Grouping.All, "全部") })
+        {
+            var button = Compact(name, () =>
+            {
+                if (_by == mode) return;
+                _by = mode;
+                _group = null;
+                for (var i = 0; i < modes.Children.Count; i++)
+                    PlayerUi.SelectTextButton((Button)modes.Children[i], i == (int)_by);
+                Show();
+            });
+            PlayerUi.SelectTextButton(button, mode == _by);
+            modes.Children.Add(button);
+        }
+        var heading = new Grid { Children = { title, modes, dismiss } };
+        _retry = Compact("重试失败项", () =>
+        {
+            if (_closed.IsCancellationRequested || more is not { Finished: true }) return;
+            more = retry(more.Current);
+            _ = Watch(more);
+        });
+        _retry.Visibility = Visibility.Collapsed;
+        _summary.VerticalAlignment = VerticalAlignment.Center;
+        _summary.TextTrimming = TextTrimming.CharacterEllipsis;
+        var status = new Grid { ColumnSpacing = 6, Children = { _summary, _retry } };
+        status.ColumnDefinitions.Add(new ColumnDefinition());
+        status.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(_retry, 1);
+        Header.Spacing = 8;
+        var head = new StackPanel { Spacing = 8, Children = { heading, status, Horizontal(Header) } };
         var body = new Grid { RowSpacing = 16 };
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         body.RowDefinitions.Add(new RowDefinition());
@@ -206,11 +250,9 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         };
         Children.Add(PlayerUi.Glass(24, new Thickness(0), surface));
         Unloaded += (_, _) => Detach();
-        // Render the known versions first even when the shared search has already finished.
-        // An immediately completed Add still appends only the remote versions.
-        if (more is { IsCompleted: false }) _note = "正在查找其他片源…";
         Show();
-        if (more is not null) _ = Add(more);
+        if (more is not null) _ = Watch(more);
+        else _summary.Text = "本地播放";
     }
 
     // Detach this panel only. Playback recovery and the next opening can still use the search.
@@ -221,51 +263,75 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         _closed.Dispose();
     }
 
-    private async Task Add(Task<IReadOnlyList<PlayerSource>> more)
+    private async Task Watch(SourceSearch search)
     {
-        var before = _options.Count;
-        IReadOnlyList<PlayerSource> found;
-        try { found = await more.WaitAsync(_closed.Token); }
-        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { return; }
+        try
+        {
+            while (!_closed.IsCancellationRequested)
+            {
+                var changed = search.Changed;
+                var batch = search.Current;
+                var before = _options.Count;
+                var seen = _options.Select(o => o.VersionKey).ToHashSet();
+                var added = batch.Options.Where(o => seen.Add(o.VersionKey) && _engine.SourceAllowed(o, _home)).ToList();
+                _options.AddRange(_engine.Ranked(added, _home));
+                if (_options.Count > before) Show(before);
+                var failures = batch.Missed.Length;
+                _retry.Visibility = failures > 0 && search.Finished ? Visibility.Visible : Visibility.Collapsed;
+                var state = !search.Finished ? " · 查找中…" : failures > 0 ? $" · {failures} 台失败" :
+                    _options.Count <= 1 ? " · 暂无其他版本" : "";
+                var best = _engine.Ranked(_options, _home, out var reason).FirstOrDefault();
+                var tip = best is null || _options.Count < 2 ? "" :
+                    $" · 推荐 {best.ServerName} {PlayerRules.Resolution(best.Source)}（{reason}）";
+                _summary.Text = $"{_options.Count} 个版本{state}{tip}";
+                if (search.Finished) break;
+                await changed.WaitAsync(_closed.Token);
+            }
+        }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            if (_closed.IsCancellationRequested) return;
-            MpvTrace.Write($"sources: search failed ({e.GetType().Name}, 0x{e.HResult:X8})");
-            _note = "其他片源查找失败，请重新打开重试";
-            Show(before);
-            return;
+            AppLog.Fault("Player.Sources", e);
+            if (!_closed.IsCancellationRequested) _summary.Text = "更新片源失败，请重新打开面板";
         }
-        if (_closed.IsCancellationRequested) return;
-        _note = null;
-        var seen = _options.Select(o => o.VersionKey).ToHashSet();
-        _options.AddRange(found.Where(o => seen.Add(o.VersionKey)));
-        Show(before);
-        MpvTrace.Write($"sources: {before} here, {_options.Count - before} more");
     }
 
     private bool Current(PlayerSource o) => o.VersionKey == _versionKey;
 
-    private string[] Shown() => Groups.Where(g => _options.Any(o => PlayerRules.ResolutionGroup(o.Source) == g)).ToArray();
+    private string Bucket(PlayerSource o) => _by switch
+    {
+        Grouping.Server => o.ServerId,
+        Grouping.All => "",
+        _ => PlayerRules.ResolutionGroup(o.Source),
+    };
+
+    private string[] Shown() => _by == Grouping.Resolution
+        ? Groups.Where(g => _options.Any(o => Bucket(o) == g)).ToArray()
+        : _options.Select(Bucket).Distinct().ToArray();
 
     private void Show(int before = 0)
     {
         var groups = Shown();
         var current = _options.FirstOrDefault(Current);
-        _group ??= current is null ? groups.FirstOrDefault() : PlayerRules.ResolutionGroup(current.Source);
-        _summary.Text = _note ?? (_options.Count == 0 ? "暂无可用片源" :
-            $"{_options.Count} 个版本 · {_options.Select(o => o.ServerId).Distinct().Count()} 台服务器");
+        _group ??= current is null ? groups.FirstOrDefault() : Bucket(current);
         Header.Children.Clear();
         foreach (var group in groups)
         {
-            var count = _options.Count(o => PlayerRules.ResolutionGroup(o.Source) == group);
-            var label = PlayerUi.Text(20, bold: true);
-            label.Text = $"{group} · {count}";
+            if (_by == Grouping.All) break;
+            var members = _options.Where(o => Bucket(o) == group).ToArray();
+            var label = PlayerUi.Text(18, bold: true);
+            var name = _by == Grouping.Server ? members[0].ServerName : group;
+            label.Text = $"{name} · {members.Length}";
+            label.MaxWidth = 200;
+            label.TextTrimming = TextTrimming.CharacterEllipsis;
             var button = PlayerUi.TextButton(label, () => ChangeGroup(group), group == _group);
             button.Margin = new Thickness(0);
-            button.Padding = new Thickness(16, 8, 16, 8);
+            button.Padding = new Thickness(12, 8, 12, 8);
+            if (group == _group && before == 0) button.Loaded += static (sender, _) =>
+                ((Button)sender).StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
             Header.Children.Add(button);
         }
-        var options = _options.Skip(before).Where(o => PlayerRules.ResolutionGroup(o.Source) == _group).ToList();
+        var options = _options.Skip(before).Where(o => Bucket(o) == _group).ToList();
         Cards(options.Select(o => Card(o, Current(o))).ToList(), Math.Max(0, options.FindIndex(Current)), appended: before > 0);
     }
 
@@ -364,15 +430,15 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
 /// <summary>「选集」: the series' episodes, season by season.</summary>
 internal sealed class PlayerEpisodesPanel : PlayerPanel
 {
-    private readonly string _current;
-    private readonly Action<MediaItem> _pick;
-    private readonly Func<MediaItem, Task<string?>>? _picture;
-    private MediaItem[] _episodes = [];
+    private QueueEpisode? _current;
+    private readonly Action<QueueEpisode> _pick;
+    private readonly Func<QueueEpisode, Task<string?>>? _picture;
+    private QueueEpisode[] _episodes = [];
     private int? _season;
 
-    public PlayerEpisodesPanel(Task<MediaItem[]> episodes, string current, Func<MediaItem, Task<string?>>? picture, Action<MediaItem> pick) : base(310, 230)
+    public PlayerEpisodesPanel(Task<EpisodeQueue> episodes, Func<QueueEpisode, Task<string?>>? picture, Action<QueueEpisode> pick) : base(310, 230)
     {
-        (_current, _picture, _pick) = (current, picture, pick);
+        (_picture, _pick) = (picture, pick);
         if (!episodes.IsCompletedSuccessfully)
         {
             Head("选集", []);
@@ -381,9 +447,13 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         _ = Load(episodes);
     }
 
-    private async Task Load(Task<MediaItem[]> episodes)
+    private async Task Load(Task<EpisodeQueue> episodes)
     {
-        try { _episodes = await episodes; }
+        try
+        {
+            var result = await episodes;
+            (_episodes, _current) = (result.Items, result.Current);
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             Head("获取集列表失败", []);
@@ -395,20 +465,20 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
 
     private void Show()
     {
-        var seasons = PlayerRules.Seasons(_episodes);
-        var current = _episodes.FirstOrDefault(e => e.Id == _current);
-        int? season = _season ?? (current is null ? seasons.Length > 0 ? seasons[0] : null : current.SeasonNumber ?? 1);
-        var shown = _episodes.Where(e => (e.SeasonNumber ?? 1) == season).ToList();
+        var seasons = PlayerRules.Seasons(_episodes.Select(e => e.Item));
+        var current = _current;
+        int? season = _season ?? (current is null ? seasons.Length > 0 ? seasons[0] : null : current.Season);
+        var shown = _episodes.Where(e => (e.Season) == season).ToList();
         Head(seasons.Length > 1 ? $"选集 · 共 {shown.Count} 集：" : $"选集{(season is { } s ? " · " + PlayerRules.SeasonLabel(s) : "")} · 共 {shown.Count} 集",
             seasons.Length > 1 ? seasons.Select(n => (PlayerRules.SeasonLabel(n), n == season, (Action)(() => { _season = n; Show(); }))) : []);
-        Cards(shown.Select(Card).ToList(), Math.Max(0, shown.FindIndex(e => e.Id == _current)));
+        Cards(shown.Select(Card).ToList(), Math.Max(0, shown.FindIndex(e => e == _current)));
     }
 
     protected override void NextGroup(int way)
     {
-        var seasons = PlayerRules.Seasons(_episodes);
+        var seasons = PlayerRules.Seasons(_episodes.Select(e => e.Item));
         if (seasons.Length < 2) return;
-        var now = _season ?? _episodes.FirstOrDefault(e => e.Id == _current)?.SeasonNumber ?? seasons[0];
+        var now = _season ?? _current?.Season ?? seasons[0];
         _season = seasons[Math.Clamp(Array.IndexOf(seasons, now) + way, 0, seasons.Length - 1)];
         Show();
     }
@@ -423,9 +493,10 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         },
     }, _ => { }, () => { });
 
-    private (FrameworkElement, Action<bool>, Action) Card(MediaItem episode)
+    private (FrameworkElement, Action<bool>, Action) Card(QueueEpisode row)
     {
-        var current = episode.Id == _current;
+        var episode = row.Item;
+        var current = row == _current;
         var image = new Image { Stretch = Stretch.UniformToFill, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         var picture = new Grid { Height = 180, CornerRadius = new CornerRadius(14), Background = PlayerUi.Brush(0xFF1C2230), Children = { image } };
         if (episode is { UserData: { Played: false, PositionMs: > 0 } data, RuntimeMs: > 0 and var length })
@@ -456,11 +527,11 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         // Only cards near the screen fetch their picture: a season can have hundreds.
         if (_picture is not null)
         {
-            var art = new CardPicture(image, async () => await _picture(episode) is { } path ? new MediaArt(path, 640) : null);
+            var art = new CardPicture(image, async () => await _picture(row) is { } path ? new MediaArt(path, 640) : null);
             card.EffectiveViewportChanged += (_, e) => art.Show(Math.Abs(e.BringIntoViewDistanceX) <= 800);
             card.Unloaded += (_, _) => art.Show(false);
         }
-        return (card, on => ring.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFF : 0), () => _pick(episode));
+        return (card, on => ring.BorderBrush = PlayerUi.Brush(on ? 0xFFFFFFFF : 0), () => _pick(row));
     }
 }
 #endif

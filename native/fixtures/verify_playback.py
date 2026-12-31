@@ -8,8 +8,8 @@ from pathlib import Path
 def rank(options, policy):
     # Form latency bands inside each higher-priority group, never by pairwise ties.
     def group(row):
-        return (row["server"] != policy.get("preferred"),
-                policy["order"] == "server" and row["server"] != policy.get("pinned"),
+        return (policy["order"] == "server" and row["server"] != policy.get("pinned"),
+                row["server"] != policy.get("preferred"),
                 0 if policy["order"] == "speed" else -row["quality"])
 
     anchors, keys = {}, []

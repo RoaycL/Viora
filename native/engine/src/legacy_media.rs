@@ -8,7 +8,9 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
+use viora_core::grouping::compare_ids;
 
+use crate::index::item_ids;
 use crate::models::{
     ItemKind, MediaItem, MediaSource, MediaStream, ServerKind, StreamKind, UserData, VideoRange,
 };
@@ -68,30 +70,118 @@ fn marks(db: &Connection) -> Result<serde_json::Map<String, Value>, Error> {
         .unwrap_or_default())
 }
 
-// The stable player identified a series by *its* provider IDs, never by
-// those of an individual episode. A cold index must not match some other show.
-impl Store {
-    // Prefer the stable work key, then an edit made before the series was
-    // indexed, then the old native per-server key. Never use an episode ID
-    // or its air year as the identity of a whole series.
-    fn mark_keys(&self, server: String, item: MediaItem) -> Result<Vec<String>, Error> {
-        let mut keys = vec![];
-        if item.kind == ItemKind::Episode {
-            let season = item.season_number.unwrap_or(0);
-            let name = normalize_title(item.series_name.as_deref().unwrap_or_default());
-            if !name.is_empty() {
-                keys.push(format!("title:series:{name}:#s{season}"));
-            }
-            let id = item.series_id.as_ref().unwrap_or(&item.id);
-            keys.push(format!("{server}/{id}#s{season}"));
-        } else {
-            keys.push(format!("{server}/{}", item.id));
-        }
-        if let Some(key) = self.legacy_mark_key(server, item)? {
-            keys.insert(0, key);
-        }
-        Ok(keys)
+// The online databases identify a series by its parent, never by an
+// episode's provider IDs. The parent must belong to the active login.
+fn mark_title(
+    db: &Connection,
+    server: &str,
+    account: Option<&str>,
+    item: MediaItem,
+) -> Result<Option<MediaItem>, Error> {
+    if item.kind == ItemKind::Movie {
+        return Ok(Some(item));
     }
+    let (ItemKind::Episode, Some(series), Some(account)) = (item.kind, item.series_id, account)
+    else {
+        return Ok(None);
+    };
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT i.json FROM index_items i JOIN index_accounts a USING (server_id)
+         WHERE i.server_id=?1 AND i.item_id=?2 AND a.account=?3 AND i.kind='series'",
+            params![server, series, account],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some(raw) = raw else { return Ok(None) };
+    let title: MediaItem = serde_json::from_str(&raw)
+        .map_err(|_| Error::Storage("legacy mark: invalid series metadata".into()))?;
+    Ok((title.kind == ItemKind::Series && title.id == series).then_some(title))
+}
+
+fn work_key(title: &MediaItem, season: &str) -> Option<String> {
+    let kind = match title.kind {
+        ItemKind::Movie => "movie",
+        ItemKind::Series => "series",
+        _ => return None,
+    };
+    for (provider, id) in ["tmdb", "imdb", "tvdb"].into_iter().zip(item_ids(title)) {
+        if let Some(id) = id {
+            return Some(format!("{provider}:{kind}:{id}{season}"));
+        }
+    }
+    let year = title.year.map(|n| n.to_string()).unwrap_or_default();
+    let name = normalize_title(&title.name);
+    (!name.is_empty()).then(|| format!("title:{kind}:{name}:{year}{season}"))
+}
+
+struct MarkKeys {
+    keys: Vec<String>,
+    ids: [Option<String>; 3],
+}
+
+// Read the old per-server key until the first edit. Name-only marks have
+// no owner or reliable identity, so leave them stored but never auto-apply
+// them to a remake. An edit with no parent ID stays in the current account.
+fn mark_keys(
+    db: &Connection,
+    server: &str,
+    item: MediaItem,
+    all: &serde_json::Map<String, Value>,
+) -> Result<MarkKeys, Error> {
+    let account = owner(db, server)?;
+    let episode = item.kind == ItemKind::Episode;
+    let series = item.series_id.as_deref().filter(|s| !s.trim().is_empty());
+    let season = if episode {
+        item.season_number.filter(|s| *s >= 0)
+    } else {
+        None
+    };
+    let suffix = season.map(|s| format!("#s{s}")).unwrap_or_default();
+    let (kind, id) = if episode && season.is_some() && series.is_some() {
+        ("series", series.unwrap_or_default())
+    } else if episode {
+        ("episode", item.id.as_str())
+    } else {
+        ("movie", item.id.as_str())
+    };
+    let local = format!("local:{}", json!([server, account, kind, id, season]));
+    let old = format!("{server}/{id}{suffix}");
+    let title = mark_title(db, server, account.as_deref(), item)?;
+    let mut ids = title
+        .as_ref()
+        .map(item_ids)
+        .unwrap_or_default()
+        .map(|id| id.map(str::to_owned));
+    let mut keys = Vec::new();
+    if (!episode || kind == "series") && ids.iter().any(Option::is_some) {
+        if let Some(key) = title.as_ref().and_then(|title| work_key(title, &suffix)) {
+            keys.push(key);
+        }
+    }
+    keys.push(local);
+    if kind != "episode" {
+        keys.push(old);
+    }
+    // A common TMDB key cannot override evidence of a different IMDb or
+    // TVDB identity. Keep the conflicting mark intact on save and clear.
+    keys.retain(|key| {
+        let Some(stored) = all.get(key).and_then(|m| m["providerIds"].as_array()) else {
+            return true;
+        };
+        let known = std::array::from_fn(|i| stored.get(i).and_then(Value::as_str));
+        if compare_ids(ids.each_ref().map(|s| s.as_deref()), known) == Some(false) {
+            return false;
+        }
+        for (slot, value) in ids.iter_mut().zip(known) {
+            if slot.is_none() {
+                *slot = value.map(str::to_owned);
+            }
+        }
+        true
+    });
+    Ok(MarkKeys { keys, ids })
 }
 
 #[uniffi::export]
@@ -101,59 +191,21 @@ impl Store {
         server_id: String,
         item: MediaItem,
     ) -> Result<Option<String>, Error> {
+        let db = self.conn();
+        let account = owner(&db, &server_id)?;
         let season = if item.kind == ItemKind::Episode {
             format!("#s{}", item.season_number.unwrap_or(0))
-        } else if item.kind == ItemKind::Movie {
+        } else {
             String::new()
-        } else {
-            return Ok(None);
         };
-        let title = if let (ItemKind::Episode, Some(series)) = (item.kind, &item.series_id) {
-            let db = self.conn();
-            let Some(account) = owner(&db, &server_id)? else {
-                return Ok(None);
-            };
-            let Some(raw) = db
-                .query_row(
-                    "SELECT i.json FROM index_items i JOIN index_accounts a USING (server_id)
-                 WHERE i.server_id=?1 AND i.item_id=?2 AND a.account=?3 AND i.kind='series'",
-                    params![server_id, series, account],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(storage)?
-            else {
-                return Ok(None);
-            };
-            serde_json::from_str(&raw)
-                .map_err(|_| Error::Storage("legacy mark: invalid series metadata".into()))?
-        } else if item.kind == ItemKind::Episode {
-            return Ok(None);
-        } else {
-            item
-        };
-        let kind = match title.kind {
-            ItemKind::Movie => "movie",
-            ItemKind::Series => "series",
-            _ => return Ok(None),
-        };
-        for (provider, id) in [
-            ("tmdb", title.tmdb_id),
-            ("imdb", title.imdb_id),
-            ("tvdb", title.tvdb_id),
-        ] {
-            if let Some(id) = id.filter(|s| !s.is_empty()) {
-                return Ok(Some(format!("{provider}:{kind}:{id}{season}")));
-            }
-        }
-        let year = title.year.map(|n| n.to_string()).unwrap_or_default();
-        let name = normalize_title(&title.name);
-        Ok((!name.is_empty()).then(|| format!("title:{kind}:{name}:{year}{season}")))
+        let title = mark_title(&db, &server_id, account.as_deref(), item)?;
+        Ok(title.as_ref().and_then(|title| work_key(title, &season)))
     }
 
     pub fn segment_mark(&self, server_id: String, item: MediaItem) -> Result<SegmentMark, Error> {
-        let keys = self.mark_keys(server_id, item)?;
-        let all = marks(&self.conn())?;
+        let db = self.conn();
+        let all = marks(&db)?;
+        let MarkKeys { keys, .. } = mark_keys(&db, &server_id, item, &all)?;
         let Some(mark) = keys
             .iter()
             .find_map(|k| all.get(k).filter(|v| v.is_object()))
@@ -173,21 +225,21 @@ impl Store {
         item: MediaItem,
         mark: SegmentMark,
     ) -> Result<(), Error> {
-        let keys = self.mark_keys(server_id, item)?;
         let mut db = self.conn();
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
         let mut all = marks(&tx)?;
+        let MarkKeys { keys, ids } = mark_keys(&tx, &server_id, item, &all)?;
         for key in &keys {
             all.remove(key);
         }
         // A start alone is a valid in-progress edit.
         if mark != SegmentMark::default() {
             all.insert(
-                keys[0].clone(),
+                keys.first().ok_or_else(|| Error::InvalidArgument("item identity conflicts with stored mark".into()))?.clone(),
                 json!({"introStart":mark.intro_start_ms,
-                "introEnd":mark.intro_end_ms,"creditsFromEnd":mark.credits_from_end_ms}),
+                "introEnd":mark.intro_end_ms,"creditsFromEnd":mark.credits_from_end_ms,"providerIds":ids}),
             );
         }
         Store::write_setting(&tx, MARKS.into(), Some(Value::Object(all).to_string()))?;

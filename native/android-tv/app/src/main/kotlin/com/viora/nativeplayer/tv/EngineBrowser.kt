@@ -198,6 +198,7 @@ internal class EngineBrowser(
         private set
     /** Servers whose index was brought up to date in this session. */
     internal val indexed: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    internal val lineSamples = ConcurrentHashMap<String, LineSample>()
     /** Tested since the start, and no line answered. */
     internal val offline: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
@@ -461,6 +462,7 @@ internal class EngineBrowser(
 
     /** Login and session restore share this path. Replaying a failed stop must not delay either. */
     private fun connected(id: String, next: Opened) {
+        lineSamples.remove(id)
         indexed.remove(id)
         playbackInfos.clear(id)
         opened.put(id, next)?.account?.close()
@@ -495,6 +497,7 @@ internal class EngineBrowser(
 
     /** Forgets the open connection, not the sign-in: the next use opens it again as the server is saved now. */
     internal fun drop(id: String) = synchronized(serverWrites) {
+        lineSamples.remove(id)
         synchronized(opening) {
             opening.remove(id)
             indexed.remove(id)
@@ -852,7 +855,9 @@ internal class EngineBrowser(
 
     /** Versions of one server item share a bookmark. Let the engine compare the copies. */
     internal fun resumeAcross(options: List<PlayerSource>, chosen: PlayerSource?): Long =
-        store.resumeAcross(options.distinctBy { it.accountScope to it.item.id }.map {
+        store.resumeAcross(options.filter {
+            chosen == null || chosen.sameItem(it) || uniffi.viora_engine.samePlaybackItem(chosen.item, it.item, true)
+        }.distinctBy { it.accountScope to it.item.id }.map {
             val selected = chosen?.takeIf(it::sameItem)
             val version = selected ?: it
             ResumeCopy(it.accountScope, it.item.id, version.item.userData, selected != null, version.resumeRuntimeMs)
@@ -882,7 +887,32 @@ internal class EngineBrowser(
         val info = reused ?: account.playbackInfo(chosen.item.id, true)
         val elapsed = SystemClock.elapsedRealtime() - started
         AppLog.write("operation=playback playbackInfoMs=$elapsed cache=${if (reused == null) "miss" else "hit"}")
-        if (reused != null) requireOwner(chosen.serverId, chosen.accountScope, account)
+        requireOwner(chosen.serverId, chosen.accountScope, account)
+        return playbackRequest(chosen, startMs, account, info)
+    }
+
+    /** Test a different transport with a temporary account. The saved route and active login never change. */
+    internal suspend fun playbackOnLine(chosen: PlayerSource, lineId: String, at: Long): Playback {
+        require(at >= 0) { "播放位置不能为负数" }
+        val id = chosen.serverId
+        val active = on(id)
+        requireOwner(id, chosen.accountScope, active)
+        val server = store.server(id) ?: throw FormException("服务器已移除")
+        val line = server.lines.firstOrNull { it.id == lineId } ?: throw FormException("线路已移除，请重新选择")
+        val (user, token) = savedSession(id) ?: throw FormException("请先登录服务器")
+        if (accountScope(id, server.kind, server.username, user) != chosen.accountScope)
+            throw FormException("服务器账号已切换，请重新登录")
+        val address = lineAddress(line, settings.proxyBase)
+        return ServerAccount(server.kind, address, server.username, identityFor(server)).use { temp ->
+            temp.restore(user, token)
+            val info = temp.playbackInfo(chosen.item.id, true)
+            val what = playbackRequest(chosen, at, temp, info)
+            requireOwner(id, chosen.accountScope, active)
+            what
+        }
+    }
+
+    private suspend fun playbackRequest(chosen: PlayerSource, startMs: Long?, account: ServerAccount, info: PlaybackInfo): Playback {
         val source = selectedSource(info, chosen.source.id)
         val request = forPlayback(chosen.serverId, account.streamRequest(source, info.playSessionId))
         val subtitles = source.streams.filter { it.kind == StreamKind.SUBTITLE && it.isExternal }.mapNotNull { stream ->
@@ -891,7 +921,7 @@ internal class EngineBrowser(
                 Subtitle(it.url, mime, stream.language, stream.title ?: stream.language ?: "外挂字幕 ${stream.index}", stream.isDefault)
             }
         }
-        requireOwner(chosen.serverId, chosen.accountScope, account)
+        requireOwner(chosen.serverId, chosen.accountScope)
         return Playback(
             title = PlayerRules.title(chosen.item),
             url = request.url,

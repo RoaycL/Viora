@@ -143,7 +143,7 @@ class PlayerRulesTest {
                 PlayerRules.rank(input, null, order, pinned, remembered, delays::get).joinToString("") { it.serverId }
             assertEquals("BAC", rank(SourceOrder.SPEED))
             assertEquals("CBA", rank(SourceOrder.QUALITY))
-            assertEquals("BAC", rank(SourceOrder.SERVER, "A", "B"))
+            assertEquals("ABC", rank(SourceOrder.SERVER, "A", "B"))
         }
     }
 
@@ -167,7 +167,39 @@ class PlayerRulesTest {
         assertEquals(listOf("a3840", "a1920", "b3840"), ids(SourceOrder.QUALITY, home = "a"))
         assertEquals("b3840", ids(SourceOrder.SPEED, late = mapOf("a" to 900, "b" to 20)).first())
         assertEquals("a3840", ids(SourceOrder.SERVER, pinned = "a").first())
-        assertEquals("a3840", ids(SourceOrder.SERVER, pinned = "b", remembered = "a").first())
+        assertEquals("b3840", ids(SourceOrder.SERVER, pinned = "b", remembered = "a").first())
+    }
+
+    @Test
+    fun missingEpisodesUsePeerAccountsButGapsAndSpecialsNeverAutoplay() {
+        val first = item(ItemKind.EPISODE, 1, 1, id = "shared").copy(seriesId = "parent-a")
+        val now = version("a", 1920, item = first)
+        val second = EpisodeRef("b", "scope-b", first.copy(episodeNumber = 2, seriesId = "parent-b"))
+        val third = EpisodeRef("a", "scope-a", first.copy(id = "3", episodeNumber = 3))
+        val special = third.copy(item = third.item.copy(id = "special", seasonNumber = 0))
+        val slots = episodeSlots(now, listOf(special, third, second))
+        val next = slots.neighbour(now, 1)!!
+        assertEquals(second, next.primary)
+        assertEquals(true, next.follows(first))
+        assertEquals(false, next.contains(now))
+        assertEquals(false, next.contains(version("b", 1920, item = second.item).copy(accountScope = "replaced")))
+        assertEquals(false, episodeSlots(now, listOf(third)).neighbour(now, 1)!!.follows(first))
+        assertNull(slots.neighbour(now.copy(item = third.item), 1))
+        assertEquals(2, PlayerRules.oncePerTitle(listOf(ServerItem("a", first),
+            ServerItem("a", first.copy(id = "remake", seriesId = "remake")))).size)
+    }
+
+    @Test
+    fun explicitVersionPreferencesUseMetadataBeforeResolution() {
+        val large = version("a", 3840, 10_000_000)
+        val small = version("b", 1920, 20_000_000)
+        val video = small.source.streams.single().copy(range = VideoRange.HDR10)
+        val preferred = small.copy(source = small.source.copy(streams = listOf(
+            video, video.copy(kind = StreamKind.SUBTITLE, title = "中英双语"),
+        )))
+        for (order in listOf(SourceOrder.HDR, SourceOrder.BITRATE, SourceOrder.SUBTITLE, SourceOrder.BILINGUAL)) {
+            assertEquals(preferred, PlayerRules.rank(listOf(large, preferred), "a", order).first())
+        }
     }
 
     @Test

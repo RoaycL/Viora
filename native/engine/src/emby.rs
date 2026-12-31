@@ -375,11 +375,27 @@ impl EmbyClient {
 
     /// Films and series whose name the server finds for `term`.
     pub async fn search(&self, term: &str, limit: i32) -> Result<Vec<MediaItem>, Error> {
+        self.search_items("SearchTerm", term, limit).await
+    }
+
+    // Emby ItemsService.GetUsersByUseridItems accepts a comma-separated list
+    // of provider.id pairs. A compatible server may ignore the parameter;
+    // the caller must verify strong IDs in each returned row.
+    pub(crate) async fn search_provider_ids(&self, ids: &str) -> Result<Vec<MediaItem>, Error> {
+        self.search_items("AnyProviderIdEquals", ids, 20).await
+    }
+
+    async fn search_items(
+        &self,
+        filter: &str,
+        value: &str,
+        limit: i32,
+    ) -> Result<Vec<MediaItem>, Error> {
         let path = format!("/Users/{}/Items", encode(self.user_id()?));
         let mut query = vec![
             ("Recursive", "true".to_owned()),
             ("IncludeItemTypes", "Movie,Series".to_owned()),
-            ("SearchTerm", term.to_owned()),
+            (filter, value.to_owned()),
             ("Limit", limit.clamp(1, 200).to_string()),
             ("Fields", self.fields()),
         ];

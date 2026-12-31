@@ -78,7 +78,7 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         fun ended()
         fun frameRate(fps: Float)
         /** [decoding]: the file arrives, but this TV can't play it. */
-        fun failed(message: String, decoding: Boolean)
+        fun failed(message: String, decoding: Boolean, http: Int? = null, transport: Boolean = false)
     }
 
     /** The picture with its subtitles; fills its parent. */
@@ -477,7 +477,8 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
                 error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "找不到文件"
                 decoding -> "这台电视放不了这个文件（${error.errorCodeName}）"
                 else -> error.errorCodeName
-            }, decoding)
+            }, decoding, http?.responseCode, error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
         }
     }
 

@@ -27,7 +27,7 @@ internal sealed partial class ShellWindow
     private EngineDetail? TopDetail => _layers.LastOrDefault()?.Detail;
 
     /// <summary>The versions an open detail page lists for this one, the top page first.</summary>
-    private (IReadOnlyList<PlayerSource> Known, Task<IReadOnlyList<PlayerSource>>? All)? ListedSources(string versionKey)
+    private IReadOnlyList<PlayerSource>? ListedSources(string versionKey)
     {
         for (var i = _layers.Count - 1; i >= 0; i--)
             if (_layers[i].Detail?.SourcesFor(versionKey) is { } listed) return listed;
@@ -161,6 +161,8 @@ internal sealed partial class ShellWindow
         // A ticket while loading, null once the current copy has answered.
         private readonly Dictionary<(string Server, string Item), object?> _asked = [];
         private readonly List<PlayerSource> _options = [];
+        private readonly EngineTrialSession.CopyLookup _lookup = new();
+        private readonly HashSet<(string Server, string Item)> _missingSources = [];
         private string? _target, _chosen;
 
         public EngineDetailSurface View { get; }
@@ -187,7 +189,6 @@ internal sealed partial class ShellWindow
         public void Close()
         {
             _open = false;
-            Listed();
             _warming?.Cancel();
             View.DetachLogo();
             _logo?.Dispose();
@@ -250,7 +251,7 @@ internal sealed partial class ShellWindow
         {
             if (!_open) return;
             try { await step(); }
-            catch (Exception e) when (e is EngineException or InvalidOperationException or FormException)
+            catch (Exception e) when (e is EngineException or InvalidOperationException or FormException or TimeoutException)
             {
                 AppLog.Write($"operation=detail stage={step.Method.Name} outcome=failed errorCode={e.GetType().Name}");
             }
@@ -340,12 +341,12 @@ internal sealed partial class ShellWindow
                 // Publish indexed hits before metadata arrives. Use fresh names
                 // and IDs for the one live search, including TMDB-only cards.
                 TmdbCard? Card() => _home is null ? _tmdb?.Card ?? _card : null;
-                if (!IsEpisode || _parent is not null)
+                if (_lookup.Failed.Count == 0 && (!IsEpisode || _parent is not null))
                     Show(Engine.LocalCopiesOf(Origin(), EngineTrialSession.DetailProbe(Origin(), series, Ids().Tmdb, Ids().Imdb, Card())));
                 await details;
                 if (!_open || IsEpisode && _parent is null) return;
                 var ids = Ids();
-                Show(await Engine.CopiesOf(Origin(), series, ids.Tmdb, ids.Imdb, Show, Card()));
+                Show(await Engine.CopiesOf(Origin(), series, ids.Tmdb, ids.Imdb, Show, Card(), _lookup));
             }
             finally { _copiesKnown = true; }
         }
@@ -422,11 +423,10 @@ internal sealed partial class ShellWindow
             if (target != _target)
             {
                 // A wait for the old episode's versions must not get the new one's.
-                _listed?.TrySetCanceled();
-                _listed = null;
                 (_target, _chosen) = (target, null);
                 _options.Clear();
                 _asked.Clear();
+                _missingSources.Clear();
             }
             var visible = new HashSet<(string Server, string Item)>();
             if (IsEpisode) Ask(_home!.ServerId, Item!);
@@ -442,6 +442,7 @@ internal sealed partial class ShellWindow
             if (_asked.Count != visible.Count)
             {
                 foreach (var key in _asked.Keys.Except(visible).ToArray()) _asked.Remove(key);
+                _missingSources.RemoveWhere(key => !visible.Contains(key));
                 _options.RemoveAll(o => !visible.Contains((o.ServerId, o.Item.Id)));
             }
 
@@ -455,21 +456,33 @@ internal sealed partial class ShellWindow
                 bool Current() => _open && ReferenceEquals(ticket, _asked.GetValueOrDefault(key));
                 _ = Run(async () =>
                 {
-                    var local = await Engine.DownloadedSource(server, item.Id);
-                    if (!Current()) return;
-                    if (local is not null)
-                    {
-                        _options.Add(local);
-                        ShowSelection();
-                    }
+                    PlayerSource? local = null;
                     PlayerSource[] found = [];
                     try
                     {
+                        local = await Engine.DownloadedSource(server, item.Id);
+                        if (!Current()) return;
+                        if (local is not null && !_options.Any(s => s.VersionKey == local.VersionKey))
+                        {
+                            _options.Add(local);
+                            ShowSelection();
+                        }
                         // The index does not know how far a movie was watched.
                         var fresh = item.Kind == ItemKind.Movie && server != _home?.ServerId ? await Engine.Item(server, item.Id) : item;
                         if (!Current()) return;
+                        if (fresh.Id != item.Id || fresh.Kind != item.Kind || fresh != item && !VioraEngineMethods.SameTitle(item, fresh)) return;
                         found = await Engine.SourcesOf(server, fresh);
+                        if (fresh.Kind == ItemKind.Episode)
+                        {
+                            var parent = _copies.FirstOrDefault(c => c.ServerId == server && c.Item.Id == fresh.SeriesId)?.Item;
+                            found = found.Select(source => source with { Parent = parent }).ToArray();
+                        }
                         if (Current()) _shell.HomeQuality(homeOwner, server, fresh, found.Select(o => o.Source));
+                    }
+                    catch (Exception e) when (e is EngineException or InvalidOperationException or FormException or TimeoutException)
+                    {
+                        if (Current()) _missingSources.Add(key);
+                        throw;
                     }
                     finally
                     {
@@ -488,35 +501,15 @@ internal sealed partial class ShellWindow
 
         private IReadOnlyList<PlayerSource> Options => Engine.Ranked(_options, _home?.ServerId);
 
-        // Completed once every server has answered for the episode or title on the page.
-        private TaskCompletionSource<IReadOnlyList<PlayerSource>>? _listed;
-
-        /// <summary>
-        /// The versions this page lists, for the player's 片源 panel: those known now, and every one
-        /// once all servers have answered. Null when the page lists another title or episode.
-        /// </summary>
-        public (IReadOnlyList<PlayerSource> Known, Task<IReadOnlyList<PlayerSource>>? All)? SourcesFor(string versionKey)
+        public IReadOnlyList<PlayerSource>? SourcesFor(string versionKey)
         {
-            if (!_open) return null;
-            var options = Options;
-            if (!options.Any(o => o.VersionKey == versionKey)) return null;
-            if (!Loading) return (options, null);
-            _listed ??= new TaskCompletionSource<IReadOnlyList<PlayerSource>>(TaskCreationOptions.RunContinuationsAsynchronously);
-            return (options, _listed.Task);
-        }
-
-        private void Listed()
-        {
-            if (_listed is not { } listed) return;
-            if (!_open) listed.TrySetCanceled();
-            else if (!Loading) listed.TrySetResult(Options);
-            else return;
-            _listed = null;
+            if (!_open || !_options.Any(o => o.VersionKey == versionKey)) return null;
+            return Options;
         }
 
         private PlayerSource? Chosen(IReadOnlyList<PlayerSource> options) => options.FirstOrDefault(o => o.VersionKey == _chosen) ?? options.FirstOrDefault();
 
-        private bool Loading => _asked.Values.Any(request => request is not null) || !_copiesKnown || _series && (!EpisodesKnown || !_nextKnown);
+        private bool Loading => _asked.Values.Any(request => request is not null) || !EpisodesKnown || _series && !_nextKnown;
 
         private async void Play(PlayerSource choice, bool fromStart = false)
         {
@@ -782,20 +775,38 @@ internal sealed partial class ShellWindow
             ShowButtons(options);
         }
 
+        private void RetryMissing()
+        {
+            if (!_open || Loading) return;
+            foreach (var key in _missingSources) _asked.Remove(key);
+            _missingSources.Clear();
+            foreach (var copy in MissingSeries().ToArray()) AskEpisodes(copy);
+            if (_lookup.Failed.Count > 0)
+            {
+                _copiesKnown = false;
+                _ = Run(() => LoadCopies(Task.CompletedTask));
+            }
+            ShowBelow();
+        }
+
+        private IEnumerable<ServerItem> MissingSeries() => _copies.Where(c => c.Item.Kind == ItemKind.Series &&
+            _episodes.TryGetValue(Key(c), out var rows) && rows is null);
+
         private void ShowSources(IReadOnlyList<PlayerSource> options)
         {
-            Listed();
             if (!_open) return;
-            var empty = options.Count == 0 && !Loading ? EmptyMessage() : null;
+            var missed = Loading ? 0 : _lookup.Failed.Concat(_missingSources.Select(k => k.Server))
+                .Concat(MissingSeries().Select(c => c.ServerId)).Distinct().Count();
+            var empty = options.Count == 0 && !Loading ? missed > 0 ? $"重试未响应的服务器（{missed}）" : EmptyMessage() : null;
             var chosen = Chosen(options);
-            var drawn = $"{Loading} {empty} {_target} {chosen?.VersionKey}\n{string.Join("\n", options.Select(o => o.VersionKey))}";
+            var drawn = $"{Loading} {missed} {empty} {_target} {chosen?.VersionKey}\n{string.Join("\n", options.Select(o => o.VersionKey))}";
             if (drawn == _drawnSources) return;
             _drawnSources = drawn;
             View.Sources(options, chosen, Loading, _series ? _target : IsEpisode ? PlayerRules.EpisodeCode(Item!) : null, empty, o =>
             {
                 _chosen = o.VersionKey;
                 ShowSelection();
-            }, o => Play(o));
+            }, o => Play(o), missed, RetryMissing);
 
             string EmptyMessage()
             {

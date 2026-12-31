@@ -14,6 +14,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.viora_engine.AggregatedTitle
@@ -75,7 +77,10 @@ internal abstract class CollectionPage(app: EngineTvActivity, title: String, sha
 
 internal class FavoritesPage(app: EngineTvActivity) : CollectionPage(app, "收藏", Shape.POSTER) {
     override suspend fun load() {
-        fun cards(titles: List<AggregatedTitle>) = titles.map { app.cards.poster(it) { returned() } }
+        val names = withContext(Dispatchers.IO) { browser.visibleServers().associate { it.id to nameOf(it) } }
+        suspend fun cards(titles: List<AggregatedTitle>) = withContext(Dispatchers.Default) {
+            titles.map { app.cards.poster(it, names) { returned() } }
+        }
         val (titles, missed) = browser.favorites { show("${it.size} 部作品 · 同步中", cards(it), true) { View(app) } }
         show("${titles.size} 部作品${missing(missed)}", cards(titles), false) {
             if (missed.isNotEmpty()) app.hint(Icon.CLOUD_OFF, "暂时无法获取完整收藏", "有服务器没有响应，请稍后刷新", PillButton(app, "重试", Icon.REFRESH) { returned() })
@@ -86,7 +91,10 @@ internal class FavoritesPage(app: EngineTvActivity) : CollectionPage(app, "收�
 
 internal class HistoryPage(app: EngineTvActivity) : CollectionPage(app, "观看记录", Shape.LANDSCAPE) {
     override suspend fun load() {
-        fun cards(h: History) = (h.resume + h.played).map { app.cards.watched(it, { returned() }) }
+        val names = withContext(Dispatchers.IO) { browser.visibleServers().associate { it.id to nameOf(it) } }
+        suspend fun cards(h: History) = withContext(Dispatchers.IO) {
+            (h.resume + h.played).map { app.cards.watched(it, { returned() }, server = names[it.serverId].orEmpty()) }
+        }
         fun note(h: History) = "继续观看 ${h.resume.size} · 最近看过 ${h.played.size}"
         val all = browser.history { show(note(it) + " · 同步中", cards(it), true) { View(app) } }
         show(note(all) + missing(all.missed), cards(all), false) { app.hint(Icon.HISTORY, "还没有观看记录", "看过的电影和剧集会出现在这里，下次从上次停下的地方接着看") }

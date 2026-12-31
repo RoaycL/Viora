@@ -232,6 +232,12 @@ internal sealed partial class ShellWindow
                 var libraries = await Engine.OpenServer(record.Id) ?? [];
                 if (_enginePage is LibraryPage cards)
                 {
+                    var add = Find<Button>(cards, b => AutomationProperties.GetName(b) == "添加服务器");
+                    var probe = Find<Button>(cards, b => AutomationProperties.GetName(b) is "测速全部" or "测速中…");
+                    if (add is null || probe is null || add.ActualWidth <= 0 || Math.Abs(add.ActualWidth - probe.ActualWidth) > 1 ||
+                        Math.Abs(add.ActualHeight - probe.ActualHeight) > 1)
+                        throw new InvalidOperationException("Library action buttons have different sizes");
+                    Note($"library actions: {add.ActualWidth:F1} × {add.ActualHeight:F1}");
                     cards.ShotMenu();
                     await Shot("2b-library-menu", 2);
                     cards.Dismiss();
@@ -270,7 +276,10 @@ internal sealed partial class ShellWindow
                     await Shot("2h-rail-focus", 1);
                     var viewport = Find<ScrollViewer>(_rail, _ => true) ?? throw new InvalidOperationException("Missing rail viewport");
                     var edge = favorite.TransformToVisual(viewport).TransformPoint(new Windows.Foundation.Point(favorite.ActualWidth, 0)).X;
-                    Note($"rail: right edge {edge:F1} of {viewport.ActualWidth:F1}");
+                    var libraryNav = _nav.First(n => n.Page == ShellPage.Library).Button;
+                    var selectedEdge = libraryNav.TransformToVisual(viewport).TransformPoint(new Windows.Foundation.Point(libraryNav.ActualWidth, 0)).X;
+                    Note($"rail: right edge {edge:F1} of {viewport.ActualWidth:F1} selected={selectedEdge:F1}");
+                    if (Math.Abs(selectedEdge - edge) > 1) throw new InvalidOperationException("Rail focus changes background width");
                     if (favorite.FocusState == FocusState.Unfocused || edge >= viewport.ActualWidth)
                         throw new InvalidOperationException("Focused rail item clipped at the right edge");
                     _hover = false;

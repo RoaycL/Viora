@@ -55,6 +55,8 @@ static async Task Serve(HttpListener http, CancellationToken shutdown, Func<Http
     }
 }
 
+await AggregationTest.Run(Check, Listen, Serve);
+await PlaybackLineTest.Run(Check, Listen, Serve);
 await DanmakuTest.Run(Check);
 await SubtitleTranslationTest.Run(Check);
 SubtitleSessionTest.Run(Check);
@@ -874,6 +876,7 @@ try
         using var replaced = trial.BeginPlayback(await trial.Open(stale));
         using var side = await trial.Versions(found.Single(), allowSide: true);
         var sideStream = await trial.Open(side);
+        var secondOwner = trial.SourcesHere(side).Single().Owner;
         using var candidate = trial.BeginPlayback(sideStream);
         Check(trial.ServerId == first && trial.LastServer()?.Address == address && sideStream.Url.StartsWith(address2) &&
             sideStream.Source.Id == "side-file" && !recorder.Closed, "a prepared side stream uses its own account and leaves playback and the selected server alone");
@@ -892,7 +895,9 @@ try
         Check(trial.LastPlayedOf(new ServerItem(first, movie)) > 0 && trial.LastPlayedOf(new ServerItem(second, movie)) == 0,
             "local playback time belongs to the same account as the stop");
         var completed = new UserData(0, true, false, DateTimeOffset.UtcNow.AddMinutes(1).ToUnixTimeMilliseconds());
-        var newer = selection with { ServerId = second, Item = movie with { Id = "b1", UserData = completed } };
+        var newer = selection with { ServerId = second, Owner = secondOwner, Item = movie with { Id = "b1", UserData = completed } };
+        Check(trial.ResumeAt([selection, newer with { Owner = selection.Owner }], selection) == 75_000,
+            "a late completion belonging to a replaced account cannot clear the current viewing");
         Check(trial.ResumeAt([selection, selection, newer], selection) == 0,
             "newer completion on another server supersedes an older local position, even with duplicate versions");
         var longCut = selection with { Source = selection.Source with { RuntimeMs = 240_000 } };
@@ -1428,6 +1433,7 @@ try
             && SystemProxy.Parse(true, "http://10.0.0.2:8080/", null) is { Address: "10.0.0.2:8080" } && SystemProxy.Parse(false, "a:1", "") is null, "Windows' proxy setting");
         Check(SystemProxy.Direct("*.lan", "nas.lan") && SystemProxy.Direct("<local>", "nas") && !SystemProxy.Direct("*.lan", "lan.example"), "addresses Windows leaves out");
         var film = new MediaItem("m", "Film", null, ItemKind.Movie, null, [], null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null);
+        film = film with { TmdbId = "7800", Year = 2018 };
         PlayerSource Copy(string server, int width, long bitrate) => new(server, server, ServerKind.Emby, film,
             new MediaSource("s", "m", "mkv", null, null, bitrate, null, false, null,
                 [new MediaStream(0, null, StreamKind.Video, null, null, null, true, false, width, null, null, null, null, VideoRange.Sdr, null)]));
@@ -1457,7 +1463,7 @@ try
             string Ranked(SourceOrder policy, string? pinned = null, string? used = null) =>
                 string.Concat(PlayerRules.Rank(arrival, null, policy, pinned, used, Delay).Select(o => o.ServerId));
             Check(Ranked(SourceOrder.Speed) == "BAC" && Ranked(SourceOrder.Quality) == "CBA" &&
-                Ranked(SourceOrder.Server, "A", "B") == "BAC", $"source order is stable for arrival {permutation}");
+                Ranked(SourceOrder.Server, "A", "B") == "ABC", $"source order is stable for arrival {permutation}");
         }
         var same = Copy("a", 3840, 1);
         var second = same with { ServerId = "b" };

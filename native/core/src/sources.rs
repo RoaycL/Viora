@@ -55,8 +55,8 @@ pub fn rank(
     }
     let group = |r: &Source<'_>| {
         (
-            preferred != Some(r.server),
             matches!(order, Order::Server { pinned } if pinned != r.server),
+            preferred != Some(r.server),
             Reverse(if order == Order::Speed { 0 } else { r.quality }),
         )
     };

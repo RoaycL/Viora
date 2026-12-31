@@ -473,15 +473,24 @@ internal class SettingsPage(app: EngineTvActivity) : TvPage(app) {
 
         val servers = browser.visibleServers()
         fun none() = text("还没有添加服务器", 20, 22, Tv.MUTED)
-        heading("聚合搜索")
-        small("进入详情页时，会在勾选的服务器上查找同一部作品，列出各服务器的版本供选择、播放中切换。不勾选的服务器不参与查找，只在浏览它自己的媒体库时使用；「搜索」页仍然会搜索所有服务器。", 14)
+        heading("参与全局搜索")
+        small("关闭后，该服务器的本地索引和在线结果都不出现在全局搜索里。", 14)
+        if (servers.isEmpty()) none()
+        servers.forEachIndexed { i, s ->
+            val key = "search_excluded.${s.id}"
+            toggle(nameOf(s), !browser.local(key), kindName(s.kind), if (i == 0) 20 else 10, "search:${s.id}") {
+                browser.setLocal(key, !it)
+            }
+        }
+        heading("参与同片查找")
+        small("详情页和播放器会在勾选的服务器上查找同一部作品的版本和分集。关闭后仍可直接浏览该服务器。", 14)
         if (servers.isEmpty()) none()
         servers.forEachIndexed { i, s ->
             val note = listOfNotNull(kindName(s.kind), s.lines.firstOrNull()?.url).joinToString(" · ")
             toggle(nameOf(s), s.aggregate, note, if (i == 0) 20 else 10, "aggregate:${s.id}") { browser.setAggregate(s.id, it) }
         }
         heading("本地索引")
-        small("在本机保存一份片库目录，用于首字母搜索、单字搜索和跨服务器查找同一部片。启动后只同步新增内容，每 30 天完整同步一次。偶尔用、片库特别大或同步总出错的服务器可以关掉：关掉后删除它的本地索引，它的片子只在它自己的媒体库里浏览。", 14)
+        small("在本机保存一份片库目录，用于首字母搜索、单字搜索和跨服务器查找同一部片。启动后只同步新增内容，每 30 天完整同步一次。偶尔用、片库特别大或同步总出错的服务器可以关掉：关掉后删除它的本地索引，仍可参与在线搜索和同片查找。", 14)
         if (servers.isEmpty()) none()
         servers.forEachIndexed { i, s ->
             toggle(nameOf(s), s.indexEnabled, if (s.id in syncing) "正在同步…" else if (s.indexEnabled) "已开启" else "已关闭", if (i == 0) 20 else 10, "index:${s.id}") { on ->

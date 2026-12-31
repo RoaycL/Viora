@@ -18,7 +18,7 @@ using uniffi.viora_engine;
 namespace Viora.WinUI.EngineTrial;
 
 /// <summary>资源排序: which of a title's versions comes first.</summary>
-internal enum SourceOrder { Quality, Speed, Server }
+internal enum SourceOrder { Quality, Speed, Server, Bitrate, Hdr, Subtitle, Bilingual }
 
 /// <summary>默认字幕, by the stable app's names.</summary>
 internal enum SubtitleDefault { Auto, ZhHans, ZhHant, En, Off }
@@ -108,7 +108,11 @@ internal sealed partial class EngineTrialSession
     private const string WatchedOnKey = "local.watched_on";
     private const int LastServersKept = 500;
 
-    private static string TitleKey(MediaItem item) => (item.Kind == ItemKind.Episode ? item.SeriesName ?? item.Name : item.Name).Trim().ToLowerInvariant();
+    private static string PreferenceKey(MediaItem item, string owner)
+    {
+        var key = VioraEngineMethods.PlaybackTitleKey(item);
+        return key.Length == 0 ? "" : owner + "|" + key;
+    }
 
     private JsonObject LastServers()
     {
@@ -119,8 +123,9 @@ internal sealed partial class EngineTrialSession
     /// <summary>This title (for an episode its series) plays from <paramref name="serverId"/>: that server's versions come first next time.</summary>
     public void RememberServer(MediaItem item, string serverId)
     {
+        var key = PreferenceKey(item, ScopeOf(serverId));
+        if (key.Length == 0) return;
         var all = LastServers();
-        var key = TitleKey(item);
         if (all[key] is JsonValue now && now.TryGetValue<string>(out var same) && same == serverId) return;
         all.Remove(key);
         while (all.Count >= LastServersKept) all.Remove(all.First().Key);
@@ -128,18 +133,48 @@ internal sealed partial class EngineTrialSession
         _store.SetSetting(WatchedOnKey, all.ToJsonString());
     }
 
-    /// <summary>How far away the server was when its lines were last measured: the line in use, else the nearest.</summary>
-    public int? Latency(string server) => _store.Server(server) is { } r
-        ? r.Lines.FirstOrDefault(l => l.Id == r.ActiveLineId)?.LatencyMs ?? r.Lines.Min(l => l.LatencyMs) : null;
+    // The configured line, never the fastest unused backup. Recent playback
+    // measurements influence speed sorting only. Keep the displayed RTT literal.
+    private readonly Dictionary<(string Server, string Line), (long At, int Start, int Stalls)> _lineSamples = [];
+
+    public int? Latency(string server) => LineCost(server, false);
+
+    public void SampleLine(TrialPlayback playback, long? startupMs)
+    {
+        if (playback.Offline || playback.Session is not { } session || !ReferenceEquals(session.Account, AccountOf(session.ServerId))
+            || session.LineId is not { } line) return;
+        var id = (session.ServerId, line);
+        var now = Environment.TickCount64;
+        var old = _lineSamples.GetValueOrDefault(id);
+        if (now - old.At > 600_000) old = default;
+        var start = startupMs is long ms ? (int)Math.Clamp(ms, 0, 30_000) : old.Start;
+        _lineSamples[id] = (now, start, startupMs is null ? Math.Min(5, old.Stalls + 1) : old.Stalls / 2);
+    }
+
+    private int? LineCost(string server, bool recent)
+    {
+        if (Record(server) is not { } r || VioraEngineMethods.BestLine(r) is not { } line) return null;
+        if (!recent || !_lineSamples.TryGetValue((server, line.Id), out var sample) ||
+            Environment.TickCount64 - sample.At > 600_000) return line.LatencyMs;
+        // A startup includes decoding. Only penalise slow starts and actual rebuffering.
+        return (int)Math.Min(int.MaxValue, (long)(line.LatencyMs ?? sample.Start) +
+            Math.Max(0, sample.Start - 1000) / 4 + sample.Stalls * 500);
+    }
 
     /// <summary>A title's versions in the order 设置 → 播放 asks for; <paramref name="home"/> is the server being browsed.</summary>
-    public IReadOnlyList<PlayerSource> Ranked(IReadOnlyCollection<PlayerSource> options, string? home)
+    public IReadOnlyList<PlayerSource> Ranked(IReadOnlyCollection<PlayerSource> options, string? home) =>
+        Ranked(options, home, out _);
+
+    public IReadOnlyList<PlayerSource> Ranked(IReadOnlyCollection<PlayerSource> options, string? home, out string reason)
     {
+        reason = "当前版本";
         // An empty or single-source list has no sorting decision. Return a
         // snapshot as usual, without reading the store for preferences or RTTs.
         if (options.Count <= 1) return options.ToArray();
         var o = Options;
-        var known = options.Select(x => x.ServerId).Distinct().ToDictionary(s => s, Latency);
+        var servers = options.Select(x => x.ServerId).Distinct().ToArray();
+        var known = servers.ToDictionary(s => s, s => LineCost(s, o.Order == SourceOrder.Speed));
+        var owners = new Dictionary<string, string>();
         // Translated titles can differ by server. Conflicting preferences
         // fall back to policy instead of letting network order decide.
         var saved = LastServers();
@@ -148,13 +183,27 @@ internal sealed partial class EngineTrialSession
         {
             foreach (var option in options)
             {
-                if (saved[TitleKey(option.Item)] is not JsonValue v || !v.TryGetValue<string>(out var id)
-                    || id is null || !known.ContainsKey(id)) continue;
+                if (!owners.TryGetValue(option.ServerId, out var owner)) owners[option.ServerId] = owner = ScopeOf(option.ServerId);
+                if (saved[PreferenceKey(option.Item, owner)] is not JsonValue v || !v.TryGetValue<string>(out var id)
+                    || id != option.ServerId) continue;
                 if (remembered != null && remembered != id) { remembered = null; break; }
                 remembered = id;
             }
         }
-        return PlayerRules.Rank(options, home, o.Order, o.PinnedServer, remembered, s => known[s]);
+        var ranked = PlayerRules.Rank(options, home, o.Order, o.PinnedServer, remembered, s => known[s]);
+        var first = ranked[0];
+        reason = o.Order == SourceOrder.Server && first.ServerId == o.PinnedServer ? "指定服务器" :
+            first.ServerId == remembered ? "上次播放" : o.Order switch
+            {
+                SourceOrder.Speed when known[first.ServerId] is not null => "线路表现",
+                SourceOrder.Bitrate when first.Source.Bitrate > 0 => "高码率",
+                SourceOrder.Hdr when PlayerRules.Range(first.Source) != "SDR" => PlayerRules.Range(first.Source),
+                SourceOrder.Subtitle when PlayerRules.Preference(first.Source, o.Order) > 0 => "中文字幕",
+                SourceOrder.Bilingual when PlayerRules.Preference(first.Source, o.Order) > 0 => "双语字幕",
+                SourceOrder.Quality when first.ServerId == home => "当前服务器",
+                _ => "综合画质",
+            };
+        return ranked;
     }
 
     // ---- what the servers are told ----

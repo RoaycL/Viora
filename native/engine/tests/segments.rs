@@ -136,7 +136,12 @@ async fn startup_uses_only_local_episode_data_and_isolates_versions() {
         &store,
         &cfg,
         &lookup,
-        &account.device_id().await,
+        &viora_engine::store::account_scope(
+            "http://127.0.0.1:1".into(),
+            ServerKind::Jellyfin,
+            "me".into(),
+            Some("u".into()),
+        ),
         "src",
         "test",
         async { Ok(markers) },
@@ -493,4 +498,79 @@ async fn plex_markers_in_one_read() {
         query(&seen[0].target, "includeMarkers").as_deref(),
         Some("1")
     );
+}
+
+#[tokio::test]
+async fn default_source_markers_cannot_leak_across_movies_plex_servers_or_accounts() {
+    let (base, _) = serve(Box::new(|_| {
+        (200, json!({"MediaContainer": {"Metadata": [{
+        "ratingKey": "m", "Marker": [{"type":"intro","startTimeOffset":5000,"endTimeOffset":65000}]
+    }]}}).to_string())
+    }));
+    let store = Store::in_memory().unwrap();
+    let a = account(ServerKind::Plex, &base).await;
+    let b = account(ServerKind::Plex, "http://127.0.0.1:1").await;
+    assert_eq!(a.device_id().await, b.device_id().await);
+    let mut cfg = segment_config_defaults();
+    cfg.providers.clear();
+    let mut movie = item("m", ItemKind::Movie);
+    movie.tmdb_id = None;
+    movie.imdb_id = None;
+    a.segments(
+        store.clone(),
+        movie.clone(),
+        String::new(),
+        90 * MIN,
+        cfg.clone(),
+    )
+    .await
+    .unwrap();
+    let cached = |account: Arc<ServerAccount>, id: &str| {
+        let mut row = movie.clone();
+        row.id = id.into();
+        let cfg = cfg.clone();
+        let store = store.clone();
+        async move {
+            account
+                .cached_segments(store, row, String::new(), 90 * MIN, cfg)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(cached(a.clone(), "m").await.len(), 1);
+    assert!(cached(a.clone(), "not-m").await.is_empty());
+    assert!(cached(b, "m").await.is_empty());
+    a.restore("new-user".into(), "new-token".into())
+        .await
+        .unwrap();
+    assert!(cached(a, "m").await.is_empty());
+}
+
+#[tokio::test]
+async fn wrong_parent_from_the_server_does_not_select_external_markers() {
+    let (base, log) = serve(Box::new(|seen| {
+        if seen.target.starts_with("/Users/u/Items/show?") {
+            return (200, json!({"Id":"other","Name":"Other","Type":"Series","ProviderIds":{"Tmdb":"100","Imdb":"tt100"}}).to_string());
+        }
+        jellyfin_and_databases(seen)
+    }));
+    let a = account(ServerKind::Jellyfin, &base).await;
+    let result = a
+        .segments(
+            Store::in_memory().unwrap(),
+            episode(),
+            "src".into(),
+            40 * MIN,
+            config(&base, ["", "idb-key", "pm-key"]),
+        )
+        .await
+        .unwrap();
+    assert!(result.segments.iter().any(|s| s.provider == "server"));
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|s| !["/tdb/", "/idb/", "/pmdb/"]
+            .iter()
+            .any(|prefix| s.target.starts_with(prefix))));
 }

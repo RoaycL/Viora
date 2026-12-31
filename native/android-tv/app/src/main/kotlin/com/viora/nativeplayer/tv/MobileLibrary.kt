@@ -71,9 +71,13 @@ internal fun MobileActivity.mine() = page("") { body ->
     form.entry("收藏", "", Icon.FAVORITE, 0xFFFF4668.toInt()) {
         page("收藏") { items ->
             load(items, "收藏") {
-                val (all, missed) = browser.favorites()
+                suspend fun draw(titles: List<AggregatedTitle>, complete: Boolean) {
+                    val cards = withContext(Dispatchers.Default) { titles.mapNotNull { it.copies.firstOrNull()?.let(::card) } }
+                    showGrid(items, cards, incremental = true, complete = complete)
+                }
+                val (all, missed) = browser.favorites { draw(it, false) }
                 unavailable(items, missed)
-                showGrid(items, all.mapNotNull { it.copies.firstOrNull()?.let(::card) })
+                draw(all, true)
             }
         }
     }
@@ -87,9 +91,13 @@ internal fun MobileActivity.unavailable(body: LinearLayout, names: List<String>)
 
 internal fun MobileActivity.history(body: LinearLayout) {
     load(body, "观看记录") {
-        val history = browser.history()
+        suspend fun draw(history: History, complete: Boolean) {
+            val cards = withContext(Dispatchers.Default) { (history.resume + history.played).map { watchedCard(it) } }
+            showGrid(body, cards, incremental = true, complete = complete)
+        }
+        val history = browser.history { draw(it, false) }
         unavailable(body, history.missed)
-        showGrid(body, (history.resume + history.played).map { watchedCard(it) })
+        draw(history, true)
     }
 }
 

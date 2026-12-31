@@ -19,27 +19,45 @@ pub struct Title<'a> {
     pub kind: Kind,
     pub normalized: &'a str,
     pub year: Option<i32>,
-    /// TMDB, IMDb, TVDB in precedence order. None means absent.
+    /// TMDB, IMDb, TVDB. None means absent.
     pub ids: [Option<&'a str>; 3],
 }
 
+/// Some(false) on any conflict, even if another shared ID agrees. None
+/// means the providers have no comparable ID, so title and year may help.
+pub fn compare_ids(a: [Option<&str>; 3], b: [Option<&str>; 3]) -> Option<bool> {
+    let mut matched = None;
+    for (left, right) in a.into_iter().zip(b) {
+        if let (Some(x), Some(y)) = (left, right) {
+            if x != y {
+                return Some(false);
+            }
+            matched = Some(true);
+        }
+    }
+    matched
+}
+
 impl<'a> Title<'a> {
-    fn keys(self) -> impl Iterator<Item = (Kind, usize, &'a str)> {
+    fn keys(self, original: &'a str) -> impl Iterator<Item = (Kind, usize, &'a str)> {
         self.ids
             .into_iter()
-            .chain([(!self.normalized.is_empty()).then_some(self.normalized)])
             .enumerate()
             .filter_map(move |(i, id)| id.map(|s| (self.kind, i, s)))
+            .chain(
+                [self.normalized, original]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(move |s| (self.kind, 3, s)),
+            )
     }
 
     pub fn matches(&self, other: &Self) -> bool {
         if self.kind != other.kind {
             return false;
         }
-        for (left, right) in self.ids.into_iter().zip(other.ids) {
-            if let (Some(a), Some(b)) = (left, right) {
-                return a == b;
-            }
+        if let Some(same) = compare_ids(self.ids, other.ids) {
+            return same;
         }
         !self.normalized.is_empty()
             && self.normalized == other.normalized
@@ -50,9 +68,6 @@ impl<'a> Title<'a> {
     }
 }
 
-/// With complete TMDB coverage every pair is decided by kind + TMDB. Only
-/// mixed snapshots need the full alias search; do not shortcut an incomplete
-/// row, which can link two otherwise conflicting groups via a weaker key.
 pub fn group_titles(rows: &[Title<'_>]) -> Result<Vec<Vec<usize>>, &'static str> {
     for row in rows {
         if row.scope.trim().is_empty() || row.item.trim().is_empty() {
@@ -67,25 +82,35 @@ pub fn group_titles(rows: &[Title<'_>]) -> Result<Vec<Vec<usize>>, &'static str>
             return Err("provider IDs must be trimmed; use None for missing values");
         }
     }
-    Ok(group(rows, true))
+    Ok(group(rows, true, &[]))
 }
 
 /// The live feeds can repeat the same server item with conflicting metadata
 /// (local index followed by a network response). Keep its first occurrence
 /// across the snapshot. IDs have already been normalized by the provider.
 pub fn group_server_copies(rows: &[Title<'_>]) -> Vec<Vec<usize>> {
-    group(rows, false)
+    group(rows, false, &[])
 }
 
-fn group(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
-    if !rows.iter().all(|r| r.ids[0].is_some()) {
-        return group_by_alias(rows, per_group);
+/// Display names and original titles are interchangeable normalized aliases.
+pub fn group_server_copies_with_aliases(rows: &[Title<'_>], aliases: &[String]) -> Vec<Vec<usize>> {
+    group(rows, false, aliases)
+}
+
+fn group(rows: &[Title<'_>], per_group: bool, aliases: &[String]) -> Vec<Vec<usize>> {
+    // The direct path is valid only when every row has the same non-empty
+    // set of providers. A secondary ID conflict must split even a TMDB hit.
+    if let Some(first) = rows.first() {
+        let mask = first.ids.map(|id| id.is_some());
+        if !mask.contains(&true) || rows.iter().any(|r| r.ids.map(|id| id.is_some()) != mask) {
+            return group_by_alias(rows, per_group, aliases);
+        }
     }
     let mut index = HashMap::with_capacity(rows.len());
     let mut seen = HashSet::with_capacity(rows.len());
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        let key = (row.kind, row.ids[0]);
+        let key = (row.kind, row.ids);
         if seen.insert((per_group.then_some(key), row.scope, row.item)) {
             let group = *index.entry(key).or_insert(groups.len());
             if group == groups.len() {
@@ -97,29 +122,55 @@ fn group(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
     groups
 }
 
-// Mirror media_index.dart groupTitles. Do not combine buckets into a union:
-// ID precedence, alias arrival order, and first-matching copy are observable.
-fn group_by_alias(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
+// An incoming copy has already matched a provider or normalized name key.
+// Check it against the entire group, so an incomplete middle row cannot
+// bridge different IDs or an arbitrarily long sequence of neighboring years.
+#[derive(Default)]
+struct Identity<'a> {
+    ids: [Option<&'a str>; 3],
+    years: Option<(i32, i32)>,
+}
+
+impl<'a> Identity<'a> {
+    fn accepts(&self, row: &Title<'_>) -> bool {
+        compare_ids(self.ids, row.ids).unwrap_or_else(|| {
+            self.years
+                .zip(row.year)
+                .is_none_or(|((min, max), y)| min.abs_diff(y) <= 1 && max.abs_diff(y) <= 1)
+        })
+    }
+
+    fn include(&mut self, row: &Title<'a>) {
+        for (slot, value) in self.ids.iter_mut().zip(row.ids) {
+            *slot = slot.or(value);
+        }
+        if let Some(year) = row.year {
+            let (min, max) = self.years.unwrap_or((year, year));
+            self.years = Some((min.min(year), max.max(year)));
+        }
+    }
+}
+
+// Do not union existing groups. Preserve ID precedence and first-seen order.
+fn group_by_alias(rows: &[Title<'_>], per_group: bool, aliases: &[String]) -> Vec<Vec<usize>> {
     let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut identities = Vec::<Identity>::new();
     let mut index: HashMap<_, Vec<usize>> = HashMap::new();
     let mut seen = HashSet::with_capacity(rows.len());
-    // A TMDB miss can only match a copy without TMDB, via a shared weaker
-    // key. Avoid walking every same-name remake when none has such a copy.
+    // A TMDB miss can only match a group without TMDB. Avoid walking
+    // every same-name remake when none has such a copy.
     let mut weak = HashSet::new();
     for (i, row) in rows.iter().enumerate() {
-        let direct = row.ids[0].and_then(|id| index.get(&(row.kind, 0, id))?.first().copied());
-        let group = direct
-            .or_else(|| {
-                if row.ids[0].is_some() && !row.keys().skip(1).any(|k| weak.contains(&k)) {
-                    return None;
-                }
-                row.keys().find_map(|key| {
-                    index
-                        .get(&key)?
-                        .iter()
-                        .copied()
-                        .find(|&g| groups[g].iter().any(|&j| row.matches(&rows[j])))
-                })
+        let original = aliases.get(i).map_or("", String::as_str);
+        let group = row
+            .keys(original)
+            .filter(|k| row.ids[0].is_none() || k.1 == 0 || weak.contains(k))
+            .find_map(|key| {
+                index
+                    .get(&key)?
+                    .iter()
+                    .copied()
+                    .find(|&g| identities[g].accepts(row))
             })
             .unwrap_or(groups.len());
         if !seen.insert((per_group.then_some(group), row.scope, row.item)) {
@@ -128,10 +179,12 @@ fn group_by_alias(rows: &[Title<'_>], per_group: bool) -> Vec<Vec<usize>> {
         let new_group = group == groups.len();
         if new_group {
             groups.push(Vec::new());
+            identities.push(Identity::default());
         }
         groups[group].push(i);
-        for key in row.keys() {
-            if row.ids[0].is_none() {
+        identities[group].include(row);
+        for key in row.keys(original) {
+            if identities[group].ids[0].is_none() {
                 weak.insert(key);
             }
             let hits = index.entry(key).or_default();

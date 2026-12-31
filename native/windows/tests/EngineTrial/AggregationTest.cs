@@ -1,0 +1,248 @@
+using System.Net;
+using System.Text.Json;
+using uniffi.viora_engine;
+using Viora.WinUI.EngineTrial;
+
+// Exercise the Windows playback session, generated bindings and a real index.
+// All metadata, searches, episode lists and versions come from three local peers.
+internal static class AggregationTest
+{
+    private sealed class Fixture
+    {
+        public readonly TaskCompletionSource WaitingC = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource ReleaseC = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int SearchesB;
+        public int ProviderSearchesB;
+        public int FailuresC;
+        public volatile bool RejectC = true;
+
+        public async Task Respond(string name, HttpListenerContext context)
+        {
+            var request = context.Request;
+            await request.InputStream.CopyToAsync(Stream.Null);
+            var path = request.Url!.AbsolutePath.Replace("/emby/", "/");
+            var show = "s" + name;
+            var conflict = new { Tmdb = name == "B" ? "101" : "100", Imdb = "tt1234567" };
+            object reply;
+            if (path == "/Users/AuthenticateByName") reply = new { AccessToken = "local", User = new { Id = "u" + name } };
+            else if (path == "/System/Info/Public") reply = new { Id = name, ServerName = name, Version = "4.8.0" };
+            else if (path.EndsWith("/Views"))
+                reply = new { Items = new[] { new { Id = "lib", Name = "Library", CollectionType = "mixed" } }, TotalRecordCount = 1 };
+            else if (path.EndsWith("/Items"))
+            {
+                var term = request.QueryString["SearchTerm"];
+                if (name == "B" && term != null) Interlocked.Increment(ref SearchesB);
+                if (name == "B" && request.QueryString["AnyProviderIdEquals"] == "tmdb.999")
+                    Interlocked.Increment(ref ProviderSearchesB);
+                object[] items = [
+                    new { Id = show, Type = "Series", Name = "ExampleSeries", ProductionYear = 2025, ProviderIds = new { Tmdb = "301" } },
+                    new { Id = "m" + name, Type = "Movie", Name = "ExampleMovie", ProductionYear = 2018, ProviderIds = new { Tmdb = "580" } },
+                    new { Id = "r" + name, Type = "Movie", Name = name == "B" ? "Alternate name" : "QuiteDifferent", ProductionYear = 1997, ProviderIds = new { Tmdb = "999" } },
+                    new { Id = "f" + name, Type = "Movie", Name = "FailureFixture", ProductionYear = 2001, ProviderIds = new { Tmdb = "382" } },
+                    new { Id = "z" + name, Type = "Movie", Name = "Conflict", ProductionYear = 2010, ProviderIds = conflict },
+                ];
+                var found = term == null ? items : items.Where(x => JsonSerializer.SerializeToElement(x)
+                    .GetProperty("Name").GetString()!.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
+                reply = new { Items = found, TotalRecordCount = found.Length };
+            }
+            else if (path.Contains("/search/")) reply = new { results = Array.Empty<object>(), total_results = 0, total_pages = 0 };
+            else if (path.EndsWith("/Items/z" + name))
+                reply = new
+                {
+                    Id = "z" + name, Type = "Movie", Name = "Conflict", ProductionYear = 2010, ProviderIds = conflict,
+                    UserData = new { PlaybackPositionTicks = name == "B" ? 6_000_000_000L : 3_000_000_000L, Played = false,
+                        LastPlayedDate = name == "B" ? "2026-01-02T13:00:00Z" : "2026-01-01T13:00:00Z" }
+                };
+            else if (path == $"/Shows/{show}/Episodes")
+            {
+                int[] numbers = name == "A" ? [1, 3] : name == "B" ? [2] : [];
+                reply = new
+                {
+                    Items = numbers.Select(n => new { Id = "ep" + name + n, Name = "Episode " + n, Type = "Episode",
+                        IndexNumber = n, ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = show }),
+                    TotalRecordCount = numbers.Length
+                };
+            }
+            else if (path.EndsWith("/PlaybackInfo"))
+            {
+                if (path.EndsWith("/mC/PlaybackInfo"))
+                {
+                    WaitingC.TrySetResult();
+                    await ReleaseC.Task;
+                }
+                if (RejectC && path.EndsWith("/fC/PlaybackInfo"))
+                {
+                    context.Response.StatusCode = 503;
+                    Interlocked.Increment(ref FailuresC);
+                    return;
+                }
+                reply = new { PlaySessionId = "ps" + name, MediaSources = new[] { new {
+                    Id = "v" + name, Container = "mp4", Protocol = "File", SupportsDirectPlay = true, RunTimeTicks = 36_000_000_000L } } };
+            }
+            else
+            {
+                context.Response.StatusCode = 404;
+                return;
+            }
+            var data = JsonSerializer.SerializeToUtf8Bytes(reply);
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength64 = data.Length;
+            await context.Response.OutputStream.WriteAsync(data);
+        }
+    }
+
+    public static async Task Run(Action<bool, string> check, Func<(HttpListener Listener, int Port)> listen,
+        Func<HttpListener, CancellationToken, Func<HttpListenerContext, Task>, Task> serve)
+    {
+        using var stop = new CancellationTokenSource();
+        var dir = Directory.CreateTempSubdirectory("viora-aggregate");
+        var file = Path.Combine(dir.FullName, "fixture.sqlite");
+        var fixture = new Fixture();
+        var servers = new List<HttpListener>();
+        var tasks = new List<Task>();
+        try
+        {
+            using var trial = new EngineTrialSession(file, "0.18.0", "Fixture", new MemoryVault());
+            var ids = new Dictionary<string, string>();
+            foreach (var name in new[] { "C", "B", "A" })
+            {
+                var (http, port) = listen();
+                servers.Add(http);
+                tasks.Add(serve(http, stop.Token, context => fixture.Respond(name, context)));
+                var url = $"http://127.0.0.1:{port}";
+                await trial.SignIn(ServerKind.Emby, url, "user" + name, "test");
+                ids[name] = trial.ServerId!;
+                if (name == "A") trial.Settings.Tmdb = new TmdbSettings("fixture", false, url);
+            }
+
+            var (a, b, c) = (ids["A"], ids["B"], ids["C"]);
+            var series = (await trial.Search("ExampleSeries")).Single();
+            var copies = await trial.CopiesOf(series, true, "301", null);
+            var library = (await Task.WhenAll(copies.Select(t => trial.EpisodesOf(t)))).SelectMany(t => t).ToArray();
+            var details = PlayerRules.SeasonEpisodes([], library, 1);
+            check(library.Length == 3 && details.Select(e => e.Number).SequenceEqual([1, 2, 3]),
+                "details combine three episodes across both libraries without duplicating the home copy");
+            var ep = library.Single(i => i.Id == "epA1");
+            var otherEpisode = library.Single(i => i.Id == "epB2");
+            trial.SaveMark(a, ep, new ManualMark(null, 90_000, null));
+            check(trial.Mark(b, otherEpisode).IntroEndMs == 90_000, "an indexed series ID shares the season mark across servers");
+            trial.SaveMark(b, otherEpisode, new ManualMark());
+            check(trial.Mark(a, ep).IsEmpty && trial.MarkCount == 0, "both copies edit the same season mark");
+            using var info = await trial.Versions(new ServerItem(a, ep));
+            var stream = await trial.Open(info);
+            var queue = await trial.PlaybackQueue(stream);
+            check(queue.Items.Select(e => e.Item.Id).SequenceEqual(["epA1", "epB2", "epA3"]) && queue.Next?.Is(b, "epB2") == true,
+                "player queues B's missing episode before A's third episode");
+            trial.SetAggregate(b, false);
+            var gap = await trial.PlaybackQueue(stream);
+            check(gap.Next == null && gap.AfterGap?.Is(a, "epA3") == true, "an excluded library leaves a gap and cannot trigger an automatic jump");
+            trial.SetAggregate(b, true);
+            var empty = await trial.DiscoverSources(stream);
+            check(empty.Options.Length == 0 && empty.Missed.Length == 0, "an absent alternate episode is a successful empty result");
+            check(PlayerRules.OncePerTitle(new ServerItem[] { new(a, ep), new(b, ep with { SeriesId = "remake", Year = 2001, Id = "remake1" }) }).Count == 2,
+                "homonymous series stay separate in continue watching");
+
+            var groups = await trial.SearchEverywhere("Conflict");
+            check(groups.Count == 2 && groups.Any(g => g.Copies.Length == 2 && g.Copies.All(x => x.Item.TmdbId == "100")),
+                "a shared IMDb cannot bridge conflicting TMDB IDs in global search");
+            var title = (await trial.Search("Conflict")).Single(t => t.ServerId == a);
+            var matches = await trial.CopiesOf(title, false, null, null);
+            check(matches.Count == 2 && matches.All(x => x.Item.TmdbId == "100"), "detail agrees with search when provider IDs conflict");
+            var va = (await trial.SourcesOf(a, title.Item)).Single();
+            var vb = (await trial.SourcesOf(b, await trial.Item(b, "zB"))).Single();
+            var vc = (await trial.SourcesOf(c, await trial.Item(c, "zC"))).Single();
+            check(vb.Item.UserData?.PositionMs == 600_000 && trial.ResumeAt([va, vb], va) == 0 && trial.ResumeAt([va, vb, vc], va) == 300_000,
+                "the later bookmark on the wrong movie cannot replace a matching five-minute resume");
+
+            var movie = (await trial.Search("ExampleMovie")).Single();
+            var alias = (await trial.Search("QuiteDifferent")).Single();
+            var failed = (await trial.Search("FailureFixture")).Single();
+            using var mv = await trial.Versions(movie);
+            var playback = await trial.Open(mv);
+            var receivedB = new TaskCompletionSource<SourceBatch>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var discovering = trial.DiscoverSources(playback, batch =>
+            {
+                if (batch.Options.Any(o => o.ServerId == b)) receivedB.TrySetResult(batch);
+            });
+            try
+            {
+                await Task.WhenAll(fixture.WaitingC.Task, receivedB.Task).WaitAsync(TimeSpan.FromSeconds(5));
+                check(!discovering.IsCompleted && (await receivedB.Task).Options.All(o => o.ServerId != c),
+                    "B is usable while C is still holding its response");
+            }
+            finally { fixture.ReleaseC.TrySetResult(); }
+            var all = await discovering;
+            check(all.Missed.Length == 0 && all.Options.Length == 2 && all.Options.Any(o => o.ServerId == c),
+                "C is appended after release without dropping B");
+            var active = trial.SourcesHere(mv).Single();
+            var peer = all.Options.Single(o => o.ServerId == b);
+            trial.Options.Order = SourceOrder.Quality;
+            trial.RememberServer(movie.Item with { Id = "old", Year = 1940, TmdbId = "991" }, a);
+            check(trial.Ranked([active, peer], b)[0].ServerId == b, "a homonymous remake cannot influence the preferred source");
+            trial.RememberServer(movie.Item, a);
+            check(trial.Ranked([active, peer], b)[0].ServerId == a, "remembered server still wins for the same title");
+            trial.Options.Order = SourceOrder.Server;
+            trial.Options.PinnedServer = b;
+            check(trial.Ranked([active, peer], a)[0].ServerId == b, "the explicit pin outranks a remembered server");
+
+            using var version = await trial.Versions(alias);
+            var aliasPlayback = await trial.Open(version);
+            var renamed = await trial.DiscoverSources(aliasPlayback);
+            check(renamed.Options.Any(o => o.ServerId == b && o.Item.Name == "Alternate name") &&
+                (await trial.CopiesOf(alias, false, "999", null)).Any(x => x.ServerId == b),
+                "the player's direct ID lookup finds the translated copy shown on detail");
+            trial.SetSearchEnabled(b, false);
+            check(!(await trial.SearchEverywhere("Conflict")).SelectMany(g => g.Copies).Any(x => x.ServerId == b)
+                && !(await trial.SearchEverywhere("C")).SelectMany(g => g.Copies).Any(x => x.ServerId == b)
+                && (await trial.DiscoverSources(playback)).Options.Any(o => o.ServerId == b),
+                "excluding B from live and single-letter search preserves playback aggregation");
+            trial.SetSearchEnabled(b, true);
+            trial.SetAggregate(b, false);
+            check((await trial.SearchEverywhere("Conflict")).SelectMany(g => g.Copies).Any(x => x.ServerId == b)
+                && !(await trial.DiscoverSources(playback)).Options.Any(o => o.ServerId == b),
+                "a searchable library can independently opt out of playback aggregation");
+            trial.SetAggregate(b, true);
+            await trial.SetIndexed(b, false);
+            var before = Volatile.Read(ref fixture.SearchesB);
+            check((await trial.DiscoverSources(playback)).Options.Any(o => o.ServerId == b)
+                && Volatile.Read(ref fixture.SearchesB) > before && (await trial.CopiesOf(movie, false, "580", null)).Any(x => x.ServerId == b),
+                "disabling the local index still allows live search for playback and detail");
+
+            var previousQueries = Volatile.Read(ref fixture.ProviderSearchesB);
+            var byId = await trial.DiscoverSources(aliasPlayback);
+            check(byId.Options.Any(o => o.ServerId == b && o.Item.Id == "rB") && Volatile.Read(ref fixture.ProviderSearchesB) == previousQueries + 1,
+                "a live provider ID query recovers a translated film outside the index");
+
+            using var more = await trial.Versions(failed);
+            var recovery = await trial.Open(more);
+            var partial = await trial.DiscoverSources(recovery);
+            check(Volatile.Read(ref fixture.FailuresC) > 0 && partial.Options.Single().ServerId == b && partial.Missed.SequenceEqual([c]),
+                "a 503 is distinguishable from an empty list and does not hide a healthy server");
+            fixture.RejectC = false;
+            before = Volatile.Read(ref fixture.SearchesB);
+            var retry = await trial.DiscoverSources(recovery, retry: partial);
+            check(retry.Missed.Length == 0 && retry.Options.Select(o => o.ServerId).ToHashSet().SetEquals([b, c])
+                && Volatile.Read(ref fixture.SearchesB) == before, "retry polls only failed servers and keeps earlier versions");
+
+            using var store = Store.Open(file);
+            var record = store.Server(a)!;
+            var chosen = record.Lines.First() with { LatencyMs = null };
+            var backup = chosen with { Id = "backup", Name = "backup", Url = "http://127.0.0.1:55999", LatencyMs = 9 };
+            store.SaveServer(record with { ActiveLineId = chosen.Id, Lines = [chosen, backup] });
+            check(VioraEngineMethods.BestLine(store.Server(a)!)?.Id == chosen.Id && trial.Latency(a) == null,
+                "the active line cannot borrow an unused backup's nine-millisecond latency");
+        }
+        finally
+        {
+            fixture.ReleaseC.TrySetResult();
+            stop.Cancel();
+            foreach (var server in servers) server.Stop();
+            try { await Task.WhenAll(tasks); }
+            finally
+            {
+                foreach (var server in servers) server.Close();
+                dir.Delete(true);
+            }
+        }
+    }
+}

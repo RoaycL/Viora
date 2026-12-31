@@ -22,6 +22,7 @@ internal class MobileDetailSelection(first: ServerItem?) {
     var episode = first?.takeIf { it.item.kind == ItemKind.EPISODE }?.let(MobileEpisode::of)
         private set
     private var version: PlayerSource.Version? = null
+    val manual get() = version != null
 
     /** Run the progress rule on a single server's IDs. A late reply must not move the picker. */
     fun suggest(server: String, items: List<MediaItem>, fallback: MobileEpisode, nextUp: MediaItem? = null) {

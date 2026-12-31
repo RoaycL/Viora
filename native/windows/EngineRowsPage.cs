@@ -148,13 +148,24 @@ internal abstract class EngineRowsPage : Grid
         public void Show(IReadOnlyList<MediaCard> cards) =>
             Show(cards.Count, i => cards[i], i => cards[i].Key);
 
-        public void Show(int count, Func<int, MediaCard> card, Func<int, string> key)
+        public void Show(int count, Func<int, MediaCard> card, Func<int, string> key, Func<int, bool>? unchanged = null)
         {
-            var focused = _placed.Values.FirstOrDefault(c => c.Button.FocusState != FocusState.Unfocused);
-            var state = focused?.Button.FocusState ?? FocusState.Unfocused;
-            ReleasePictures();
-            _placed.Clear();
-            _canvas.Children.Clear();
+            // A partial refresh can append thousands of offscreen results. Inspect
+            // only realized cells and keep their focus, pictures and pointer state.
+            var state = FocusState.Unfocused;
+            _arranging = true;
+            try
+            {
+                foreach (var (index, slot) in _placed.ToArray())
+                {
+                    if (index < count && unchanged?.Invoke(index) == true) continue;
+                    if (slot.Button.FocusState != FocusState.Unfocused) state = slot.Button.FocusState;
+                    slot.Picture?.Show(false);
+                    _placed.Remove(index);
+                    _canvas.Children.Remove(slot.View);
+                }
+            }
+            finally { _arranging = false; }
             (_count, _card, _key) = (count, card, key);
             Resize();
             if (state != FocusState.Unfocused && _canvas.IsLoaded) Entry()?.Focus(state);

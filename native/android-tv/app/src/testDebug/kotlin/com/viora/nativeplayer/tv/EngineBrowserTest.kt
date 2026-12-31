@@ -1068,6 +1068,131 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun queueFillsTheMissingEpisodeUsingTheOtherSeriesAndOwner() = runBlocking {
+        val other = secondServer()
+        fun HttpServer.reply(path: String, body: String) {
+            createContext(path) { exchange ->
+                val bytes = body.toByteArray()
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+        }
+        fun series(id: String) = """{"Id":"$id","Type":"Series","Name":"三体","ProviderIds":{"Tmdb":"12345"}}"""
+        fun episode(id: String, parent: String, n: Int) = """{"Id":"$id","Type":"Episode","Name":"第${n}集","SeriesId":"$parent","ParentIndexNumber":1,"IndexNumber":$n}"""
+        try {
+            server.reply("/Users/u1/Items/s1", series("s1"))
+            server.reply("/Shows/s1/Episodes", """{"Items":[${episode("e1", "s1", 1)},${episode("e3", "s1", 3)}],"TotalRecordCount":2}""")
+            other.reply("/Users/u2/Items", """{"Items":[${series("peer")}],"TotalRecordCount":1}""")
+            // The colliding item ID must resolve to the second account and its series.
+            other.reply("/Shows/peer/Episodes", """{"Items":[${episode("e1", "peer", 2)}],"TotalRecordCount":1}""")
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                val second = browser.serverId!!
+                browser.setIndexed(second, false)
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val first = browser.serverId!!
+                val base = browser.sourcesOf(first, browser.items().first { it.id == "m1" }).first()
+                val now = base.copy(item = browser.on(first).episodes("s1", null).first())
+                val slots = browser.episodeQueue(now)
+                assertEquals(listOf(1, 2, 3), slots.map { it.item.episodeNumber })
+                val peer = slots.neighbour(now, 1)!!.primary
+                assertEquals(second, peer.server)
+                assertEquals(browser.scopeOf(second), peer.scope)
+                assertEquals("peer", peer.item.seriesId)
+                browser.setAggregate(second, false)
+                val gap = browser.episodeQueue(now).neighbour(now, 1)!!
+                assertEquals(3, gap.item.episodeNumber)
+                assertFalse(gap.follows(now.item))
+            }
+        } finally {
+            other.stop(0)
+        }
+    }
+
+    @Test
+    fun failoverDoesNotWaitForAnUnresponsivePeerWhenALocalVersionCanPlay() = runBlocking {
+        val release = CountDownLatch(1)
+        val other = secondServer { release.await(7, TimeUnit.SECONDS) }
+        try {
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val id = browser.serverId!!
+                val first = browser.sourcesOf(id, browser.items().first { it.id == "m1" }).first()
+                val alternate = withTimeout(3_000) { browser.fallbackSource(first, setOf(first.version), 0, 10_000) }
+                assertEquals("src2", alternate?.source?.id)
+            }
+        } finally {
+            release.countDown()
+            other.stop(0)
+        }
+    }
+
+    @Test
+    fun switchingTransportDoesNotReplaceTheLoginOrTheSavedRoute() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            val record = browser.record(id)!!
+            val active = browser.on(id)
+            val home = browser.sourcesOf(id, browser.items().first { it.id == "m1" }).first()
+            val secondary = record.lines.first().copy(id = "temporary", name = "备用")
+            browser.store.saveServer(record.copy(lines = record.lines + secondary))
+            val stale = runCatching {
+                browser.sourcesEverywhere(ServerItem(id, home.item), expectedOwner = "replaced-account")
+            }
+            assertTrue(stale.exceptionOrNull() is FormException)
+            val switched = browser.playbackOnLine(home, secondary.id, 13_000)
+            assertEquals(home.source.id, switched.source.id)
+            assertEquals(13_000L, switched.startMs)
+            assertTrue(runCatching { browser.playbackOnLine(home, "deleted", 0) }.exceptionOrNull() is FormException)
+            assertTrue(browser.on(id) === active)
+            assertEquals(record.activeLineId, browser.record(id)!!.activeLineId)
+        }
+    }
+
+    @Test
+    fun unindexedTranslatedSourceSurvivesSearchExclusionAndFailureIsReportedSeparately() = runBlocking {
+        val other = secondServer()
+        try {
+            browser().use { browser ->
+                browser.signIn(ServerKind.JELLYFIN, "http://127.0.0.1:${other.address.port}", "bob", "other-pw")
+                val second = browser.serverId!!
+                browser.setIndexed(second, false)
+                browser.setLocal("search_excluded.$second", true)
+                browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+                val first = browser.serverId!!
+                val home = ServerItem(first, browser.items().first { it.id == "m1" })
+                assertTrue(browser.search("脉动").first.none { title -> title.copies.any { it.serverId == second } })
+                val response = """{"Items":[{"Id":"b2","Name":"The Wandering Earth","Type":"Movie","ProductionYear":2019,"ProviderIds":{"Tmdb":"900001"}}],"TotalRecordCount":1}"""
+                other.createContext("/Users/u2/Items") { exchange ->
+                    val bytes = response.toByteArray()
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+                val all = browser.sourcesEverywhere(home)
+                assertEquals(setOf("other", "src1", "src2"), all.map { it.source.id }.toSet())
+                browser.rememberServer(home.item.copy(tmdbId = "remake", year = 1940), second)
+                assertEquals(first, browser.ranked(all, first).first().serverId)
+                browser.rememberServer(home.item, second)
+                assertEquals(second, browser.ranked(all, first).first().serverId)
+                val record = browser.record(first)!!
+                val fixed = record.lines.first().copy(latencyMs = null)
+                val alternate = fixed.copy(id = "other-line", latencyMs = 9)
+                browser.store.saveServer(record.copy(lines = listOf(fixed, alternate), activeLineId = fixed.id))
+                assertNull(browser.latencyOf(first))
+                other.removeContext("/Users/u2/Items")
+                other.createContext("/Users/u2/Items") { it.sendResponseHeaders(503, -1); it.close() }
+                var missed = emptySet<String>()
+                assertEquals(setOf(first), browser.sourcesEverywhere(home, missed = { missed = it }).map { it.serverId }.toSet())
+                assertEquals(setOf(second), missed)
+            }
+        } finally {
+            other.stop(0)
+        }
+    }
+
+    @Test
     fun aFailedLocalPlaybackInfoCannotSuppressHealthyAlternatives() = runBlocking {
         val other = secondServer()
         try {

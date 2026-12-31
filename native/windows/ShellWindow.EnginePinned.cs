@@ -183,8 +183,8 @@ internal sealed partial class ShellWindow
         var button = RailButton();
         button.HorizontalAlignment = HorizontalAlignment.Stretch;
         button.Content = row;
-        button.RenderTransformOrigin = new Windows.Foundation.Point(0, .5);
-        button.RenderTransform = scale;
+        glyph.RenderTransformOrigin = new Windows.Foundation.Point(.5, .5);
+        glyph.RenderTransform = scale;
         AutomationProperties.SetName(button, _pinEditing ? $"从侧边栏移除 {name}" : name);
         button.Click += (_, _) =>
         {

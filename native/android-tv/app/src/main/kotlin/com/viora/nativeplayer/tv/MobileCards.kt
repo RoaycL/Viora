@@ -73,7 +73,6 @@ internal fun MobileActivity.playNow(o: ServerItem) {
         try {
             browser.requireOwner(best.serverId, best.accountScope)
             val start = browser.resumeAcross(ranked, best)
-            browser.rememberServer(best.item, best.serverId)
             play(EnginePlayerActivity.intent(this, best, start))
         } catch (cancelled: CancellationException) {
             throw cancelled

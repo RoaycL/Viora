@@ -309,9 +309,20 @@ internal sealed class EngineSettings(Store store, ISecretVault secrets, string d
             o["pinHash"] = config.PinHash;
             o["blockUnrated"] = config.BlockUnrated;
         });
-        VioraEngineMethods.SetParental(config);
+        ApplyParental(config);
     }
 
-    /// <summary>Applies the saved kids mode to the engine; once at start.</summary>
-    public void ApplyParental() => VioraEngineMethods.SetParental(Parental());
+    // The active filter also scopes disk snapshots and queued UI notifications.
+    // It never contains the PIN hash.
+    private volatile string _parentalScope = "";
+    internal string ParentalScope => _parentalScope;
+
+    private void ApplyParental(ParentalConfig config)
+    {
+        VioraEngineMethods.SetParental(config);
+        _parentalScope = $"{config.Enabled}-{config.MaxAge}-{config.BlockUnrated}";
+    }
+
+    /// <summary>Applies the saved kids mode at startup or after restoring settings.</summary>
+    public void ApplyParental() => ApplyParental(Parental());
 }

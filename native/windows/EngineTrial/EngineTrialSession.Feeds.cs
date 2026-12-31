@@ -7,6 +7,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using uniffi.viora_engine;
 
@@ -21,22 +22,26 @@ internal sealed partial class EngineTrialSession
     private sealed class FeedFile(string path)
     {
         public string Path { get; } = path;
-        public long Requested, Accepted;
+        public long Accepted;
         public Task Write = Task.CompletedTask;
     }
     private readonly record struct FeedRead(FeedFile File, long Turn, Task Prior);
     private readonly Dictionary<string, FeedFile> _feedWrites = [];
+    private long _feedTurn;
+    private volatile object _feedAudience = new();
     private const int MaxFeedBytes = 8 << 20;
 
     // A user id in a synced profile alone does not authorize offline reading.
     // The active or saved session must agree with the original source.
-    private string? FeedOwner(string id)
+    private (string Owner, string Scope)? FeedIdentity(ServerRecord? record)
     {
-        if (Record(id) is not { } record || !VioraEngineMethods.ParentalServerVisible(record)
-            || LocalUser(id) is not { Length: > 0 } user) return null;
-        var kids = Settings.Parental();
-        return $"{VioraEngineMethods.AccountScope(id, record.Kind, record.Username, user)}-{kids.Enabled}-{kids.MaxAge}-{kids.BlockUnrated}";
+        if (record is null || !VioraEngineMethods.ParentalServerVisible(record)
+            || LocalUser(record.Id) is not { Length: > 0 } user) return null;
+        var scope = VioraEngineMethods.AccountScope(record.Id, record.Kind, record.Username, user);
+        return ($"{scope}-{Settings.ParentalScope}", scope);
     }
+
+    private string? FeedOwner(string id) => FeedIdentity(Record(id))?.Owner;
 
     private string FeedPath(string server, FeedKind kind)
     {
@@ -44,13 +49,13 @@ internal sealed partial class EngineTrialSession
         return Path.Combine(_storePath + ".feeds", $"{id}.{kind}.json");
     }
 
-    private FeedRead BeginFeed(string id, FeedKind kind)
+    private FeedRead BeginFeed(string id, FeedKind kind, long turn)
     {
         var path = FeedPath(id, kind);
         lock (_feedWrites)
         {
             if (!_feedWrites.TryGetValue(path, out var file)) _feedWrites.Add(path, file = new(path));
-            return new(file, ++file.Requested, file.Write);
+            return new(file, turn, file.Write);
         }
     }
 
@@ -92,7 +97,7 @@ internal sealed partial class EngineTrialSession
     private Task AdjustFavorites(string id, MediaItem item, bool favorite)
     {
         if (FeedOwner(id) is not { } owner) return Task.CompletedTask;
-        var request = BeginFeed(id, FeedKind.Favorites);
+        var request = BeginFeed(id, FeedKind.Favorites, Interlocked.Increment(ref _feedTurn));
         return CommitFeed(request, () =>
         {
             if (ReadFeed(request.File.Path, owner) is not { } before) return null;
@@ -171,27 +176,45 @@ internal sealed partial class EngineTrialSession
         }
     }
 
-    // One file per server and feed. The home row and history use the same
-    // unsorted history replies. The single-server page uses its own Resume API.
-    private async Task<ServerFeed> Everywhere(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
-        Action<ServerFeed>? partial = null, Task<bool>? homeReady = null, string? only = null)
+    // Allocate the turn before dispatch: a late worker must never overwrite a
+    // newer visit. Only page callbacks run on the caller's synchronization context.
+    private Task<(T Items, IReadOnlyList<string> Missed)> Everywhere<T>(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
+        Func<ServerItem[], T> project, Action<T>? partial = null, Task<bool>? homeReady = null, string? only = null)
     {
-        var records = VisibleServers().Where(r => only is null || r.Id == only).ToArray();
-        var requests = records.ToDictionary(r => r.Id, r => BeginFeed(r.Id, kind));
-
-        var snapshots = records.Select(r =>
+        var turn = Interlocked.Increment(ref _feedTurn);
+        var login = _loginScope;
+        var audience = _feedAudience;
+        var parental = Settings.ParentalScope;
+        bool Valid() => login == _loginScope && audience == _feedAudience && parental == Settings.ParentalScope;
+        var target = partial is null || SynchronizationContext.Current is null ? null : TaskScheduler.FromCurrentSynchronizationContext();
+        Task Publish(T items)
         {
-            var owner = FeedOwner(r.Id);
+            void Deliver() { if (Valid()) partial!(items); }
+            if (target is not null)
+                return Task.Factory.StartNew(Deliver, CancellationToken.None, TaskCreationOptions.DenyChildAttach, target);
+            Deliver();
+            return Task.CompletedTask;
+        }
+        return Task.Run(() => CollectFeed(kind, read, project, partial is null ? null : Publish, homeReady, only, turn, Valid));
+    }
+
+    private async Task<(T Items, IReadOnlyList<string> Missed)> CollectFeed<T>(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
+        Func<ServerItem[], T> project, Func<T, Task>? publish, Task<bool>? homeReady, string? only, long turn, Func<bool> valid)
+    {
+        var started = Environment.TickCount64;
+        if (!valid()) return (project([]), []);
+        var records = VisibleServers().Where(r => only is null || r.Id == only).ToArray();
+        var requests = records.ToDictionary(r => r.Id, r => BeginFeed(r.Id, kind, turn));
+        var snapshots = records.Select(r => Task.Run(async () =>
+        {
             var request = requests[r.Id];
-            var scope = owner is null || kind == FeedKind.Favorites ? null : ScopeOf(r.Id);
-            return Task.Run(async () =>
-            {
-                await request.Prior;
-                var snapshot = ReadFeed(request.File.Path, owner);
-                if (snapshot is not null && scope is not null) ApplyBookmarks(scope, snapshot.Items);
-                return snapshot;
-            });
-        }).ToArray();
+            await request.Prior;
+            if (FeedIdentity(r) is not { } identity) return null;
+            var snapshot = ReadFeed(request.File.Path, identity.Owner);
+            if (snapshot is not null && kind != FeedKind.Favorites) ApplyBookmarks(identity.Scope, snapshot.Items);
+            return snapshot;
+        })).ToArray();
+        if (!valid()) return (project([]), []);
         var offline = records.Where(r => Offline(r.Id)).Select(r => r.Id).ToHashSet();
         var ready = homeReady ?? Ready(offline);
         var primary = _primaryId;
@@ -199,71 +222,108 @@ internal sealed partial class EngineTrialSession
         {
             if (offline.Contains(r.Id)) return new(r.Id, null, null);
             var reply = await ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null);
-            if (kind != FeedKind.Favorites && Current(reply))
-            {
-                var scope = ScopeOf(r.Id);
-                await Task.Run(() => ApplyBookmarks(scope, reply.Items!));
-            }
+            if (kind != FeedKind.Favorites && Current(reply)) ApplyBookmarks(ScopeOf(r.Id), reply.Items!);
             return reply;
         }
-        var pending = records.Select(Fetch).ToArray();
+        var pending = records.Select((r, index) => (Task: Fetch(r), Index: index)).ToDictionary(x => x.Task, x => x.Index);
 
         var saved = await Task.WhenAll(snapshots);
-        var cached = new Dictionary<string, Snapshot>();
-        for (var i = 0; i < saved.Length; i++)
-            if (saved[i] is { } snapshot && snapshot.Owner == FeedOwner(records[i].Id))
-                cached[records[i].Id] = snapshot;
-        var replies = new Dictionary<string, ServerReply>();
+        var replies = new ServerReply?[records.Length];
         var writes = new List<Task>();
         Exception? failure = null;
+        var hadSnapshot = false;
+        var batches = 0;
+        long firstMs = -1, nextPublish = 0;
+        MediaItem[]?[]? shown = null;
+        T displayed = default!;
 
-        ServerFeed Merge()
+        // Resolve ownership on every publication, including the final result.
+        // Reuse the projection only for the exact same set of accepted arrays.
+        (T Items, List<string> Missed, bool Changed) Merge()
         {
-            var items = new List<ServerItem>();
+            var sources = new MediaItem[]?[records.Length];
             var missed = new List<string>();
-            foreach (var record in records)
+            for (var i = 0; i < records.Length; i++)
             {
-                MediaItem[]? source = null;
-                if (replies.TryGetValue(record.Id, out var reply))
+                var record = records[i];
+                if (replies[i] is { } reply)
                 {
-                    if (Current(reply)) source = reply.Items;
+                    if (Current(reply)) sources[i] = reply.Items;
                     else missed.Add(NameOf(record));
                 }
-                if (source is null && cached.TryGetValue(record.Id, out var old))
+                if (sources[i] is null && saved[i] is { } old)
                 {
-                    if (old.Owner == FeedOwner(record.Id)) source = old.Items;
-                    else cached.Remove(record.Id);
+                    if (old.Owner == FeedOwner(record.Id))
+                    {
+                        sources[i] = old.Items;
+                        hadSnapshot = true;
+                    }
+                    else saved[i] = null;
                 }
-                if (source is not null) items.AddRange(source.Select(item => new ServerItem(record.Id, item)));
             }
-            return new(items, missed);
+            if (shown is not null && shown.SequenceEqual(sources)) return (displayed, missed, false);
+            shown = sources;
+            var items = new ServerItem[sources.Sum(s => s?.Length ?? 0)];
+            var index = 0;
+            for (var i = 0; i < records.Length; i++)
+                if (sources[i] is { } rows)
+                    foreach (var row in rows) items[index++] = new(records[i].Id, row);
+            displayed = project(items);
+            return (displayed, missed, items.Length > 0);
         }
 
-        var hadSnapshot = cached.Count > 0;
-        if (partial is not null && hadSnapshot && Merge() is { Items.Count: > 0 } previous)
-            partial(previous);
-        await foreach (var task in Task.WhenEach(pending))
+        async Task Publish()
         {
-            var reply = await task;
-            replies.Add(reply.Id, reply);
-            failure ??= reply.Error;
-            if (!Current(reply)) continue;
-            if (FeedOwner(reply.Id) is { } owner)
+            if (publish is null || !valid()) return;
+            var batch = Merge();
+            if (!batch.Changed) return;
+            if (batches++ == 0) firstMs = Environment.TickCount64 - started;
+            nextPublish = Environment.TickCount64 + 60;
+            await publish(batch.Items);
+        }
+
+        if (saved.Any(s => s is not null)) await Publish();
+        while (pending.Count > 0)
+        {
+            await Task.WhenAny(pending.Keys);
+            // First usable response is immediate. Coalesce subsequent bursts,
+            // without waiting for a slow server to finish.
+            var wait = nextPublish - Environment.TickCount64;
+            if (wait > 0 && pending.Keys.Any(t => !t.IsCompleted))
+                await Task.WhenAny(Task.WhenAll(pending.Keys), Task.Delay((int)wait));
+            var changed = false;
+            foreach (var (task, i) in pending.Where(p => p.Key.IsCompleted).ToArray())
             {
-                var before = cached.GetValueOrDefault(reply.Id);
-                var next = reply.Items!;
-                var unchanged = before?.Owner == owner && SameMedia(before.Items, next);
-                writes.Add(CommitFeed(requests[reply.Id], () => new(owner, next), unchanged));
-                if (unchanged || before is null && next.Length == 0) continue;
+                pending.Remove(task);
+                var reply = await task;
+                replies[i] = reply;
+                failure ??= reply.Error;
+                if (!valid() || !Current(reply)) continue;
+                if (FeedOwner(reply.Id) is { } owner)
+                {
+                    var before = saved[i];
+                    var next = reply.Items!;
+                    var unchanged = before?.Owner == owner && SameMedia(before.Items, next);
+                    writes.Add(CommitFeed(requests[reply.Id], () => new(owner, next), unchanged));
+                    if (unchanged)
+                    {
+                        replies[i] = reply with { Items = before!.Items };
+                        continue;
+                    }
+                    if (before is null && next.Length == 0) continue;
+                }
+                changed = true;
             }
-            if (partial is not null && pending.Any(t => !t.IsCompleted) && Merge() is { Items.Count: > 0 } batch)
-                partial(batch);
+            if (changed && pending.Count > 0) await Publish();
         }
         await Task.WhenAll(writes);
+        if (!valid()) return (project([]), []);
         var result = Merge();
+        var elapsed = Environment.TickCount64 - started;
+        AppLog.Write($"operation=feed kind={kind} servers={records.Length} missed={result.Missed.Count} batches={batches} firstMs={(firstMs < 0 ? elapsed : firstMs)} elapsedMs={elapsed}");
         // An invalidated account must clear its previously presented cards even
         // when no other server answered. Throwing would leave the old wall up.
-        if (!hadSnapshot && failure is not null && !replies.Values.Any(Current)) throw failure;
-        return result;
+        if (!hadSnapshot && failure is not null && !replies.Any(r => r is not null && Current(r))) throw failure;
+        return (result.Items, result.Missed);
     }
 }
