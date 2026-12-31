@@ -1143,7 +1143,6 @@ impl<'a> IndexWriter<'a> {
             .collect();
         let written = self
             .with_db(|db| -> rusqlite::Result<Option<usize>> {
-                // Immediate: `live` reads before the writes (see bind_index_accounts).
                 let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 if !Self::live(&tx, server_id, sync_id)? {
                     return Ok(None);
@@ -1231,7 +1230,6 @@ impl<'a> IndexWriter<'a> {
         for chunk in removed.chunks(2000) {
             let done = self
                 .with_db(|db| -> rusqlite::Result<Option<usize>> {
-                    // Immediate: `live` reads before the writes (see bind_index_accounts).
                     let tx =
                         db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     if !Self::live(&tx, server_id, sync_id)? {
