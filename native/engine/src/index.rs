@@ -16,10 +16,12 @@ use crate::Error;
 /// Latest additions considered per server before balancing.
 const LATEST_PER_SERVER: i64 = 30;
 
-// Row counts alone do not bound long descriptions, titles expanded into
-// pinyin variants, or all libraries of one account combined.
+// Whole-catalog reads the UI keeps in memory (library browsing fallback,
+// favorites). The index sync streams pages instead and has no such cap.
+// Row counts alone do not bound long descriptions or all libraries combined.
 const SNAPSHOT_LIMIT: usize = 384 * 1024 * 1024;
-const WAL_LIMIT: u64 = 512 * 1024 * 1024;
+/// Commit a progress line every this many pages of a sync.
+const PROGRESS_PAGES: u32 = 50;
 
 impl MediaItem {
     fn heap_bytes(&self) -> usize {
@@ -47,9 +49,21 @@ impl MediaItem {
             .sum::<usize>()
     }
 
+    /// One title that could only be a broken or hostile response. Checked
+    /// before pinyin expansion multiplies a long name.
+    pub(crate) fn check_bounds(&self) -> Result<(), Error> {
+        if self.name.len() > 16 * 1024 || self.id.len() > 64 * 1024 {
+            return Err(catalog_too_large(
+                std::mem::size_of::<Self>() + self.heap_bytes(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn charge_catalog(&self, bytes: &mut usize) -> Result<(), Error> {
+        self.check_bounds()?;
         *bytes += std::mem::size_of::<Self>() + self.heap_bytes();
-        if self.name.len() > 16 * 1024 || self.id.len() > 64 * 1024 || *bytes > SNAPSHOT_LIMIT {
+        if *bytes > SNAPSHOT_LIMIT {
             return Err(catalog_too_large(*bytes));
         }
         Ok(())
@@ -57,9 +71,30 @@ impl MediaItem {
 }
 
 fn catalog_too_large(bytes: usize) -> Error {
-    let reason = format!("operation=sync_index stage=prepare reason=catalog_too_large snapshotBytes={bytes} max={SNAPSHOT_LIMIT}");
+    let reason = format!("operation=catalog stage=prepare reason=catalog_too_large snapshotBytes={bytes} max={SNAPSHOT_LIMIT}");
     crate::log::emit(crate::log::Level::Warn, &reason);
     Error::InvalidResponse(reason)
+}
+
+/// Receives each validated page of a catalog read, in order. An error stops
+/// the read and is returned by it.
+pub(crate) type PageSink<'a> = dyn FnMut(Vec<MediaItem>) -> Result<(), Error> + Send + 'a;
+
+/// A whole catalog in memory, bounded by [`SNAPSHOT_LIMIT`].
+#[derive(Default)]
+pub(crate) struct Collected {
+    pub(crate) items: Vec<MediaItem>,
+    bytes: usize,
+}
+
+impl Collected {
+    pub(crate) fn push(&mut self, page: Vec<MediaItem>) -> Result<(), Error> {
+        for item in &page {
+            item.charge_catalog(&mut self.bytes)?;
+        }
+        self.items.extend(page);
+        Ok(())
+    }
 }
 
 /// Schema step added to `store::SCHEMA`.
@@ -569,256 +604,40 @@ impl Store {
         Ok(rows)
     }
 
-    // Reading all the old plots on the foreground connection would stall
-    // search and playback checkpoints. A WAL reader sees one snapshot; the
-    // writer must still claim the original sync ticket before changing it.
-    fn compare_snapshot(
-        &self,
-        server_id: &str,
-        rows: &mut [IndexRow],
-    ) -> rusqlite::Result<Vec<String>> {
-        let path = self
+    /// A separate connection for a sync's writes on file databases. In WAL
+    /// mode settings, history and playback keep reading the previous snapshot
+    /// meanwhile. In-memory stores (tests) write through the main connection.
+    fn open_index_writer(&self) -> Result<Option<rusqlite::Connection>, Error> {
+        // Hold the main mutex only to obtain the file name.
+        let Some(path) = self
             .conn()
             .path()
             .filter(|p| !p.is_empty())
-            .map(str::to_owned);
-        let reader = path.and_then(|path| {
-            let db = rusqlite::Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .ok()?;
-            let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).ok()?;
-            (mode == "wal").then_some(db)
-        });
-        let main;
-        let db = if let Some(ref reader) = reader {
-            reader
-        } else {
-            // In-memory databases and files without a usable read-only WAL.
-            main = self.conn();
-            &*main
+            .map(str::to_owned)
+        else {
+            return Ok(None);
         };
-        // Gather rowids from the covering server index first. This avoids
-        // fetching the large JSON in timestamp order (random disk reads).
-        let mut stmt = db.prepare(
-            "SELECT item_id, json FROM index_items WHERE rowid IN (
-                SELECT rowid FROM index_items WHERE server_id = ?1
-            )",
-        )?;
-        let mut previous = stmt.query([server_id])?;
-        let mut incoming: HashMap<_, _> = rows
-            .iter_mut()
-            .map(|r| (r.item_id.as_str(), &mut r.json))
-            .collect();
-        let mut removed = Vec::new();
-        while let Some(row) = previous.next()? {
-            let key = row.get_ref(0)?.as_str()?;
-            if let Some(json) = incoming.remove(key) {
-                let previous = row.get_ref(1)?.as_str()?;
-                // Older builds wrote every absent optional field as null. Don't
-                // rewrite a whole library on upgrade just to change its encoding.
-                if previous == json.as_ref()
-                    || (previous.contains("\":null")
-                        && serde_json::from_str::<MediaItem>(previous)
-                            .and_then(|v| serde_json::to_string(&v))
-                            .is_ok_and(|compact| compact == json.as_ref()))
-                {
-                    *json = Box::default();
-                }
-            } else {
-                removed.push(key.to_owned());
-            }
-        }
-        Ok(removed)
-    }
-
-    /// Stage only rows that differ. A newer request or account rebind invalidates
-    /// the ticket before any of these comparisons can be used to write.
-    fn write_index(
-        &self,
-        server_id: &str,
-        sync_id: i64,
-        items: Vec<MediaItem>,
-        now_ms: i64,
-        full: bool,
-        wal_limit: u64,
-    ) -> Result<Option<(usize, usize)>, Error> {
-        let mut staged_bytes = 0;
-        let mut rows = items
-            .into_iter()
-            .filter(|i| matches!(i.kind, ItemKind::Movie | ItemKind::Series))
-            .map(|item| {
-                let row = IndexRow::new(item)?;
-                staged_bytes += row.json.len()
-                    + row.original_norm.as_ref().map_or(0, String::capacity)
-                    + std::mem::size_of::<IndexRow>();
-                if row.json.len() > 16 * 1024 * 1024 || staged_bytes > SNAPSHOT_LIMIT {
-                    return Err(catalog_too_large(staged_bytes));
-                }
-                Ok(row)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let removed = if full {
-            let removed = self
-                .compare_snapshot(server_id, &mut rows)
-                .map_err(storage)?;
-            rows.retain(|r| !r.json.is_empty());
-            removed
-        } else {
-            Vec::new()
-        };
-        // Transliteration is costly for polyphones. Do it outside the write
-        // lock, only for new or changed titles, after releasing bulky plots.
-        let mut changes = Vec::with_capacity(rows.len());
-        staged_bytes = 0;
-        for row in rows {
-            let norm = normalize_title(&row.name);
-            let initials = title_initials(&row.name);
-            let pinyin = title_pinyin(&row.name);
-            staged_bytes += row.json.len()
-                + row.original_norm.as_ref().map_or(0, String::capacity)
-                + norm.capacity()
-                + initials.capacity()
-                + pinyin.capacity();
-            if staged_bytes > SNAPSHOT_LIMIT {
-                return Err(catalog_too_large(staged_bytes));
-            }
-            changes.push((row, norm, initials, pinyin));
-        }
-
-        // Hold the main mutex only to obtain the file name. In WAL mode
-        // settings, history and playback reads can use the previous snapshot
-        // throughout the write, including its checkpoint.
-        let path = self
-            .conn()
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(str::to_owned);
-        let mut main;
-        let mut writer;
-        let db = if let Some(path) = path {
-            writer = rusqlite::Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-            )
+        let writer = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(storage)?;
+        writer
+            .busy_timeout(std::time::Duration::from_secs(3))
             .map_err(storage)?;
-            writer
-                .busy_timeout(std::time::Duration::from_secs(3))
-                .map_err(storage)?;
-            // Only this WAL writer updates a rebuildable catalog. Keep FULL on
-            // the main connection (playback, settings) and on rollback journals.
-            let mode: String = writer
-                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-                .map_err(storage)?;
-            writer
-                .execute_batch(if mode == "wal" {
-                    "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
-                } else {
-                    "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"
-                })
-                .map_err(storage)?;
-            &mut writer
-        } else {
-            main = self.conn();
-            &mut *main
-        };
-        let wal = db
-            .path()
-            .filter(|p| !p.is_empty())
-            .map(|p| format!("{p}-wal"));
-        let apply = || -> Result<Option<(usize, usize)>, Error> {
-            let tx = db.transaction().map_err(storage)?;
-            let changed = tx.execute(
-            "UPDATE index_accounts SET synced_ms = ?3, full_ms = CASE WHEN ?4 THEN ?3 ELSE full_ms END,
-             sync_id = NULL WHERE server_id = ?1 AND sync_id = ?2",
-            params![server_id, sync_id, now_ms, full],
-        ).map_err(storage)?;
-            if changed == 0 {
-                return Ok(None);
-            }
-            // Auto-checkpoints only run at commit. Sample physical WAL growth
-            // inside the transaction as dirty pages spill. Returning an error
-            // drops the transaction, including its sync ticket and timestamp edit.
-            let check = |written: usize, deleted: usize| -> Result<(), Error> {
-                let Some(path) = &wal else { return Ok(()) };
-                let bytes = std::fs::metadata(path)
-                    .map_err(|e| Error::Storage(format!("sync_index stage=wal_stat: {e}")))?
-                    .len();
-                let over = bytes >= wal_limit;
-                if over || (written + deleted).is_multiple_of(4096) {
-                    let level = if over {
-                        crate::log::Level::Warn
-                    } else {
-                        crate::log::Level::Info
-                    };
-                    let outcome = if over { "rollback" } else { "progress" };
-                    crate::log::emit(level, &format!(
-                        "operation=sync_index syncId={sync_id:x} stage=write writtenRows={written} deletedRows={deleted} walBytes={bytes} max={wal_limit} outcome={outcome}"
-                    ));
-                }
-                if over {
-                    return Err(Error::Storage("sync_index reason=wal_limit".into()));
-                }
-                Ok(())
-            };
-            let (mut written, mut deleted) = (0, 0);
-            if !removed.is_empty() {
-                let mut delete = tx
-                    .prepare("DELETE FROM index_items WHERE server_id = ?1 AND item_id = ?2")
-                    .map_err(storage)?;
-                for (n, key) in removed.into_iter().enumerate() {
-                    if n % 64 == 0 {
-                        check(written, deleted)?;
-                    }
-                    deleted += delete.execute(params![server_id, key]).map_err(storage)?;
-                }
-            }
-            if !changes.is_empty() {
-                let mut stmt = tx.prepare(
-                "INSERT INTO index_items (server_id,item_id,kind,name,norm,initials,pinyin,year,tmdb,imdb,tvdb,added_ms,json,original_norm)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-                 ON CONFLICT(server_id,item_id) DO UPDATE SET
-                   kind=excluded.kind, name=excluded.name, norm=excluded.norm, original_norm=excluded.original_norm,
-                   initials=excluded.initials, pinyin=excluded.pinyin, year=excluded.year,
-                   tmdb=excluded.tmdb, imdb=excluded.imdb, tvdb=excluded.tvdb,
-                   added_ms=excluded.added_ms, json=excluded.json
-                 WHERE index_items.json <> excluded.json",
-            ).map_err(storage)?;
-                let mut pending = 0;
-                for (n, (it, norm, initials, pinyin)) in changes.into_iter().enumerate() {
-                    if n % 64 == 0 || pending >= 128 * 1024 {
-                        check(written, deleted)?;
-                        pending = 0;
-                    }
-                    pending += it.json.len() + initials.len() + pinyin.len();
-                    written += stmt
-                        .execute(params![
-                            server_id,
-                            it.item_id,
-                            kind_key(it.kind),
-                            it.name,
-                            norm,
-                            initials,
-                            pinyin,
-                            it.year,
-                            id(&it.tmdb_id),
-                            id(&it.imdb_id),
-                            id(&it.tvdb_id),
-                            it.added_ms,
-                            it.json.as_ref(),
-                            it.original_norm,
-                        ])
-                        .map_err(storage)?;
-                }
-            }
-            check(written, deleted)?;
-            tx.commit().map_err(storage)?;
-            Ok(Some((written, deleted)))
-        };
-        let result = apply();
-        Self::trim_wal(db, Some(sync_id));
-        result
+        // Only this WAL writer updates a rebuildable catalog. Keep FULL on
+        // the main connection (playback, settings) and on rollback journals.
+        let mode: String = writer
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(storage)?;
+        writer
+            .execute_batch(if mode == "wal" {
+                "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
+            } else {
+                "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"
+            })
+            .map_err(storage)?;
+        Ok(Some(writer))
     }
 
     fn begin_sync(&self, server_id: &str, scope: &str) -> Result<SyncState, Error> {
@@ -1195,6 +1014,255 @@ impl Store {
 /// Last sync, last full sync and one-use write ticket.
 type SyncState = (Option<i64>, Option<i64>, i64);
 
+/// Older builds wrote every absent optional field as null. Don't rewrite a
+/// whole library on upgrade just to change its encoding.
+fn same_json(previous: &str, json: &str) -> bool {
+    previous == json
+        || (previous.contains("\":null")
+            && serde_json::from_str::<MediaItem>(previous)
+                .and_then(|v| serde_json::to_string(&v))
+                .is_ok_and(|compact| compact == json))
+}
+
+/// Writes one server's catalog a page at a time, so a sync holds one page
+/// in memory however large the library is (as the Flutter app did). Each
+/// page commits on its own under the sync ticket: a newer sync or an account
+/// rebind stops this one at its next page. Titles the server no longer lists
+/// are deleted only after every library was read completely, so a failed
+/// read keeps every old title (plus the new ones written so far).
+struct IndexWriter<'a> {
+    store: &'a Store,
+    server_id: &'a str,
+    sync_id: i64,
+    writer: Option<rusqlite::Connection>,
+    /// Item ids read so far: drops a title listed by two libraries, and
+    /// tells a full sync what to keep.
+    seen: HashSet<Box<str>>,
+    titles: u32,
+    written: usize,
+    pages: u32,
+    superseded: bool,
+    timer: std::time::Instant,
+}
+
+impl<'a> IndexWriter<'a> {
+    fn new(store: &'a Store, server_id: &'a str, sync_id: i64) -> Result<Self, Error> {
+        Ok(Self {
+            store,
+            server_id,
+            sync_id,
+            writer: store.open_index_writer()?,
+            seen: HashSet::new(),
+            titles: 0,
+            written: 0,
+            pages: 0,
+            superseded: false,
+            timer: std::time::Instant::now(),
+        })
+    }
+
+    fn with_db<R>(&mut self, f: impl FnOnce(&mut rusqlite::Connection) -> R) -> R {
+        match &mut self.writer {
+            Some(db) => f(db),
+            None => f(&mut self.store.conn()),
+        }
+    }
+
+    fn live(db: &rusqlite::Connection, server_id: &str, sync_id: i64) -> rusqlite::Result<bool> {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM index_accounts WHERE server_id = ?1 AND sync_id = ?2)",
+            params![server_id, sync_id],
+            |r| r.get(0),
+        )
+    }
+
+    fn superseded(&mut self) -> Error {
+        self.superseded = true;
+        Error::Cancelled("sync_index superseded".into())
+    }
+
+    /// Stage only rows that differ; transliteration is costly for polyphones,
+    /// so it runs outside the write transaction and only for those rows.
+    fn page(&mut self, items: Vec<MediaItem>) -> Result<(), Error> {
+        if self.superseded {
+            return Err(self.superseded());
+        }
+        let mut rows = Vec::with_capacity(items.len());
+        for item in items {
+            if !matches!(item.kind, ItemKind::Movie | ItemKind::Series) {
+                continue;
+            }
+            // Providers already checked titles against `check_bounds`.
+            if !self.seen.insert(item.id.as_str().into()) {
+                continue;
+            }
+            let row = IndexRow::new(item)?;
+            if row.json.len() > 16 * 1024 * 1024 {
+                return Err(catalog_too_large(row.json.len()));
+            }
+            rows.push(row);
+        }
+        self.titles += rows.len() as u32;
+        let (server_id, sync_id) = (self.server_id, self.sync_id);
+        let live = self
+            .with_db(|db| -> rusqlite::Result<bool> {
+                if !Self::live(db, server_id, sync_id)? {
+                    return Ok(false);
+                }
+                let mut stmt = db.prepare_cached(
+                    "SELECT json FROM index_items WHERE server_id = ?1 AND item_id = ?2",
+                )?;
+                for row in &mut rows {
+                    let mut found = stmt.query(params![server_id, row.item_id])?;
+                    if let Some(previous) = found.next()? {
+                        if same_json(previous.get_ref(0)?.as_str()?, &row.json) {
+                            row.json = Box::default();
+                        }
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(storage)?;
+        if !live {
+            return Err(self.superseded());
+        }
+        rows.retain(|r| !r.json.is_empty());
+        let changes: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                let norm = normalize_title(&row.name);
+                let initials = title_initials(&row.name);
+                let pinyin = title_pinyin(&row.name);
+                (row, norm, initials, pinyin)
+            })
+            .collect();
+        let written = self
+            .with_db(|db| -> rusqlite::Result<Option<usize>> {
+                let tx = db.transaction()?;
+                if !Self::live(&tx, server_id, sync_id)? {
+                    return Ok(None);
+                }
+                let mut written = 0;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "INSERT INTO index_items (server_id,item_id,kind,name,norm,initials,pinyin,year,tmdb,imdb,tvdb,added_ms,json,original_norm)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+                         ON CONFLICT(server_id,item_id) DO UPDATE SET
+                           kind=excluded.kind, name=excluded.name, norm=excluded.norm, original_norm=excluded.original_norm,
+                           initials=excluded.initials, pinyin=excluded.pinyin, year=excluded.year,
+                           tmdb=excluded.tmdb, imdb=excluded.imdb, tvdb=excluded.tvdb,
+                           added_ms=excluded.added_ms, json=excluded.json
+                         WHERE index_items.json <> excluded.json",
+                    )?;
+                    for (it, norm, initials, pinyin) in &changes {
+                        written += stmt.execute(params![
+                            server_id,
+                            it.item_id,
+                            kind_key(it.kind),
+                            it.name,
+                            norm,
+                            initials,
+                            pinyin,
+                            it.year,
+                            id(&it.tmdb_id),
+                            id(&it.imdb_id),
+                            id(&it.tvdb_id),
+                            it.added_ms,
+                            it.json.as_ref(),
+                            it.original_norm,
+                        ])?;
+                    }
+                }
+                tx.commit()?;
+                Store::trim_wal(db, Some(sync_id));
+                Ok(Some(written))
+            })
+            .map_err(storage)?;
+        let Some(written) = written else {
+            return Err(self.superseded());
+        };
+        self.written += written;
+        self.pages += 1;
+        if self.pages.is_multiple_of(PROGRESS_PAGES) {
+            crate::log::emit(crate::log::Level::Info, &format!(
+                "operation=sync_index syncId={sync_id:x} stage=page pages={} titles={} writtenRows={} elapsedMs={}",
+                self.pages, self.titles, self.written, self.timer.elapsed().as_millis()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publish the sync: delete what a complete full read no longer listed,
+    /// then record the time. None when a newer sync took over.
+    fn finish(&mut self, now_ms: i64, full: bool) -> Result<Option<(usize, usize)>, Error> {
+        if self.superseded {
+            return Ok(None);
+        }
+        let (server_id, sync_id) = (self.server_id, self.sync_id);
+        let seen = std::mem::take(&mut self.seen);
+        let removed = if full {
+            // Only ids: the primary key index covers this without reading JSON.
+            self.with_db(|db| -> rusqlite::Result<Vec<String>> {
+                let mut stmt =
+                    db.prepare("SELECT item_id FROM index_items WHERE server_id = ?1")?;
+                let mut rows = stmt.query([server_id])?;
+                let mut removed = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let key = row.get_ref(0)?.as_str()?;
+                    if !seen.contains(key) {
+                        removed.push(key.to_owned());
+                    }
+                }
+                Ok(removed)
+            })
+            .map_err(storage)?
+        } else {
+            Vec::new()
+        };
+        drop(seen);
+        let mut deleted = 0;
+        // Small transactions keep the WAL short when a whole library left.
+        for chunk in removed.chunks(2000) {
+            let done = self
+                .with_db(|db| -> rusqlite::Result<Option<usize>> {
+                    let tx = db.transaction()?;
+                    if !Self::live(&tx, server_id, sync_id)? {
+                        return Ok(None);
+                    }
+                    let mut n = 0;
+                    {
+                        let mut delete = tx.prepare_cached(
+                            "DELETE FROM index_items WHERE server_id = ?1 AND item_id = ?2",
+                        )?;
+                        for key in chunk {
+                            n += delete.execute(params![server_id, key])?;
+                        }
+                    }
+                    tx.commit()?;
+                    Store::trim_wal(db, Some(sync_id));
+                    Ok(Some(n))
+                })
+                .map_err(storage)?;
+            match done {
+                Some(n) => deleted += n,
+                None => return Ok(None),
+            }
+        }
+        let changed = self
+            .with_db(|db| {
+                let changed = db.execute(
+                    "UPDATE index_accounts SET synced_ms = ?3, full_ms = CASE WHEN ?4 THEN ?3 ELSE full_ms END,
+                     sync_id = NULL WHERE server_id = ?1 AND sync_id = ?2",
+                    params![server_id, sync_id, now_ms, full],
+                );
+                Store::trim_wal(db, Some(sync_id));
+                changed
+            })
+            .map_err(storage)?;
+        Ok((changed > 0).then_some((self.written, deleted)))
+    }
+}
+
 /// What `sync_index` did.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct IndexSync {
@@ -1213,8 +1281,9 @@ const OVERLAP_MS: i64 = 5 * 60 * 1000;
 
 /// Brings one server's index up to date. First time, after 30 days, with
 /// `force_full`, or for providers that can't filter by date: every library,
-/// all or nothing (a library that can't be read completely keeps the old
-/// index). Otherwise one request for what changed since the last sync.
+/// page by page. Titles the server no longer lists are removed only when
+/// every library was read completely; a failed read keeps the old titles.
+/// Otherwise one request for what changed since the last sync.
 /// Bind the account first (`Store.bind_index_accounts`).
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn sync_index(
@@ -1243,75 +1312,53 @@ pub async fn sync_index(
     let failed = |stage: &str, e: &Error| failure(Some(sync_id), stage, e);
     let due = force_full
         || full_at.is_none_or(|t| t > started || started.saturating_sub(t) > FULL_EVERY_MS);
-    let changed = match synced {
-        Some(since) if !due && (0..=started).contains(&since) => client
-            .changed_since(since - OVERLAP_MS)
-            .await
-            .inspect_err(|e| failed("changes", e))?,
-        _ => None,
-    };
-    let (full, items) = match changed {
-        Some(items) => (false, items),
-        None => {
-            let mut items = Vec::new();
-            let mut total_bytes = 0;
-            let mut seen = HashSet::new();
-            let libraries = client
-                .libraries()
+    let mut writer =
+        IndexWriter::new(&store, &server_id, sync_id).inspect_err(|e| failed("begin", e))?;
+    let read = async {
+        let mut sink = |page: Vec<MediaItem>| writer.page(page);
+        if let Some(since) = synced.filter(|s| !due && (0..=started).contains(s)) {
+            if client
+                .stream_changed_since(since - OVERLAP_MS, &mut sink)
                 .await
-                .inspect_err(|e| failed("libraries", e))?;
-            // Providers already reject duplicate IDs within one library. Reuse
-            // its allocation instead of holding two full MediaItem vectors.
-            let multiple = libraries.len() > 1;
-            for library in libraries {
-                let mut batch = client
-                    .library_items_unfiltered(&library)
-                    .await
-                    .inspect_err(|e| failed("items", e))?;
-                batch.retain(|it| {
-                    matches!(it.kind, ItemKind::Movie | ItemKind::Series)
-                        && (!multiple || seen.insert(it.id.clone()))
-                });
-                for item in &batch {
-                    item.charge_catalog(&mut total_bytes)
-                        .inspect_err(|e| failed("prepare", e))?;
-                }
-                if items.is_empty() {
-                    items = batch;
-                } else {
-                    items.extend(batch);
-                }
+                .map_err(|e| ("changes", e))?
+            {
+                return Ok(false);
             }
-            (true, items)
+        }
+        let libraries = client.libraries().await.map_err(|e| ("libraries", e))?;
+        for library in libraries {
+            client
+                .stream_library(&library, &mut sink)
+                .await
+                .map_err(|e| ("items", e))?;
+        }
+        Ok::<_, (&str, Error)>(true)
+    }
+    .await;
+    drop(client);
+    let full = match read {
+        Ok(full) => full,
+        Err(_) if writer.superseded => due,
+        Err((stage, e)) => {
+            failed(stage, &e);
+            return Err(e);
         }
     };
-    drop(client);
-    let titles = items.len() as u32;
-    if titles >= 1000 {
-        // Capacity owned by the fetched snapshot, before serialization.
-        // Does not include allocator overhead or subsequent staging buffers.
-        let bytes = items.capacity() * std::mem::size_of::<MediaItem>()
-            + items.iter().map(MediaItem::heap_bytes).sum::<usize>();
-        crate::log::emit(crate::log::Level::Info, &format!(
-            "operation=sync_index syncId={sync_id:x} stage=prepared titles={titles} snapshotBytes={bytes} elapsedMs={}",
-            timer.elapsed().as_millis()
-        ));
-    }
-    let result = store
-        .write_index(&server_id, sync_id, items, started, full, WAL_LIMIT)
+    let result = writer
+        .finish(started, full)
         .inspect_err(|e| failed("commit", e))?;
     let written = result.is_some();
     let (updates, deleted) = result.unwrap_or_default();
     crate::log::emit(
         if written { crate::log::Level::Info } else { crate::log::Level::Warn },
         &format!(
-            "operation=sync_index syncId={sync_id:x} stage=commit full={full} titles={titles} writtenRows={updates} deletedRows={deleted} elapsedMs={} outcome={}",
-            timer.elapsed().as_millis(), if written { "written" } else { "superseded" },
+            "operation=sync_index syncId={sync_id:x} stage=commit full={full} titles={} pages={} writtenRows={updates} deletedRows={deleted} elapsedMs={} outcome={}",
+            writer.titles, writer.pages, timer.elapsed().as_millis(), if written { "written" } else { "superseded" },
         ),
     );
     Ok(IndexSync {
         full,
-        titles,
+        titles: writer.titles,
         written,
     })
 }
@@ -1327,9 +1374,9 @@ pub fn replace_for_test(
     store
         .begin_sync(server_id, account)
         .and_then(|(_, _, sync_id)| {
-            store
-                .write_index(server_id, sync_id, items.to_vec(), 1, true, WAL_LIMIT)
-                .map(|r| r.is_some())
+            let mut writer = IndexWriter::new(store, server_id, sync_id)?;
+            writer.page(items.to_vec())?;
+            writer.finish(1, true).map(|r| r.is_some())
         })
         .unwrap_or(false)
 }
@@ -1345,38 +1392,72 @@ mod budget_tests {
         .unwrap()
     }
 
+    fn ids(store: &Store) -> Vec<String> {
+        let db = store.conn();
+        let mut stmt = db
+            .prepare("SELECT item_id FROM index_items ORDER BY item_id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
     #[test]
-    fn over_budget_rolls_back_deletes_and_timestamp_then_allows_a_retry() {
+    fn pages_commit_as_they_arrive_and_only_a_finished_full_read_deletes() {
         let path = std::env::temp_dir().join(format!("catalog-{}.db", crate::net::random_hex(8)));
         let store = Store::open(path.to_string_lossy().into()).unwrap();
         store
             .bind_index_accounts([("s".into(), "a".into())].into())
             .unwrap();
         let ticket = || store.begin_sync("s", "a").unwrap().2;
-        store
-            .write_index("s", ticket(), vec![movie("kept")], 1, true, WAL_LIMIT)
-            .unwrap();
-        let mut large = movie("failed");
-        large.overview = Some("x".repeat(10 * 1024 * 1024));
-        let result = store.write_index("s", ticket(), vec![large], 2, true, 4 * 1024 * 1024);
-        assert!(matches!(result, Err(Error::Storage(s)) if s.contains("wal_limit")));
+        assert!(replace_for_test(
+            &store,
+            "s",
+            "a",
+            &[movie("old"), movie("kept")]
+        ));
+
+        // A read that fails after its first page: new titles stay, nothing is
+        // deleted and the last full sync time is unchanged.
+        let mut writer = IndexWriter::new(&store, "s", ticket()).unwrap();
+        writer.page(vec![movie("kept"), movie("new")]).unwrap();
+        assert_eq!(writer.written, 1, "an unchanged row is not rewritten");
+        drop(writer);
+        assert_eq!(ids(&store), ["kept", "new", "old"]);
         assert_eq!(store.index_synced_at("s".into()).unwrap(), Some(1));
-        assert_eq!(
-            store
-                .conn()
-                .query_row("SELECT item_id FROM index_items", [], |r| r
-                    .get::<_, String>(0))
-                .unwrap(),
-            "kept"
-        );
-        assert_eq!(
-            store
-                .write_index("s", ticket(), vec![movie("new")], 3, true, WAL_LIMIT)
-                .unwrap(),
-            Some((1, 1))
-        );
+
+        // Pages from two libraries listing the same title count it once.
+        let mut writer = IndexWriter::new(&store, "s", ticket()).unwrap();
+        writer.page(vec![movie("kept")]).unwrap();
+        writer.page(vec![movie("kept"), movie("new")]).unwrap();
+        assert_eq!(writer.titles, 2);
+        assert_eq!(writer.finish(5, true).unwrap(), Some((0, 1)));
+        assert_eq!(ids(&store), ["kept", "new"]);
+        assert_eq!(store.index_synced_at("s".into()).unwrap(), Some(5));
         drop(store);
-        std::fs::remove_file(path).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn a_newer_sync_stops_the_older_one_at_its_next_page() {
+        let store = Store::in_memory().unwrap();
+        store
+            .bind_index_accounts([("s".into(), "a".into())].into())
+            .unwrap();
+        let first = store.begin_sync("s", "a").unwrap().2;
+        let mut old = IndexWriter::new(&store, "s", first).unwrap();
+        old.page(vec![movie("1")]).unwrap();
+        let mut newer =
+            IndexWriter::new(&store, "s", store.begin_sync("s", "a").unwrap().2).unwrap();
+        assert!(matches!(
+            old.page(vec![movie("2")]),
+            Err(Error::Cancelled(_))
+        ));
+        assert_eq!(old.finish(2, true).unwrap(), None);
+        newer.page(vec![movie("3")]).unwrap();
+        assert_eq!(newer.finish(3, true).unwrap(), Some((1, 1)));
+        assert_eq!(ids(&store), ["3"]);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use md5::{Digest, Md5};
 use serde_json::{json, Value};
 use url::Url;
 
+use crate::index::{Collected, PageSink};
 use crate::models::{
     Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
     PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
@@ -444,6 +445,16 @@ impl FnosClient {
         self.all_pages("/item/list", Some(library_id)).await
     }
 
+    /// The index sync: one library, page by page.
+    pub(crate) async fn stream_library(
+        &self,
+        library_id: &str,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
+        self.stream_pages("/item/list", Some(library_id), sink)
+            .await
+    }
+
     /// Every favorite film and series, complete or an error.
     pub async fn favorites(&self) -> Result<Vec<MediaItem>, Error> {
         self.all_pages("/favorite/list", None).await
@@ -528,8 +539,18 @@ impl FnosClient {
         path: &str,
         library_id: Option<&str>,
     ) -> Result<Vec<MediaItem>, Error> {
-        let mut rows = Vec::new();
-        let mut bytes = 0;
+        let mut out = Collected::default();
+        self.stream_pages(path, library_id, &mut |page| out.push(page))
+            .await?;
+        Ok(out.items)
+    }
+
+    async fn stream_pages(
+        &self,
+        path: &str,
+        library_id: Option<&str>,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
         let mut genres = None;
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total, mut page) = (0, -1, 1);
@@ -559,6 +580,7 @@ impl FnosClient {
                 genres = Some(self.genre_names().await);
             }
             let seasons = HashMap::new();
+            let mut rows = Vec::with_capacity(list.len());
             for row in list {
                 if !matches!(row["type"].as_str(), Some("Movie" | "TV")) {
                     return Err(invalid("unexpected_media_type"));
@@ -568,8 +590,11 @@ impl FnosClient {
                 }
                 let item = parse_item(&row, genres.as_ref().expect("nonempty page"), &seasons)
                     .ok_or_else(|| invalid("invalid_item"))?;
-                item.charge_catalog(&mut bytes)?;
+                item.check_bounds()?;
                 rows.push(item);
+            }
+            if !rows.is_empty() {
+                sink(rows)?;
             }
             expected_total = total;
             match next {
@@ -577,7 +602,7 @@ impl FnosClient {
                     offset = n;
                     page += 1;
                 }
-                None => return Ok(rows),
+                None => return Ok(()),
             }
         }
     }
