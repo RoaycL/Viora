@@ -726,7 +726,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (checkSleep(ended = true)) return
         if (o == null || !isEpisode) return finish()
         opening = scope.launch {
-            quietly { withTimeoutOrNull(OTHERS_MS) { neighbours(o) } }
+            // The next episode may already be known from this server's own list.
+            if (next == null) quietly { withTimeoutOrNull(OTHERS_MS) { neighbours(o) } }
             if (progress != null || checkSleep(ended = true)) return@launch
             if (next == null) finish() else {
                 goingOn = true
@@ -1043,6 +1044,17 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         scope.launch {
             try { quietly { neighbours(o) } }
             finally { if (o.sameItem(source)) neighboursPending = false }
+        }
+        // Like the stable app, this server's next episode is enough for credits skip and
+        // autoplay; the full cross-library list may take every other server's timeout.
+        if (playback?.offline != true) scope.launch {
+            val own = quietly { withTimeoutOrNull(SIDE_TIMEOUT_MS) { browser.ownEpisodeSlots(o) } } ?: return@launch
+            if (!o.sameItem(source) || !neighboursPending) return@launch
+            val following = own.neighbour(o, 1)?.takeIf { it.follows(o.item) } ?: return@launch
+            next = following
+            previous = previous ?: own.neighbour(o, -1)
+            neighboursPending = false
+            showButtons()
         }
     }
 

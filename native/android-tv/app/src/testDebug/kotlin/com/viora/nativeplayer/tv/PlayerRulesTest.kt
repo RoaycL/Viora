@@ -190,6 +190,20 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun ownEpisodeWinsOverAContradictingCopyOnAnotherServer() {
+        val first = item(ItemKind.EPISODE, 1, 1, id = "a1").copy(seriesId = "parent-a", tmdbId = "1")
+        val now = version("a", 1920, item = first)
+        val second = EpisodeRef("a", now.accountScope, first.copy(id = "a2", episodeNumber = 2, tmdbId = "2"))
+        val peer = EpisodeRef("b", "scope-b", second.item.copy(id = "b2", seriesId = "parent-b", tmdbId = "99"))
+        val slots = episodeSlots(now, listOf(second, peer))
+        val next = slots.neighbour(now, 1)!!
+        assertEquals(second, next.primary)
+        assertEquals(false, next.ambiguous)
+        assertEquals(true, next.follows(first))
+        assertEquals(1, slots.count { it.item.episodeNumber == 2 })
+    }
+
+    @Test
     fun onlyACompleteListCanEstablishTheEndOfASeason() {
         val first = item(ItemKind.EPISODE, 1, 1).copy(seriesId = "parent")
         val now = version("a", 1920, item = first)
