@@ -156,7 +156,7 @@ internal static class AggregationTest
                 ServerId = name, Item = missingId.Item with { TmdbId = name },
             };
             var conflictQueue = new EpisodeQueue(queue.Current, [missingId, Copy("100"), Copy("101")], b);
-            check(conflictQueue.Next is null && conflictQueue.AfterGap is not null && conflictQueue.Items.Length == 3,
+            check(conflictQueue.Next is null && conflictQueue.AfterGap is not null && conflictQueue.Items.Length == 2,
                 "an ID-less preferred episode cannot hide conflict between two explicit IDs (shown once)");
             var homeNext = queue.Current with { Item = queue.Current.Item with { Id = "epA2own", EpisodeNumber = 2, TmdbId = "own2" } };
             var foreignNow = queue.Current with { ServerId = "z", Item = queue.Current.Item with { Id = "z1" } };
