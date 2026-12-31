@@ -659,7 +659,11 @@ internal sealed partial class ShellWindow
                     AppWindow.Resize(normal);
                     await Task.Delay(500);
                 }
-                if (testInput) await VerifyWallLifetime(Note, Path.Combine(dir, "1-home.png"));
+                if (testInput)
+                {
+                    await VerifyWallLifetime(Note, Path.Combine(dir, "1-home.png"));
+                    await VerifyHomeHover();
+                }
                 Note("done");
             }
             catch (Exception e)
@@ -671,6 +675,77 @@ internal sealed partial class ShellWindow
             finally
             {
                 Close();
+            }
+
+            async Task VerifyHomeHover()
+            {
+                RateSmokeInput.RequireHostedProcess();
+                // Local files with different decode sizes distinguish a real fallback from
+                // keeping the previous recommendation's backdrop under the episode title.
+                var recommendation = new MediaArt(Path.Combine(AppContext.BaseDirectory, "Assets", "Images", "app_icon.png"), 128);
+                var still = new MediaArt(Path.GetFullPath(Path.Combine(dir, "1-home.png")), 800);
+                var preview = new EngineHomeSurface(["resume"], "resume");
+                MoveFixtureHomePointer(new Windows.Foundation.Point(84, 44));
+                _root.Children.Add(preview);
+                try
+                {
+                    preview.Features([new HomeFeature("default", "今日推荐", "推荐", "电影", () => { })
+                    {
+                        Backdrop = () => Task.FromResult<MediaArt?>(recommendation),
+                    }]);
+                    preview.Row("resume", new MediaRow("继续观看", MediaCardShape.Landscape,
+                    [
+                        new MediaCard("episode", "单集卡片", () => { })
+                        {
+                            Picture = () => Task.FromResult<MediaArt?>(still),
+                            Feature = new HomeFeature("episode", "剧集预览", "继续观看", "单集", () => { })
+                            {
+                                Backdrop = () => Task.FromResult<MediaArt?>(null),
+                            },
+                        },
+                    ]));
+                    async Task WaitFor(string stage, Func<bool> ready, int timeout = 3000)
+                    {
+                        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+                        while (!ready())
+                        {
+                            if (elapsed.ElapsedMilliseconds > timeout)
+                                throw new InvalidOperationException($"Home hover {stage}: {preview.Describe} backdrop={MediaArt.BackdropBytes} card={CardPicture.Bytes}");
+                            await Task.Delay(50);
+                        }
+                    }
+                    await WaitFor("load", () => preview.IsLoaded && MediaArt.BackdropBytes > 0 && CardPicture.Decoded > 0);
+                    var original = MediaArt.BackdropBytes;
+                    var card = Find<Button>(preview, b => AutomationProperties.GetName(b) == "单集卡片")
+                        ?? throw new InvalidOperationException("Missing hover test card");
+                    var hero = Find<Button>(preview, b => AutomationProperties.GetName(b) == "今日推荐")
+                        ?? throw new InvalidOperationException("Missing default hero");
+                    var transform = card.TransformToVisual(_root);
+                    var center = transform.TransformPoint(new Windows.Foundation.Point(card.ActualWidth / 2, card.ActualHeight / 2));
+                    var heading = transform.TransformPoint(new Windows.Foundation.Point(card.ActualWidth / 2, -48));
+                    bool ShowingCard() => AutomationProperties.GetName(hero) == "剧集预览" && MediaArt.BackdropBytes > original;
+                    MoveFixtureHomePointer(center);
+                    await WaitFor("fallback", ShowingCard);
+                    await Shot("10-home-hover", 1, preview);
+                    MoveFixtureHomePointer(heading);
+                    await Task.Delay(650);
+                    MoveFixtureHomePointer(center);
+                    await Task.Delay(3250);
+                    if (!ShowingCard()) throw new InvalidOperationException("Old exit timer cleared the hovered episode");
+                    MoveFixtureHomePointer(heading);
+                    var away = System.Diagnostics.Stopwatch.StartNew();
+                    await Task.Delay(2500);
+                    if (!ShowingCard()) throw new InvalidOperationException("Hover preview cleared too early");
+                    await WaitFor("restore", () => AutomationProperties.GetName(hero) == "今日推荐", 1200);
+                    Note($"hover: returned to recommendation after {away.ElapsedMilliseconds} ms");
+                    await WaitFor("restore artwork", () => MediaArt.BackdropBytes == original);
+                    await Shot("10b-home-restored", 0, preview);
+                    // The same card may still own pointer focus, so no new GotFocus fires.
+                    MoveFixtureHomePointer(center);
+                    await WaitFor("same-card re-entry", ShowingCard);
+                    Note($"hover: fallback and re-entry passed, defaultBytes={original} previewBytes={MediaArt.BackdropBytes}");
+                }
+                finally { _root.Children.Remove(preview); }
             }
 
             async Task Shot(string name, int settleSeconds, UIElement? what = null, bool includePopup = false)

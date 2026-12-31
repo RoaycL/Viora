@@ -397,6 +397,7 @@ internal sealed partial class ShellWindow
         new($"tmdb-{card.Id}", card.Title, badge, card.IsTv ? "剧集" : "电影", () => Open(new EngineDetail(this, card)))
         {
             LatinTitle = card.OriginalTitle, Year = card.Year, Genres = card.Genres, Rating = card.Rating, Overview = card.Overview,
+            Artwork = (card.BackdropPath, card.PosterPath),
             Backdrop = card.BackdropPath is { Length: > 0 } path ? () => TmdbArt(path, "w1280", (int)HomeBackdropWidth) : null,
             Logo = () => TitleArt(card.IsTv, card.Id),
         };
@@ -412,6 +413,7 @@ internal sealed partial class ShellWindow
             Year = item.Year, Genres = item.Genres, Rating = item.CommunityRating is > 0 ? item.CommunityRating : null, Overview = item.Overview ?? "",
             Play = item.Kind == ItemKind.Series ? () => OpenOn(o) : () => PlayOn(o),
             TrailerMovie = item.Kind == ItemKind.Movie ? (o.ServerId, item.Id) : null,
+            Artwork = (item.BackdropImageTag, item.PrimaryImageTag),
             Backdrop = () => ServerArt(o.ServerId, item, (int)HomeBackdropWidth, backdrop: true),
             Logo = episode ? null : async () => await ServerLogo(o) ?? (Engine.TmdbOn && long.TryParse(item.TmdbId, out var tmdb) ? await TitleArt(item.Kind == ItemKind.Series, tmdb) : null),
         };

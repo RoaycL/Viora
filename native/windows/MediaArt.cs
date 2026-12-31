@@ -149,6 +149,8 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
     internal static long Bytes;
     private CancellationTokenSource? _active;
     private DecodedArt? _art;
+    // The hero can reuse the file, never the card's disposable XAML surface.
+    internal Task<MediaArt?>? Current { get; private set; }
 
     public void Show(bool visible)
     {
@@ -158,6 +160,7 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
             _active!.Cancel();
             _active.Dispose();
             _active = null;
+            Current = null;
             Interlocked.Decrement(ref Active);
             if (_art is { } old)
             {
@@ -171,10 +174,10 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
         }
         _active = new();
         Interlocked.Increment(ref Active);
-        _ = Load(_active.Token);
+        Current = Load(_active.Token);
     }
 
-    private async Task Load(CancellationToken cancel)
+    private async Task<MediaArt?> Load(CancellationToken cancel)
     {
         try
         {
@@ -187,7 +190,7 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
             }
             finally { Readers.Release(); }
             var source = art is null ? null : await art.Decode(cancel);
-            if (cancel.IsCancellationRequested) { source?.Dispose(); return; }
+            if (cancel.IsCancellationRequested) { source?.Dispose(); return null; }
             if (source is not null)
             {
                 _art = source;
@@ -195,8 +198,9 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
                 Interlocked.Add(ref Bytes, source.Bytes);
                 image.Source = source.Source;
             }
-            if (cancel.IsCancellationRequested) return;
+            if (cancel.IsCancellationRequested) return null;
             if (fallback is not null) fallback.Visibility = source is null ? Visibility.Visible : Visibility.Collapsed;
+            return source is null ? null : art;
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -204,6 +208,7 @@ internal sealed class CardPicture(Image image, Func<Task<MediaArt?>> file, TextB
             System.Diagnostics.Debug.WriteLine($"card picture: {e.GetType().Name} 0x{e.HResult:X8}");
             if (!cancel.IsCancellationRequested && fallback is not null) fallback.Visibility = Visibility.Visible;
         }
+        return null;
     }
 }
 #endif

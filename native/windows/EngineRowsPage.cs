@@ -343,8 +343,8 @@ internal abstract class EngineRowsPage : Grid
 
     protected virtual void Scrolled() { }
 
-    /// <summary>A card took the focus (keys or pointer).</summary>
-    protected virtual void Used(MediaCard card) { }
+    protected virtual void Used(MediaCard card, CardPicture? picture, bool pointer) { }
+    protected virtual void PointerLeftCard(MediaCard card) { }
 
     private void Resize()
     {
@@ -643,15 +643,15 @@ internal abstract class EngineRowsPage : Grid
     private static Image Picture() => new() { Stretch = Stretch.UniformToFill, Opacity = 0, IsHitTestVisible = false };
 
     /// <summary>The picture behind the page; the one before fades out under it.</summary>
-    protected void Paint(MediaArt? art)
+    protected void Paint(MediaArt? art, Task<MediaArt?>? fallback = null)
     {
         if (art == _backdropArt && art is not null &&
             (_painting is { IsCancellationRequested: false } || _pictures[_front].Source is not null)) return;
         _backdropArt = art;
-        if (_artVisible) _ = PaintBackdrop(art);
+        if (_artVisible) _ = PaintBackdrop(art, fallback);
     }
 
-    private async Task PaintBackdrop(MediaArt? art)
+    private async Task PaintBackdrop(MediaArt? art, Task<MediaArt?>? fallback)
     {
         _painting?.Cancel();
         using var painting = new CancellationTokenSource();
@@ -659,6 +659,14 @@ internal abstract class EngineRowsPage : Grid
         try
         {
             var decoded = art is null ? null : await art.Decode(painting.Token);
+            // A missing, slow or corrupt backdrop can still have a valid episode still or poster.
+            // Reuse the card's successful file request without sharing ownership of its pixels.
+            if (decoded is null && fallback is not null &&
+                await fallback.WaitAsync(painting.Token) is { } card && card != art)
+            {
+                decoded = await card.Decode(painting.Token);
+                if (!painting.IsCancellationRequested && decoded is not null) _backdropArt = card;
+            }
             if (painting.IsCancellationRequested) { decoded?.Dispose(); return; }
             // Finish the old transition before reusing either image. A fast
             // switch must not let an old Completed handler clear the new one.
@@ -1103,6 +1111,7 @@ internal abstract class EngineRowsPage : Grid
             }
         }
 
+        var load = model.Picture is null ? null : new CardPicture(picture, model.Picture, over0);
         var over = false;
         void Draw()
         {
@@ -1121,19 +1130,35 @@ internal abstract class EngineRowsPage : Grid
             if (over) return;
             over = true;
             Draw();
+            // Pointer focus can survive an exit. Every real re-entry must renew the preview,
+            // whereas restoring focus after a row refresh is not a new hover.
+            Used(model, load, pointer: true);
             if (target.FocusState == FocusState.Unfocused) target.Focus(FocusState.Pointer);
         };
-        frame.PointerExited += (_, _) => { over = false; Draw(); };
+        void Leave()
+        {
+            if (!over) return;
+            over = false;
+            PointerLeftCard(model);
+        }
+        frame.PointerExited += (_, e) =>
+        {
+            // Returning to the exact same pixel is still a real move.
+            if (!e.IsGenerated) _pointer = null;
+            Leave();
+            Draw();
+        };
+        if (model.Feature is not null) frame.Unloaded += (_, _) => Leave();
         target.GotFocus += (_, _) =>
         {
             Draw();
-            Used(model);
+            if (target.FocusState == FocusState.Keyboard) Used(model, load, pointer: false);
         };
         target.LostFocus += (_, _) => Draw();
         target.Click += (_, _) => model.Open();
         if (model.Menu is { } menu) target.RightTapped += (_, e) => { e.Handled = true; menu(); };
 
-        return (slot, target, model.Picture is null ? null : new CardPicture(picture, model.Picture, over0));
+        return (slot, target, load);
 
         static TextBlock Centered(string text, double size, uint color, double top)
         {

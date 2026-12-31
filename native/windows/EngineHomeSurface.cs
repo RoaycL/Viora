@@ -27,6 +27,7 @@ internal sealed record HomeFeature(string Key, string Title, string Badge, strin
     public string Overview { get; init; } = "";
     /// <summary>播放; none for a TMDB title, where a click on the picture opens the detail.</summary>
     public Action? Play { get; init; }
+    public (string? Backdrop, string? Primary) Artwork { get; init; }
     public Func<Task<MediaArt?>>? Backdrop { get; init; }
     public Func<Task<DecodedArt?>>? Logo { get; init; }
     public (string Server, string Item)? TrailerMovie { get; init; }
@@ -53,6 +54,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private Border? _heroQuality;
     private readonly string _wide;
     private IReadOnlyList<HomeFeature> _features = [];
+    private Line? _placeholder;
     private bool _reserved, _featured;
     private double _width, _height;
     private readonly Grid _hero = new();
@@ -73,7 +75,9 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
         Margin = new Thickness(0, 0, Right, ButtonsBottom + 30),
     };
-    private readonly DispatcherQueueTimer _rotate, _settle, _rest;
+    private readonly DispatcherQueueTimer _rotate, _settle, _rest, _restore;
+    private CardPicture? _previewPicture;
+    private HomeFeature? _pointerFeature;
     private Action? _resting;
     private HomeFeature? _shown, _wanted;
     private int _index, _generation;
@@ -119,7 +123,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         {
             target.GotFocus += (_, _) =>
             {
-                if (_preview) BackToFeatures();
+                if (_preview && target.FocusState == FocusState.Keyboard) BackToFeatures();
                 Arm();
                 if (target.FocusState == FocusState.Keyboard && _wanted is { } feature) _ = CueTrailer(feature);
             };
@@ -136,6 +140,13 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _rest = queue.CreateTimer();
         _rest.Interval = TimeSpan.FromMilliseconds(800);
         _rest.IsRepeating = false;
+        _restore = queue.CreateTimer();
+        _restore.Interval = TimeSpan.FromSeconds(3);
+        _restore.IsRepeating = false;
+        void Restore(DispatcherQueueTimer sender, object args)
+        {
+            if (_preview && _pointerFeature is null && IsLoaded && Visibility == Visibility.Visible) BackToFeatures();
+        }
         void Rotate(DispatcherQueueTimer sender, object args) { if (CanRotate) SwitchTo(_index + 1); }
         void Rest(DispatcherQueueTimer sender, object args) { if (IsLoaded && Visibility == Visibility.Visible) _resting?.Invoke(); }
         void Settle(DispatcherQueueTimer sender, object args) { if (IsLoaded && _wanted is { } feature) _ = Present(feature); }
@@ -146,6 +157,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
             _rotate.Tick += Rotate;
             _rest.Tick += Rest;
             _settle.Tick += Settle;
+            _restore.Tick += Restore;
             VisibilityChanged();
         };
         Unloaded += (_, _) =>
@@ -155,6 +167,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
             _rotate.Tick -= Rotate;
             _rest.Tick -= Rest;
             _settle.Tick -= Settle;
+            _restore.Tick -= Restore;
         };
     }
 
@@ -164,6 +177,9 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _rotate.Stop();
         _settle.Stop();
         _rest.Stop();
+        _restore.Stop();
+        _pointerFeature = null;
+        _previewPicture = null;
         _resting = null;
         _wanted = null;
         _generation++;
@@ -173,6 +189,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private void VisibilityChanged()
     {
         if (!IsLoaded || Visibility != Visibility.Visible) { PauseFeature(); return; }
+        if (_preview && _wanted is null) { BackToFeatures(); return; }
         if (_wanted is null && _shown is { } feature)
         {
             // A collapsed page released its logo. Show the title while it reloads.
@@ -205,12 +222,13 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         if (features.Count == 0) return;
         var at = _features.Count > 0 ? _features[_index].Key : null;
         _features = features;
+        _placeholder = null;
         _index = Math.Max(0, features.ToList().FindIndex(f => f.Key == at));
         if (_preview) return;
         var now = features[_index];
         ShowDots();
         // Present sets the initial 播放 visibility before Put chooses a focus target.
-        if (_shown?.Key != now.Key || at is null) _ = Present(now);
+        if (_shown?.Key != now.Key || _shown.Artwork != now.Artwork || at is null) _ = Present(now);
         Feature();
     }
 
@@ -228,7 +246,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     /// <summary>At the top instead of a title: a heading, a line about it, and what can be done.</summary>
     public void TopNote(string title, string note, string action, Action run)
     {
-        if (_featured) return;
+        if (_features.Count > 0) return;
         var words = new StackPanel { Spacing = 20, Margin = new Thickness(Leading, 12, Right, 0), Children = { Heading(title), Note(note) } };
         var again = Pill(action, PlayerIcons.Refresh, run);
         (again.HorizontalAlignment, again.VerticalAlignment) = (HorizontalAlignment.Left, VerticalAlignment.Bottom);
@@ -239,7 +257,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     /// <summary>The top while its titles are on their way: their places, breathing.</summary>
     public void TopWaiting()
     {
-        if (_featured) return;
+        if (_features.Count > 0) return;
         var anchor = Bare("正在加载推荐");
         anchor.Content = Block(220, 68, 34);
         var parts = new StackPanel
@@ -258,7 +276,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     /// <summary>Nothing is set up yet: what Viora needs, with a button for each.</summary>
     public void Welcome(Action? addServer, Action? setTmdb)
     {
-        if (_featured) return;
+        if (_features.Count > 0) return;
         var tag = PlayerUi.Text(20);
         tag.Text = "开始使用";
         tag.CharacterSpacing = 50;
@@ -302,6 +320,8 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     private void Replace(Line top)
     {
+        _placeholder = top;
+        if (_preview) return;
         Put(top, _places[Top]);
         Order(_order);
     }
@@ -311,7 +331,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     {
         if (row.Cards.Count == 0) { Without(id); return; }
         // The same cards again (a refresh that changed nothing) stay as they are; only the heading may differ.
-        var drawn = string.Join("\n", row.Cards.Select(c => $"{c.Key} {c.Title} {c.Suffix} {c.Subtitle} {c.Caption} {c.Progress}"));
+        var drawn = string.Join("\n", row.Cards.Select(c => $"{c.Key} {c.Title} {c.Suffix} {c.Subtitle} {c.Caption} {c.Progress} {c.Feature?.Artwork}"));
         if (_filled.GetValueOrDefault(id) != drawn)
         {
             var line = Cards(id, row);
@@ -520,17 +540,30 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         Arm();
     }
 
-    protected override void Used(MediaCard card)
+    protected override void Used(MediaCard card, CardPicture? picture, bool pointer)
     {
         StopTrailer();
         _rest.Stop();
         _resting = card.Rest;
         if (_resting is not null) _rest.Start();
         if (card.Feature is not { } feature) return;
+        _restore.Stop();
+        _pointerFeature = pointer ? feature : null;
+        _previewPicture = picture;
         _preview = true;
         ShowDots();
         Want(feature);
         Feature();
+    }
+
+    protected override void PointerLeftCard(MediaCard card)
+    {
+        if (_pointerFeature is null || !ReferenceEquals(_pointerFeature, card.Feature)) return;
+        _pointerFeature = null;
+        _rest.Stop();
+        _resting = null;
+        StopTrailer();
+        _restore.Start();
     }
 
     // Only focus or direct hover arms a preview. Neither rotation nor a late image may arm one.
@@ -595,9 +628,25 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     private void BackToFeatures()
     {
+        _restore.Stop();
+        _rest.Stop();
+        _resting = null;
+        _pointerFeature = null;
+        _previewPicture = null;
         _preview = false;
-        if (_features.Count > 0) Want(_features[_index]);
         ShowDots();
+        if (_features.Count > 0)
+        {
+            // The pointer has already been away for three seconds. Don't debounce it again.
+            _ = Present(_features[_index]);
+            return;
+        }
+        // Recommendations may still be loading or unavailable.
+        PauseFeature();
+        _featured = false;
+        _shown = null;
+        Paint(null);
+        if (_placeholder is { } top) Replace(top);
     }
 
     private void Want(HomeFeature feature)
@@ -612,8 +661,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         _wanted = feature;
         _generation++;
         _settle.Stop();
-        if (!ReferenceEquals(feature, _shown)) _settle.Start();
-        else Arm();
+        _settle.Start();
     }
 
     /// <summary>Switch title and backdrop together. A slow image can fill its own place later.</summary>
@@ -641,9 +689,10 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         var art = picture.IsCompletedSuccessfully ? picture.Result : null;
         var logo = title.IsCompletedSuccessfully ? title.Result : null;
         if (!ReferenceEquals(feature, _shown) || logo is not null) Say(feature, logo);
-        Paint(art);
+        var fallback = _previewPicture?.Current;
+        Paint(art, fallback);
         Arm();
-        await Task.WhenAll(Fill(picture, art, Paint), Fill(title, logo, image => Say(feature, image)));
+        await Task.WhenAll(Fill(picture, art, image => Paint(image, fallback)), Fill(title, logo, image => Say(feature, image)));
 
         async Task Fill<T>(Task<T?> pending, T? shown, Action<T> apply) where T : class
         {
