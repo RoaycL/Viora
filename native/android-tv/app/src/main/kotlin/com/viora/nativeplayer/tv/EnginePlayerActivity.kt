@@ -1206,7 +1206,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             val length = other.resumeRuntimeMs?.takeIf { it > 0 }
             // A version picked by hand keeps the current time even when its length differs;
             // only a time at or near its end has nowhere to go.
-            val fits = at >= 0 && (length == null || at < length - 30_000)
+            val fits = at == 0L || at > 0 && (length == null || at < length - 30_000)
             if (compatibleResume(at, runtime, other.resumeRuntimeMs)) switchTo(o, other, null, true)
             else if (fits) switchTo(o, other, null, true, lengthDiffers = true)
             else stage.dialog("版本时长不同", "当前进度超出此版本时长，是否从头播放？", 660) { close ->
