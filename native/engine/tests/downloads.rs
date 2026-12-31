@@ -341,7 +341,7 @@ fn stored_source(db: &rusqlite::Connection) -> serde_json::Value {
 #[tokio::test]
 async fn last_modified_at_sixty_seconds_resumes_after_restart_and_is_removed() {
     let (base, seen) = interrupt_then(DATED, |_| {
-        format!("HTTP/1.1 206 Partial\r\nLast-Modified: {MODIFIED}\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef").into_bytes()
+        format!("HTTP/1.1 206 Partial\r\nConnection: close\r\nLast-Modified: {MODIFIED}\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef").into_bytes()
     });
     let dir = temp_dir("modified-restart");
     let (d, e, db) = interrupted_on_disk(&dir, &base).await;
@@ -444,11 +444,11 @@ async fn unconfirmed_last_modified_retries_once_without_range() {
     ] {
         let (base, seen) = interrupt_then(DATED, move |s| {
             if s.header("range").is_none() {
-                return b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n123456".to_vec();
+                return b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n123456".to_vec();
             }
             match headers {
-                Some(h) => format!("HTTP/1.1 206 Partial\r\n{h}Content-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\n456").into_bytes(),
-                None => b"HTTP/1.1 416 X\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                Some(h) => format!("HTTP/1.1 206 Partial\r\nConnection: close\r\n{h}Content-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\n456").into_bytes(),
+                None => b"HTTP/1.1 416 X\r\nConnection: close\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\n\r\n".to_vec(),
             }
         });
         let dir = temp_dir(&format!("modified-{case}"));
@@ -476,7 +476,7 @@ async fn weak_or_ambiguous_dates_restart_without_range() {
         ("two-modified", "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\n"),
     ] {
         let (base, seen) = interrupt_then(headers, |_| {
-            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n123456".to_vec()
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n123456".to_vec()
         });
         let dir = temp_dir(&format!("modified-{case}"));
         let (d, e) = interrupted_download(&dir, &base).await;
@@ -501,7 +501,7 @@ async fn interrupted_full_replacement_switches_validator_kinds() {
             if s.header("if-range") == Some(old) {
                 return format!("HTTP/1.1 200 OK\r\n{replacement}Content-Length: 6\r\nConnection: close\r\n\r\n12").into_bytes();
             }
-            format!("HTTP/1.1 206 Partial\r\n{replacement}Content-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\n3456").into_bytes()
+            format!("HTTP/1.1 206 Partial\r\nConnection: close\r\n{replacement}Content-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\n3456").into_bytes()
         });
         let dir = temp_dir(case);
         let (d, e, db) = interrupted_on_disk(&dir, &base).await;
