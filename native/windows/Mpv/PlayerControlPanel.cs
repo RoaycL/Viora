@@ -219,6 +219,43 @@ internal sealed class PlayerControlPanel : IPlayerMenuPanel
     public void Divider() =>
         _rows.Children.Add(new Rectangle { Height = 1, Fill = PlayerUi.Brush(0x14FFFFFF), Margin = new Thickness(6, 8, 6, 8) });
 
+    /// <summary>A group's small grey name.</summary>
+    public void Caption(string text)
+    {
+        var name = PlayerUi.Text(14, color: PlayerUi.TextTertiary);
+        name.Text = text;
+        name.Margin = new Thickness(6, 4, 6, 2);
+        _rows.Children.Add(name);
+    }
+
+    /// <summary>Entries side by side, three to a row; ←→ go through them like ↑↓.</summary>
+    public void Tiles(IReadOnlyList<(string Label, Action<FrameworkElement> Run)> entries)
+    {
+        const int columns = 3;
+        var grid = new Grid { ColumnSpacing = 8, RowSpacing = 8, Margin = new Thickness(4, 4, 4, 8) };
+        for (int i = 0; i < columns; i++) grid.ColumnDefinitions.Add(new ColumnDefinition());
+        for (int i = 0; i < entries.Count; i++)
+        {
+            var (label, run) = entries[i];
+            if (i % columns == 0) grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var words = PlayerUi.Text(15, color: 0xE6FFFFFF);
+            words.Text = label;
+            words.HorizontalAlignment = HorizontalAlignment.Center;
+            var tile = new Border { Child = words, Height = 40, CornerRadius = new CornerRadius(12), Background = PlayerUi.Brush(Hover) };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(tile, label);
+            Clickable(tile, () => run(tile), h => tile.Background = PlayerUi.Brush(h ? 0x29FFFFFFu : Hover));
+            Grid.SetRow(tile, i / columns);
+            Grid.SetColumn(tile, i % columns);
+            grid.Children.Add(tile);
+            _keys.Add(new Row { View = tile, Idle = Hover, Enter = () => run(tile), Move = way =>
+            {
+                _at = Math.Clamp(_at + way, 0, _keys.Count - 1);
+                Paint();
+            } });
+        }
+        _rows.Children.Add(grid);
+    }
+
     private Grid Setting(string label, UIElement control, uint labelColor = 0xB3FFFFFF)
     {
         var name = PlayerUi.Text(16, color: labelColor);
