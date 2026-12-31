@@ -56,7 +56,7 @@ internal sealed partial class ShellWindow
             }
             var dialog = PlayerUi.Dress(new ContentDialog
             {
-                XamlRoot = root, Title = "下载此版本", Content = panel, PrimaryButtonText = "开始下载", CloseButtonText = "取消",
+                XamlRoot = root, Title = "下载此版本", Content = DialogParts.Scroll(panel, root, 200), PrimaryButtonText = "开始下载", CloseButtonText = "取消",
             });
             return (dialog, () => (main?.At ?? 0, second?.At ?? 0, comments));
         }
@@ -100,7 +100,7 @@ internal sealed partial class ShellWindow
             var selected = new HashSet<string>(StringComparer.Ordinal);
             var list = DialogParts.Stack(6);
             var budget = DialogParts.Words("", 14);
-            var scroller = new ScrollViewer { Content = list, MaxHeight = 300, Padding = new Thickness(0, 0, 12, 0) };
+            var scroller = DialogParts.Scroll(list, root, 390, 300);
             var number = DialogParts.Words("", 14, PlayerUi.TextTertiary);
             var previous = DialogParts.Pill("上一页");
             var next = DialogParts.Pill("下一页");

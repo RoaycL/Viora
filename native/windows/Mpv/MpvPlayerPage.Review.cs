@@ -218,7 +218,7 @@ internal sealed partial class MpvPlayerPage
                 ? new DialogParts.Field("按住临时倍速（单个英文字母，留空关闭）", _boostKey != VirtualKey.None ? _boostKey.ToString() : "", "未启用", 2)
                 : new DialogParts.Field("跳转到（时:分:秒.毫秒、分:秒或秒数）", "", "例如 01:23.500", 24);
             var input = field.Box;
-            UIElement help = shortcuts ? DialogParts.Shortcuts(
+            FrameworkElement help = shortcuts ? DialogParts.Scroll(DialogParts.Shortcuts(
             [
                 ("← → 或 J / L", $"快退、快进 {Math.Max(1, _host.SeekSeconds())} 秒，按住加快"),
                 ("Shift + ← →", "跳转 60 秒"),
@@ -249,7 +249,7 @@ internal sealed partial class MpvPlayerPage
                 ("菜单键", "播放设置"),
                 ("? / F1", "快捷键"),
                 ("Esc", "返回"),
-            ]) : DialogParts.Words($"当前 {PlayerRules.Clock(_positionS)}  /  总时长 {PlayerRules.Clock(_durationS)}");
+            ]), XamlRoot, 330, 300) : DialogParts.Words($"当前 {PlayerRules.Clock(_positionS)}  /  总时长 {PlayerRules.Clock(_durationS)}");
             var dialog = PlayerUi.Dress(new ContentDialog
             {
                 XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,

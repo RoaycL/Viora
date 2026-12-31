@@ -36,6 +36,23 @@ internal static class DialogParts
         return stack;
     }
 
+    /// <summary>
+    /// The long part of a dialog, scrolling by itself so that the boxes and buttons under it stay in
+    /// sight. <paramref name="rest"/> is the height everything else in the dialog needs.
+    /// </summary>
+    public static ScrollViewer Scroll(FrameworkElement content, XamlRoot root, double rest, double limit = double.PositiveInfinity)
+    {
+        content.Margin = new Thickness(0, 0, 14, 0);
+        var scroll = new ScrollViewer { Content = content, IsTabStop = true, UseSystemFocusVisuals = false, HorizontalScrollMode = ScrollMode.Disabled };
+        // A dialog is never taller than 756, whatever the window.
+        void Fit() => scroll.MaxHeight = Math.Clamp(Math.Min(root.Size.Height, 756) - rest, 120, Math.Max(120, limit));
+        void Resized(XamlRoot sender, XamlRootChangedEventArgs e) => Fit();
+        scroll.Loaded += (_, _) => { Fit(); root.Changed += Resized; };
+        scroll.Unloaded += (_, _) => root.Changed -= Resized;
+        Fit();
+        return scroll;
+    }
+
     /// <summary>One text box with its label above and a line for what is wrong below.</summary>
     public sealed class Field
     {
