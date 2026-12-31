@@ -611,8 +611,7 @@ internal sealed partial class ShellWindow
                                     await CheckPlayerKeys(mpv, () => Shot("5b-player-shortcuts", 1, includePopup: true));
                                     Note("player keyboard: accessible ranges, shortcut help and typing passed");
                                 }
-                                foreach (var view in new[] { "more", "picture", "subtitles", "audio", "danmaku", "sources", "info", "seek", "slider", "subtitle-position",
-                                    "more>音轨", "more>字幕", "more>弹幕", "more>倍速", "more>倍速>1.5x", "more>画面比例", "more>定位与复看" })
+                                foreach (var view in new[] { "more", "rate", "volume", "subtitles", "audio", "danmaku", "sources", "info", "seek", "slider", "subtitle-position", "rate>1.5x" })
                                 {
                                     mpv.ShotOpen(view);
                                     await Shot($"5b-player-{view.Replace('>', '-')}", 2, mpv);

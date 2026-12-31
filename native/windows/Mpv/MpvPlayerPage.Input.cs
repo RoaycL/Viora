@@ -59,7 +59,7 @@ internal sealed partial class MpvPlayerPage
         _hit.RightTapped += (_, e) =>
         {
             var at = e.GetPosition(_design);
-            OpenMoreMenu(new Rect(at.X, at.Y, 0, 0), keyboard: false);
+            OpenMoreMenu(new Rect(at.X, at.Y, 0, 0));
         };
         _hit.PointerWheelChanged += (_, e) =>
         {

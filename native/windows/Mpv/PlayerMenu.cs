@@ -101,14 +101,14 @@ internal sealed class PlayerMenu : Grid
     }
 
     /// <summary>A small menu beside <paramref name="anchor"/> (a row of the open panel); it closes back to the panel.</summary>
-    public void OpenBeside(FrameworkElement anchor, string title, Func<IReadOnlyList<PlayerMenuItem>> items, bool keyboard = false)
+    public void OpenBeside(FrameworkElement anchor, string title, Func<IReadOnlyList<PlayerMenuItem>> items, bool keyboard = false, double beside = 340)
     {
         if (_levels.Count == 0) return;
         var at = anchor.TransformToVisual(this).TransformBounds(new Rect(0, 0, anchor.ActualWidth, anchor.ActualHeight));
         var menu = _levels[^1].Layer.Children.Count > 0 ? (FrameworkElement)_levels[^1].Layer.Children[0] : anchor;
         var whole = menu.TransformToVisual(this).TransformBounds(new Rect(0, 0, menu.ActualWidth, menu.ActualHeight));
         var width = _width;
-        _width = 340;
+        _width = beside;
         Push(title, items, size => new Point(whole.Right + 8 + size.Width > ActualWidth - Edge ? whole.Left - 8 - size.Width : whole.Right + 8, at.Top - 10), keyboard);
         _width = width;
     }
@@ -125,7 +125,8 @@ internal sealed class PlayerMenu : Grid
         _rootHeight = button.Height > 0 ? Math.Max(above, below) : ActualHeight - 2 * Edge;
         return size =>
         {
-            var x = button.Left;
+            // The player's buttons are in the bottom bar: its panels stand centred over them.
+            var x = OverVideo && button.Height > 0 ? button.Left + (button.Width - size.Width) / 2 : button.Left;
             if (x + size.Width > ActualWidth - Edge) x = button.Right - size.Width;
             var y = button.Bottom + (button.Height > 0 ? Gap : 0);
             // Flip only for buttons. A right click stays at the pointer, clamped to the window in Fill.
@@ -153,7 +154,8 @@ internal sealed class PlayerMenu : Grid
         if (panel is not null) panel.Relayout = () => { if (_levels.Contains(level)) Fill(level); };
         Fill(level);
         // The first level drops from its button; a level beside it slides in from the side.
-        if (layer.Children.Count > 0) Motion.PopIn(layer.Children[0], rise: _levels.Count > 1 ? 0 : -10, originY: 0);
+        if (layer.Children.Count > 0)
+            Motion.PopIn(layer.Children[0], rise: _levels.Count > 1 ? 0 : OverVideo ? 10 : -10, originY: OverVideo && _levels.Count == 1 ? 1 : 0);
         if (panel is not null) { if (keyboard) panel.ShowKeyboard(); }
         else if (keyboard) Select(level, Step(level, -1, 1));
     }

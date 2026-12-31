@@ -63,12 +63,14 @@ internal sealed partial class MpvPlayerPage : Grid
     private string? _downloadGlyph;
     private readonly TextBlock _clock = PlayerUi.Text(22, color: 0xD9FFFFFF, tabular: true);
     private readonly TextBlock _positionText = PlayerUi.Text(24, bold: true, tabular: true);
-    private readonly TextBlock _durationText = PlayerUi.Text(24, bold: true, tabular: true);
+    private readonly TextBlock _durationText = PlayerUi.Text(24, color: PlayerUi.TextSecondary, tabular: true);
     private readonly PlayerSeekBar _seekBar = new();
-    private readonly PlayerSlider _volumeSlider = new(120, 40, 5, 14);
+    private readonly PlayerSlider _volumeSlider = new(150, 44, 5, 16, upright: true);
+    private readonly TextBlock _volumeText = PlayerUi.Text(17, bold: true, tabular: true);
+    private Border _volumePop = null!;
     /// <summary>The source's resolution in the 片源 button's frame (「4K」「1080P」), empty when unknown.</summary>
     private string _qualityLabel = "";
-    private readonly PlayerUi.IconButton _danmakuButton, _fullButton, _audioButton, _subtitleButton, _moreButton, _playButton, _nextButton, _muteButton;
+    private readonly PlayerUi.IconButton _danmakuButton, _danmakuSetup, _smallButton, _fullButton, _audioButton, _subtitleButton, _moreButton, _playButton, _nextButton, _muteButton;
     private readonly PlayerUi.IconButton _qualityButton, _episodesButton, _rateButton;
     private readonly Grid _row = new() { Height = 76 };
     private readonly Border _panelHost = new() { Visibility = Visibility.Collapsed };
@@ -152,12 +154,14 @@ internal sealed partial class MpvPlayerPage : Grid
         VioraEngineMethods.HoldIndexSync();
         (_volume, _muted) = (_prefs.Volume, _prefs.Muted);
 
-        _danmakuButton = new("", "弹幕设置（弹幕：关）", () => OpenDanmakuMenu(), draw: (_, hover) => PlayerUi.DanmakuGlyph(DanmakuOn, hover));
-        _danmakuButton.View.RightTapped += (_, e) => { e.Handled = true; ToggleDanmaku(); };
+        _danmakuButton = new("", "弹幕：关", ToggleDanmaku, draw: (_, hover) => PlayerUi.DanmakuGlyph(DanmakuOn, hover));
+        _danmakuButton.View.RightTapped += (_, e) => { e.Handled = true; OpenDanmakuMenu(); };
+        _danmakuSetup = new("", "弹幕设置", () => OpenDanmakuMenu(), draw: (_, hover) => PlayerUi.DanmakuSettingsGlyph(hover));
+        _smallButton = new(PlayerIcons.PictureInPictureAlt, "小窗播放", ToggleMini, 30);
         _fullButton = new(PlayerIcons.Fullscreen, "全屏", ToggleFullscreen, 40);
         _audioButton = new(PlayerIcons.GraphicEq, "音轨", () => OpenAudioMenu());
         _subtitleButton = new(PlayerIcons.SubtitlesOutlined, "字幕", () => OpenSubtitleMenu(), 30);
-        _moreButton = new(PlayerIcons.MoreHoriz, "更多", () => OpenMoreMenu(RectOf(_moreButton!.View), keyboard: false), 34);
+        _moreButton = new(PlayerIcons.Settings, "播放设置", () => OpenMoreMenu(), 34);
         _playButton = new(PlayerIcons.Pause, "暂停", TogglePause, 50, 76);
         _nextButton = new(PlayerIcons.SkipNext, "下一集", () => PlayNeighbour(1), 40);
         _muteButton = new(PlayerIcons.VolumeUp, "静音", ToggleMute, 34);
@@ -169,7 +173,7 @@ internal sealed partial class MpvPlayerPage : Grid
         foreach (var words in new[] { _qualityButton, _episodesButton, _rateButton })
         {
             words.View.Width = double.NaN;
-            words.View.Padding = new Thickness(20, 0, 20, 0);
+            words.View.Padding = new Thickness(16, 0, 16, 0);
         }
 
         _seekGlass = PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } }));
@@ -238,6 +242,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _error.IsHitTestVisible = true;
         _design.Children.Add(_error);
         _design.Children.Add(BuildMini());
+        _menu.Closed += () => MarkOpen(null);
         _design.Children.Add(_menu);
         _toast.HorizontalAlignment = HorizontalAlignment.Center;
         _toast.VerticalAlignment = VerticalAlignment.Bottom;
@@ -272,47 +277,45 @@ internal sealed partial class MpvPlayerPage : Grid
             },
         });
 
-        // Top: ✕, title, download, 弹 小窗 全屏 音轨 字幕 更多, clock.
+        // Top: back, title, download, clock. Every other button is in the bottom bar (USER 2026-12-31).
         var top = new Grid
         {
             VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(PlayerUi.SafeH, PlayerUi.SafeV, PlayerUi.SafeH, 0),
             Background = PlayerUi.Brush(0),
         };
-        var close = new PlayerUi.IconButton(PlayerIcons.Close, "关闭", Close);
-        var small = new PlayerUi.IconButton(PlayerIcons.PictureInPictureAlt, "小窗播放", ToggleMini, 30);
+        var close = new PlayerUi.IconButton(PlayerIcons.ArrowBack, "返回", Close);
         _title.Margin = new Thickness(16, 0, 24, 0);
         _downloadView.Margin = new Thickness(0, 0, 24, 0);
         _downloadView.Children.Add(_downloadIcon);
         _downloadView.Children.Add(_download);
         _clock.Margin = new Thickness(20, 0, 0, 0);
-        Line(top, 1, close.View, _title, _downloadView, _danmakuButton.View, small.View, _fullButton.View, _audioButton.View,
-            _subtitleButton.View, _moreButton.View, _clock);
+        Line(top, 1, close.View, _title, _downloadView, _clock);
         HoverKeepsOsd(top);
         _osd.Children.Add(top);
 
-        // Bottom: the times around the timeline; below it the buttons or a panel. The stable app puts
+        // Bottom: the times over the timeline; below it the buttons or the episodes. The stable app puts
         // these on frosted glass; the user had it removed here (2026-12-25) because it covers the subtitles.
-        var time = new Grid();
-        _positionText.Width = _durationText.Width = 120;
         _positionText.Text = _durationText.Text = "00:00";
-        _durationText.TextAlignment = TextAlignment.Right;
-        Line(time, 1, _positionText, _seekBar, _durationText);
-        _volumeSlider.VerticalAlignment = VerticalAlignment.Center;
-        _volumeSlider.EnableVolumeKeys();
-        Line(_row, 4, _playButton.View, _nextButton.View, _muteButton.View, _volumeSlider, new Grid(), _qualityButton.View, _episodesButton.View, _rateButton.View);
-        _panelHost.Margin = _row.Margin = new Thickness(0, 14, 0, 0);
-        var column = new StackPanel { Children = { time, _row, _panelHost } };
+        var slash = PlayerUi.Text(24, color: PlayerUi.TextSecondary);
+        slash.Text = "/";
+        var time = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { _positionText, slash, _durationText } };
+        Line(_row, 5, _playButton.View, _nextButton.View, PlayerUi.Separator(), _danmakuButton.View, _danmakuSetup.View, new Grid(),
+            _episodesButton.View, _rateButton.View, _qualityButton.View, _subtitleButton.View, _audioButton.View, _muteButton.View,
+            PlayerUi.Separator(), _moreButton.View, _smallButton.View, _fullButton.View);
+        _row.Margin = new Thickness(-12, 6, -12, 0); // the icons, not their hover discs, line up with the timeline
+        _panelHost.Margin = new Thickness(0, 14, 0, 0);
+        var column = new StackPanel { Children = { time, _seekBar, _row, _panelHost } };
         _bar = new Border { Padding = new Thickness(28, 18, 28, 12), Child = column, Background = PlayerUi.Brush(0) };
         _bar.VerticalAlignment = VerticalAlignment.Bottom;
         _bar.Margin = new Thickness(PlayerUi.SafeH - 28, 0, PlayerUi.SafeH - 28, PlayerUi.SafeV - 12 - 12);
         _bar.SizeChanged += (_, _) => { PlaceSubtitles(); PlaceRightOverlays(); };
         HoverKeepsOsd(_bar);
         _osd.Children.Add(_bar);
+        BuildVolume();
 
         _seekBar.DragStarted += CancelPreviewSeek;
         _seekBar.KeyboardStep = Math.Max(1, _host.SeekSeconds());
         _seekBar.GotFocus += (_, _) => ShowOsd();
-        _volumeSlider.GotFocus += (_, _) => ShowOsd();
         _seekBar.Seek += SeekTo;
         _volumeSlider.Moved += f => SetVolume(f, unmute: true);
         _volumeSlider.Wheel += way => SetVolume((_muted ? 0 : _volume) + way * 0.05, unmute: true);
@@ -429,11 +432,83 @@ internal sealed partial class MpvPlayerPage : Grid
         _info.MaxWidth = Math.Max(0, _design.Width - 2 * PlayerUi.SafeH);
         _toast.Margin = new Thickness(0, 0, 0, Math.Max(0, (_design.Height - 58) * 0.07));
         _menu.CloseAll();
+        ShowVolumePop(false);
         PlaceSubtitles();
     }
 
     private Rect RectOf(FrameworkElement view) =>
         view.TransformToVisual(_design).TransformBounds(new Rect(0, 0, view.ActualWidth, view.ActualHeight));
+
+    /// <summary>Where a bar button's panel stands: centred over the button, above the times and the timeline.</summary>
+    private Rect Over(PlayerUi.IconButton button)
+    {
+        var at = RectOf(button.View);
+        var top = Math.Min(at.Top, RectOf(_positionText).Top);
+        return new Rect(at.X, top, at.Width, Math.Max(1, at.Bottom - top));
+    }
+
+    // ---- the upright volume slider over its button, while the pointer or the keyboard is there ----
+
+    private bool _overMute, _overVolume;
+
+    private void BuildVolume()
+    {
+        _volumeText.HorizontalAlignment = HorizontalAlignment.Center;
+        _volumeSlider.HorizontalAlignment = HorizontalAlignment.Center;
+        _volumeSlider.EnableVolumeKeys();
+        _volumePop = PlayerUi.Frost(PlayerUi.Popup(20, new Thickness(0, 14, 0, 18),
+            new StackPanel { Spacing = 14, Children = { _volumeText, _volumeSlider } }));
+        _volumePop.Width = 64;
+        _volumePop.HorizontalAlignment = HorizontalAlignment.Left;
+        _volumePop.VerticalAlignment = VerticalAlignment.Bottom;
+        _volumePop.Visibility = Visibility.Collapsed;
+        HoverKeepsOsd(_volumePop);
+        _osd.Children.Add(_volumePop);
+
+        // A moment to cross from the button to the slider and back.
+        var leave = DispatcherQueue.CreateTimer();
+        leave.IsRepeating = false;
+        leave.Interval = TimeSpan.FromMilliseconds(250);
+        void Leave()
+        {
+            leave.Stop();
+            leave.Start();
+        }
+        leave.Tick += (_, _) =>
+        {
+            if (!_closed && !_overMute && !_overVolume && !_volumeSlider.Dragging && _volumeSlider.FocusState != FocusState.Keyboard) ShowVolumePop(false);
+        };
+        // Its own tooltip would cover the slider.
+        ToolTipService.SetPlacement(_muteButton.View, Microsoft.UI.Xaml.Controls.Primitives.PlacementMode.Bottom);
+        _muteButton.View.PointerEntered += (_, _) => { _overMute = true; ShowVolumePop(true); };
+        _muteButton.View.PointerExited += (_, _) => { _overMute = false; Leave(); };
+        _volumePop.PointerEntered += (_, _) => _overVolume = true;
+        _volumePop.PointerExited += (_, _) => { _overVolume = false; Leave(); };
+        _volumeSlider.Released += Leave;
+        _volumeSlider.GotFocus += (_, _) => ShowOsd();
+        _volumeSlider.LostFocus += (_, _) => Leave();
+        _muteButton.View.PointerWheelChanged += (_, e) =>
+        {
+            e.Handled = true;
+            SetVolume((_muted ? 0 : _volume) + PlayerUi.Wheel(e, _muteButton.View) * 0.05, unmute: true);
+        };
+    }
+
+    private void ShowVolumePop(bool show)
+    {
+        if (!show)
+        {
+            _overMute = _overVolume = false;
+            if (_volumeSlider.FocusState == FocusState.Keyboard) Focus(FocusState.Programmatic);
+            _volumePop.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (_mini || _row.Visibility != Visibility.Visible || _volumePop.Visibility == Visibility.Visible) return;
+        var at = RectOf(_muteButton.View);
+        _volumePop.Margin = new Thickness(at.X + (at.Width - _volumePop.Width) / 2, 0, 0, Math.Max(0, _design.Height - at.Top + 2));
+        _volumePop.Visibility = Visibility.Visible;
+        _osd.UpdateLayout(); // the keyboard can only enter what is laid out
+    }
 
     // ---- opening ----
 
@@ -1646,6 +1721,7 @@ internal sealed partial class MpvPlayerPage : Grid
         ShowPointer(false);
         if (!_osdShown) return;
         _osdShown = _hoverControls = false;
+        ShowVolumePop(false);
         _osd.Opacity = 0;
         _osd.IsHitTestVisible = false;
         AfterOsd();
@@ -1908,7 +1984,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private void ShowDanmakuState()
     {
         UpdateMask();
-        _danmakuButton.Set("", DanmakuOn ? "弹幕设置（弹幕：开）" : "弹幕设置（弹幕：关）");
+        _danmakuButton.Set("", DanmakuOn ? "弹幕：开" : "弹幕：关");
         _danmakuButton.Draw();
     }
 
@@ -1974,6 +2050,7 @@ internal sealed partial class MpvPlayerPage : Grid
         var v = _muted ? 0 : _volume;
         var fill = v > 1 ? 0xFFFFB74D : 0xFFFFFFFF;
         _volumeSlider.Show(v, fill, fill);
+        _volumeText.Text = $"{Math.Round(v * 100)}";
         _muteButton.Set(v == 0 ? PlayerIcons.VolumeOff : v < 0.5 ? PlayerIcons.VolumeDown : PlayerIcons.VolumeUp, _muted ? "取消静音" : "静音");
     }
 
@@ -2374,24 +2451,26 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         _menu.CloseAll();
         ClosePanel();
+        ShowVolumePop(false);
         _seekBar.ShotHover(null);
         _seekThumb.Hide();
         _seekGlass.Visibility = Visibility.Collapsed;
         if (what != "small" && _info.Visibility == Visibility.Visible) ToggleInfo();
         ShowOsd();
-        if (what.StartsWith("more>", StringComparison.Ordinal))
+        if (what.StartsWith("rate>", StringComparison.Ordinal))
         {
-            // 「更多」 then a tap on each named row in turn, through the same path as the pointer.
-            OpenMoreMenu(RectOf(_moreButton.View), keyboard: false);
-            if (_adjuster is not null) throw new InvalidOperationException("Adjuster still covers playback settings");
+            // 「倍速」 then a tap on each named row in turn, through the same path as the pointer.
+            OpenRateMenu();
+            if (_adjuster is not null) throw new InvalidOperationException("Adjuster still covers the menu");
             foreach (var label in what.Split('>')[1..])
-                if (!_menu.ShotPick(label)) throw new InvalidOperationException($"更多 menu has no row 「{label}」");
+                if (!_menu.ShotPick(label)) throw new InvalidOperationException($"倍速 menu has no row 「{label}」");
             return;
         }
         switch (what)
         {
-            case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
-            case "picture": OpenMenu("画面增强 · 下次打开生效", PictureItems, RectOf(_moreButton.View), keyboard: true); break;
+            case "more": OpenMoreMenu(keyboard: true); break;
+            case "rate": OpenRateMenu(); break;
+            case "volume": ShowVolumePop(true); break;
             case "subtitles": OpenSubtitleMenu(); break;
             case "audio": OpenAudioMenu(); break;
             case "danmaku": OpenDanmakuMenu(); break;
@@ -2495,9 +2574,11 @@ internal static class PlayerSleep
     public static bool EndOfItem { get; set; }
     public static bool Active => Deadline is not null || EndOfItem;
     public static bool Due => Deadline is { } d && DateTime.UtcNow >= d;
-    public static void Clear() => (Deadline, EndOfItem) = (null, false);
-    public static void In(int minutes) => (Deadline, EndOfItem) = (DateTime.UtcNow.AddMinutes(minutes), false);
-    public static void AfterItem() => (Deadline, EndOfItem) = (null, true);
+    /// <summary>The preset behind <see cref="Deadline"/>, for the settings panel.</summary>
+    public static int? Minutes { get; private set; }
+    public static void Clear() => (Deadline, EndOfItem, Minutes) = (null, false, null);
+    public static void In(int minutes) => (Deadline, EndOfItem, Minutes) = (DateTime.UtcNow.AddMinutes(minutes), false, minutes);
+    public static void AfterItem() => (Deadline, EndOfItem, Minutes) = (null, true, null);
     public static string Label => EndOfItem ? "本集播完" : Deadline is { } d ? $"剩 {Math.Ceiling(Math.Max(0, (d - DateTime.UtcNow).TotalMinutes))} 分钟" : "关";
 }
 #endif
