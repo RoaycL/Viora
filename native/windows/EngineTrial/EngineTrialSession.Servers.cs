@@ -120,10 +120,10 @@ internal sealed partial class EngineTrialSession
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _sideRetryAt = new();
     private static readonly long SideRetryMs = (long)TimeSpan.FromMinutes(1).TotalMilliseconds;
 
-    private async Task<bool> SignInOther(ServerRecord record)
+    private async Task<bool> SignInOther(ServerRecord record, bool manual = false)
     {
         if (AccountOf(record.Id) is not null) return true;
-        if (_sideRetryAt.TryGetValue(record.Id, out var at) && at > Environment.TickCount64) return false;
+        if (!manual && _sideRetryAt.TryGetValue(record.Id, out var at) && at > Environment.TickCount64) return false;
         var opening = _opening.GetOrAdd(record.Id, id => Opening(id, OpenMode.Side));
         try { return await opening.Value.WaitAsync(SideTimeout); }
         catch (TimeoutException e)
@@ -225,11 +225,11 @@ internal sealed partial class EngineTrialSession
     internal sealed record ServerReply(string Id, ServerAccount? Owner, MediaItem[]? Items, EngineException? Error = null);
 
     private async Task<ServerReply> ReadServer(ServerRecord record, Func<ServerAccount, Task<MediaItem[]>> read, TimeSpan timeout,
-        Task<bool>? primaryReady)
+        Task<bool>? primaryReady, bool manual = false)
     {
         try
         {
-            if (primaryReady is null) await SignInOther(record);
+            if (primaryReady is null) await SignInOther(record, manual);
             else if (!await primaryReady || ServerId != record.Id) return new(record.Id, null, null);
         }
         catch (EngineException e) { return new(record.Id, null, null, e); }
@@ -666,7 +666,7 @@ internal sealed partial class EngineTrialSession
     public async Task SyncAgain(string id, bool full = true)
     {
         if (_store.Server(id) is not { IndexEnabled: true } record) return;
-        if (AccountOf(id) is null && !await ReadyFor(record)) throw new FormException("连不上这台服务器");
+        if (AccountOf(id) is null && !await ReadyFor(record, manual: true)) throw new FormException("连不上这台服务器");
         var scopes = IndexScopes();
         if (!scopes.TryGetValue(id, out var scope)) return;
         _store.BindIndexAccounts(scopes);
@@ -677,13 +677,13 @@ internal sealed partial class EngineTrialSession
         Count(id);
     }
 
-    private async Task<bool> ReadyFor(ServerRecord record)
+    private async Task<bool> ReadyFor(ServerRecord record, bool manual = false)
     {
         if (!VioraEngineMethods.ParentalServerVisible(record)) return false;
         if (AccountOf(record.Id) is not null) return true;
-        if (_restoring is { IsCompleted: false } && _primaryId != record.Id) return await SignInOther(record);
+        if ((manual || _restoring is { IsCompleted: false }) && _primaryId != record.Id) return await SignInOther(record, manual);
         await Ready();
-        return await SignInOther(record);
+        return await SignInOther(record, manual);
     }
 
     public void Move(string id, int by)

@@ -268,6 +268,7 @@ var (listener2, port2) = Listen();
 using var _2 = listener2;
 var address2 = $"http://127.0.0.1:{port2}";
 var secondRequests = 0;
+var failSideViews = false;
 var sideHistoryName = "Planet Earth";
 var secondServer = Serve(listener2, shutdown.Token,
     async ctx =>
@@ -293,6 +294,7 @@ var secondServer = Serve(listener2, shutdown.Token,
         else if (token != "tok-2") status = 401;
         else if (path == "/emby/Items/b1/PlaybackInfo")
             reply = new { PlaySessionId = "side", MediaSources = new[] { new { Id = "side-file", Container = "mp4", Protocol = "File", SupportsDirectPlay = true } } };
+        else if (path == "/emby/Users/u2/Views" && Volatile.Read(ref failSideViews)) status = 503;
         else if (path == "/emby/Users/u2/Views")
             reply = new { Items = new[] { new { Id = "libB", Name = "纪录片", CollectionType = "movies" } }, TotalRecordCount = 1 };
         else if (path == "/emby/Users/u2/Items/Resume" && Volatile.Read(ref holdResume))
@@ -582,6 +584,16 @@ try
             done = trial.Downloads(downloads).Entries().FirstOrDefault(e => e.Id == started.Id && e.State == DownloadState.Done);
         }
         Check(done is not null && File.ReadAllText(done.Path) == "VIDEO-BYTES-0123456789", "download finishes");
+        var staleRead = started with { State = DownloadState.Downloading, ProgressSeq = 7, Received = 15 };
+        var resetPulse = new DownloadPulse(started.Id, started.AddedMs, 9, 4, 22);
+        var resetRead = resetPulse.Merge(staleRead);
+        Check(resetRead is { ProgressSeq: 9, Received: 4 } &&
+            ReferenceEquals((resetPulse with { Sequence = 8, Received = 20 }).Merge(resetRead), resetRead),
+            "a newer restart beats a slow list read and a delayed pre-restart callback even with fewer bytes");
+        Check(ReferenceEquals(resetPulse.Merge(done!), done) &&
+            ReferenceEquals((resetPulse with { AddedMs = started.AddedMs - 1 }).Merge(staleRead), staleRead) &&
+            !trial.Downloads(downloads).RemoveIfCurrent(started.Id, started.AddedMs, DownloadState.Downloading),
+            "a stale progress or cancel cannot modify a completed or re-created job");
         Check(await trial.ToggleDownload(choice, downloads) == DownloadAction.OpenDownloads && trial.DownloadOf(choice, downloads)?.Id == done!.Id,
             "pressing a completed download opens Downloads without restarting or replacing the task");
         var selectedDownload = new ServerItem(choice.ServerId, choice.Item);
@@ -618,7 +630,7 @@ try
         Check(EngineTrialSession.DownloadCaption(done!).EndsWith("已下载"), "download caption");
         try { await trial.ResumeAnywhere(done! with { Account = "other-user" }, downloads); Check(false, "cross-account resume"); }
         catch (FormException e) { Check(e.Message.Contains("账号"), "a stale download row cannot resume with another user's sign-in"); }
-        trial.Downloads(downloads).Remove(done!.Id);
+        Check(trial.Downloads(downloads).RemoveIfCurrent(done!.Id, done.AddedMs, done.State), "confirmed file deletion");
         trial.CloseDownloads(); // the process-wide downloader holds the database open (Windows locks it)
 
 #if VIORA_RELEASE
@@ -1355,6 +1367,23 @@ try
             Check(staleIndex.Length == 0 && refreshed.Select(i => i.ServerId).ToHashSet().SetEquals([a.Id, b.Id]),
                 "retry clears the index warning independently of history");
             lock (seen) Check(!seen.Any(r => r.Contains("/emby/Users/u1/")), "retrying the failed side never wakes the healthy primary");
+            foreach (var retryHistory in new[] { true, false })
+            {
+                trial.SignOut();
+                Volatile.Write(ref failSideViews, true);
+                try { await trial.ContinueWatching(missed: ids => staleHistory = ids, retry: new HashSet<string> { b.Id }); }
+                finally { Volatile.Write(ref failSideViews, false); }
+                Check(staleHistory.SequenceEqual([b.Id]), "a cold side restore failure leaves a manual retry");
+                beforeSecond = Volatile.Read(ref secondRequests);
+                lock (seen) seen.Clear();
+                if (retryHistory)
+                    await trial.ContinueWatching(missed: ids => staleHistory = ids, retry: staleHistory.ToHashSet());
+                else
+                    await trial.RecentlyAdded(status: (ids, _) => staleHistory = ids, retry: staleHistory.ToHashSet());
+                lock (seen) Check(staleHistory.Count == 0 && Volatile.Read(ref secondRequests) > beforeSecond && seen.Count == 0,
+                    $"manual {(retryHistory ? "history" : "index")} retry reaches only the recovered side during automatic backoff");
+            }
+            await trial.Ready();
         }
         finally { Volatile.Write(ref holdResume, false); }
         var scope = trial.HomeScope;

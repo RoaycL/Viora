@@ -85,6 +85,8 @@ pub struct DownloadEntry {
     pub played: bool,
     pub progress_ms: Option<i64>,
     pub added_ms: i64,
+    /// Only meaningful while Downloading. Orders live callbacks and async list snapshots.
+    pub progress_seq: u64,
 }
 
 impl DownloadEntry {
@@ -188,7 +190,14 @@ impl Store {
 pub trait DownloadListener: Send + Sync {
     fn changed(&self);
     /// Transfer-only event. The task and its state have not changed.
-    fn progress(&self, id: String, received: i64, total: Option<i64>);
+    fn progress(
+        &self,
+        id: String,
+        added_ms: i64,
+        progress_seq: u64,
+        received: i64,
+        total: Option<i64>,
+    );
 }
 
 /// `剧名 S1E2 标题 [条目 ID].扩展名`, without characters file systems refuse.
@@ -428,12 +437,15 @@ struct Inner {
     hold: bool,
     pause_while_playing: bool,
     speed_limit: u32,
+    last_added_ms: i64,
+    progress_seq: u64,
 }
 
 impl Inner {
     fn update_progress(&self, entries: &mut [DownloadEntry]) {
         if let Some(a) = self.active.as_ref().filter(|a| a.cancel.is_some()) {
             if let Some(e) = entries.iter_mut().find(|e| e.id == a.id) {
+                e.progress_seq = self.progress_seq;
                 e.received = a.received;
                 e.total = a.total;
             }
@@ -490,6 +502,7 @@ impl Downloads {
             played: r.get::<_, i64>("played")? != 0,
             progress_ms: r.get("progress_ms")?,
             added_ms: r.get("added_ms")?,
+            progress_seq: 0,
         })
     }
 
@@ -642,6 +655,7 @@ impl Downloads {
             .map_err(|_| Error::InvalidArgument("downloads require a Tokio runtime".into()))?;
         self.set_state(&entry.id, DownloadState::Downloading)?;
         let (tx, rx) = oneshot::channel();
+        inner.progress_seq += 1;
         inner.active = Some(Active {
             id: entry.id.clone(),
             cancel: Some(tx),
@@ -777,6 +791,7 @@ impl Downloads {
             }
             active.received = received;
             active.total = total;
+            inner.progress_seq += 1;
             // An old .part has already been truncated. Bind the new tag
             // before writing any bytes so a restart cannot mix versions.
             self.store.conn().execute(
@@ -800,7 +815,7 @@ impl Downloads {
                 .ok_or("响应超出声明的下载长度")?;
             std::io::Write::write_all(&mut file, &chunk)
                 .map_err(|e| format!("写入文件失败：{e}"))?;
-            let limit = {
+            let (limit, seq) = {
                 let mut inner = self.lock();
                 let active = inner
                     .active
@@ -813,7 +828,8 @@ impl Downloads {
                     self.set_progress(&entry.id, received, total)
                         .map_err(|e| e.to_string())?;
                 }
-                inner.speed_limit
+                inner.progress_seq += 1;
+                (inner.speed_limit, inner.progress_seq)
             };
             // A new limit counts from now, not from bytes received at the old one.
             if limit != base_limit {
@@ -836,7 +852,7 @@ impl Downloads {
             if last_notify.elapsed().as_millis() > NOTIFY_EVERY_MS {
                 last_notify = Instant::now();
                 if let Some(listener) = self.listener() {
-                    listener.progress(entry.id.clone(), received, total);
+                    listener.progress(entry.id.clone(), entry.added_ms, seq, received, total);
                 }
             }
         }
@@ -869,6 +885,42 @@ impl Downloads {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    fn remove_checked(
+        &self,
+        id: String,
+        expected: Option<(i64, DownloadState)>,
+    ) -> Result<bool, Error> {
+        let mut inner = self.lock();
+        let Some(e) = self.get(&id)? else {
+            return Ok(false);
+        };
+        if expected.is_some_and(|key| key != (e.added_ms, e.state)) {
+            return Ok(false);
+        }
+        self.store
+            .conn()
+            .execute("DELETE FROM downloads WHERE id = ?1", [&id])
+            .map_err(storage)?;
+        if let Some(a) = inner.active.as_mut().filter(|a| a.id == id) {
+            drop(a.cancel.take());
+        }
+        inner.requests.remove(&id);
+        let path = if e.state == DownloadState::Done {
+            PathBuf::from(e.path)
+        } else {
+            part(&e.path)
+        };
+        let result = match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(Error::Storage(format!("download file removal: {e}")))
+            }
+            _ => Ok(()),
+        };
+        drop(inner);
+        self.notify();
+        result.map(|_| true)
     }
 
     fn update_hold(self: &Arc<Self>, playing: Option<bool>, pause: Option<bool>) {
@@ -936,7 +988,9 @@ impl Downloads {
             listener: Mutex::new(None),
             http,
         });
-        for e in this.all()? {
+        let existing = this.all()?;
+        this.lock().last_added_ms = existing.last().map_or(0, |row| row.added_ms);
+        for e in existing {
             if e.state == DownloadState::Done {
                 if !Path::new(&e.path)
                     .try_exists()
@@ -1025,6 +1079,8 @@ impl Downloads {
         // External subtitle addresses can carry tokens and don't work offline.
         stored.streams.retain(|s| !s.is_external);
         let path = self.unique_path(&file_name(&item, &stored))?;
+        // A removed job can be re-added with the same ID within one clock tick.
+        inner.last_added_ms = now_ms().max(inner.last_added_ms.saturating_add(1));
         let entry = DownloadEntry {
             id: id.clone(),
             server_id,
@@ -1039,7 +1095,8 @@ impl Downloads {
             position_ms: 0,
             played: false,
             progress_ms: None,
-            added_ms: now_ms(),
+            added_ms: inner.last_added_ms,
+            progress_seq: 0,
         };
         let item_json =
             serde_json::to_string(&entry.item).map_err(|e| Error::Storage(e.to_string()))?;
@@ -1115,32 +1172,18 @@ impl Downloads {
 
     /// Deletes the download and its files.
     pub fn remove(&self, id: String) -> Result<(), Error> {
-        let mut inner = self.lock();
-        let Some(e) = self.get(&id)? else {
-            return Ok(());
-        };
-        self.store
-            .conn()
-            .execute("DELETE FROM downloads WHERE id = ?1", [&id])
-            .map_err(storage)?;
-        if let Some(a) = inner.active.as_mut().filter(|a| a.id == id) {
-            drop(a.cancel.take());
-        }
-        inner.requests.remove(&id);
-        let path = if e.state == DownloadState::Done {
-            PathBuf::from(e.path)
-        } else {
-            part(&e.path)
-        };
-        let result = match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(Error::Storage(format!("download file removal: {e}")))
-            }
-            _ => Ok(()),
-        };
-        drop(inner);
-        self.notify();
-        result
+        self.remove_checked(id, None).map(|_| ())
+    }
+
+    /// Delete only the incarnation and state the user acted on. A completed
+    /// file requires fresh confirmation, even if the job was just transferring.
+    pub fn remove_if_current(
+        &self,
+        id: String,
+        added_ms: i64,
+        state: DownloadState,
+    ) -> Result<bool, Error> {
+        self.remove_checked(id, Some((added_ms, state)))
     }
 
     /// The finished download of this item (this version when given) for

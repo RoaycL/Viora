@@ -280,7 +280,7 @@ internal sealed partial class EngineTrialSession
         async Task<ServerReply> Fetch(ServerRecord r)
         {
             if (offline.Contains(r.Id)) return new(r.Id, null, null);
-            var reply = await ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null);
+            var reply = await ReadServer(r, read, SideTimeout * 2, r.Id == primary ? ready : null, manual: retry is not null);
             if (kind != FeedKind.Favorites && Current(reply)) ApplyBookmarks(ScopeOf(r.Id), reply.Items!);
             return reply;
         }

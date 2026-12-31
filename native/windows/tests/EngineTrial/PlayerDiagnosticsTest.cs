@@ -62,6 +62,11 @@ internal static class PlayerDiagnosticsTest
             "a same-resolution file switch discards unfinished timing windows");
 
         var grid = new PersonMaskGrid(new float[192 * 192], 9, 1000, 2000);
+        check(!PersonMaskGrid.CaptureDue(124, 500) && !PersonMaskGrid.CaptureDue(125, 125) &&
+            PersonMaskGrid.CaptureDue(125, 250) && PersonMaskGrid.CaptureDue(250, 0),
+            "2x sampling advances with the media clock, bounded at eight per second");
+        check(PersonMaskGrid.EdgeLanes(12, 1000, 40) == 5 && PersonMaskGrid.EdgeLanes(2, 1000, 40) == 2,
+            "stale detections restrict live and incoming lanes to the same outer band");
         check(grid.Fresh(9, 1250, 2250) && !grid.Fresh(9, 1250, 2500) &&
             !grid.Fresh(9, 1510, 2000) && !grid.Fresh(9, 1100, 1000) && !grid.Fresh(10, 1010, 2010),
             "person masks expire on double speed, wall time, backward seek or a new playback generation");

@@ -486,7 +486,7 @@ internal sealed partial class ShellWindow
                     search.Run("a");
                     box.Text = "";
                     await Shot("8a-search-cleared", 3);
-                    if (Find<Button>(search, b => AutomationProperties.GetName(b) == "清除最近搜索") is null)
+                    if (Find<Button>(search, b => AutomationProperties.GetName(b) == "清除当前范围的最近搜索") is null)
                         throw new InvalidOperationException("Clearing search did not restore recent searches");
                 }
                 SelectPage(ShellPage.Downloads);
@@ -668,6 +668,7 @@ internal sealed partial class ShellWindow
                 if (testInput)
                 {
                     await VerifyWallLifetime(Note, Path.Combine(dir, "1-home.png"));
+                    await VerifyRowNavigation();
                     await VerifyHomeHover();
                 }
                 Note("done");
@@ -681,6 +682,53 @@ internal sealed partial class ShellWindow
             finally
             {
                 Close();
+            }
+
+            async Task VerifyRowNavigation()
+            {
+                var ids = Enumerable.Range(1, 12).Select(i => $"shelf{i}").ToArray();
+                var page = new EngineHomeSurface(ids, "resume") { PendingAnchor = (ids[8], 0) };
+                var first = 0;
+                var restored = 0;
+                foreach (var id in ids) page.Waiting(id, id, MediaCardShape.Poster);
+                page.WhenNear(ids[0], () => first++);
+                page.WhenNear(ids[8], () => restored++);
+                _root.Children.Add(page);
+                try
+                {
+                    for (int i = 0; i < 30 && restored == 0; i++) await Task.Delay(100);
+                    if (first != 0 || restored != 1) throw new InvalidOperationException($"Home restore requests: first={first}, target={restored}");
+                    var cards = new MediaRow("复测", MediaCardShape.Poster, [new MediaCard("a", "原卡片", () => { })]);
+                    page.Row(ids[8], cards, () => { });
+                    page.UpdateLayout();
+                    var card = Find<Button>(page, b => AutomationProperties.GetName(b) == "原卡片");
+                    if (card?.Focus(FocusState.Keyboard) != true || !page.Navigate(Windows.System.VirtualKey.Right) ||
+                        FocusManager.GetFocusedElement(_root.XamlRoot) is not Button retry || AutomationProperties.GetName(retry) != "重试未更新的库")
+                        throw new InvalidOperationException("Home retry is unreachable by arrow key");
+                    page.Row(ids[8], cards);
+                    if (!ReferenceEquals(FocusManager.GetFocusedElement(_root.XamlRoot), card))
+                        throw new InvalidOperationException("Home retry lost its original card");
+                }
+                finally { _root.Children.Remove(page); }
+                var detail = new EngineDetailSurface("long-season");
+                var episodes = Enumerable.Range(1, 1000).Where(i => i != 900)
+                    .Select(i => new MediaCard($"1/{i}", $"E{i}", () => { })).ToList();
+                detail.Episodes(new MediaRow("第一季", MediaCardShape.Landscape, episodes), show: "1/1", latest: 1000);
+                _root.Children.Add(detail);
+                try
+                {
+                    for (int i = 0; i < 30 && !detail.IsLoaded; i++) await Task.Delay(100);
+                    var box = Find<TextBox>(detail, t => t.PlaceholderText == "输入集号") ?? throw new InvalidOperationException("Missing jump field");
+                    box.Text = "900";
+                    Invoke(Find<Button>(detail, b => AutomationProperties.GetName(b) == "定位")!);
+                    for (int i = 0; i < 20 && Find<TextBlock>(detail, b => b.Text == "本季没有这一集") is null; i++) await Task.Delay(50);
+                    if (Find<TextBlock>(detail, b => b.Text == "本季没有这一集") is null) throw new InvalidOperationException("Missing episode silently skipped");
+                    Invoke(Find<Button>(detail, b => AutomationProperties.GetName(b) == "最新可播")!);
+                    for (int i = 0; i < 20 && Find<Button>(detail, b => AutomationProperties.GetName(b) == "E1000") is null; i++) await Task.Delay(50);
+                    if (FocusManager.GetFocusedElement(_root.XamlRoot) is not Button last || AutomationProperties.GetName(last) != "E1000")
+                        throw new InvalidOperationException("Long season jump did not focus the requested episode");
+                }
+                finally { _root.Children.Remove(detail); }
             }
 
             async Task VerifyHomeHover()

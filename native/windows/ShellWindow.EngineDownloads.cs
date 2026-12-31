@@ -20,10 +20,10 @@ internal sealed partial class ShellWindow
         private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher = shell.DispatcherQueue;
         private int _waiting;
 
-        public void Progress(string id, long received, long? total) =>
+        public void Progress(string id, long addedMs, ulong progressSeq, long received, long? total) =>
             _dispatcher.TryEnqueue(() =>
             {
-                if (!shell._exiting) (shell._enginePage as DownloadsPage)?.Progress(id, received, total);
+                if (!shell._exiting) (shell._enginePage as DownloadsPage)?.Progress(new(id, addedMs, progressSeq, received, total));
             });
 
         public void Changed()
@@ -131,10 +131,18 @@ internal sealed partial class ShellWindow
         private string[] _order = [];
         public override void Return() => Draw();
 
-        public void Progress(string id, long received, long? total)
+        // One transfer at a time. Keep its latest notification even if the
+        // first read is in flight and no controls have been created yet.
+        private DownloadPulse _latest;
+        public void Progress(DownloadPulse pulse)
         {
-            if (_blocks.TryGetValue(id, out var block) && block.Item is { State: DownloadState.Downloading } row)
-                Fill(block, row with { Received = received, Total = total });
+            if (pulse.Sequence <= _latest.Sequence) return;
+            _latest = pulse;
+            if (_blocks.TryGetValue(pulse.Id, out var block) && block.Item is { } row)
+            {
+                var latest = pulse.Merge(row);
+                if (!ReferenceEquals(row, latest)) Fill(block, latest);
+            }
         }
 
         public async void Draw()
@@ -156,12 +164,16 @@ internal sealed partial class ShellWindow
                 {
                     _again = false;
                     var audience = shell.Engine.DownloadAudience;
-                    var (rows, pauses) = await Task.Run(() => (engine.DownloadsShown(Dir), engine.PauseWhilePlaying));
+                    var (rows, pauses, speed, held) = await Task.Run(() =>
+                    {
+                        var queue = engine.Downloads(Dir);
+                        return (engine.DownloadsShown(Dir), engine.PauseWhilePlaying, queue.SpeedLimit(), queue.WaitingForPlayback());
+                    });
                     if (!shell.Showing(this)) return;
                     if (audience != shell.Engine.DownloadAudience) _again = true;
                     if (_again) continue;
-                    DrawSwitches(Queue.SpeedLimit(), pauses);
-                    Apply(rows);
+                    DrawSwitches(speed, pauses);
+                    Apply(rows, held);
                 } while (_again);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -180,10 +192,10 @@ internal sealed partial class ShellWindow
             finally { _reading = false; }
         }
 
-        private void Apply(IReadOnlyList<DownloadEntry> entries)
+        private void Apply(IReadOnlyList<DownloadEntry> entries, bool held)
         {
             _note.Text = entries.Count == 0 ? "在详情页按「下载」，没有网络时也能在这里看" : $"已下载 {entries.Count(e => e.State == DownloadState.Done)} 个 · 共 {entries.Count} 个";
-            _held.Visibility = Queue.WaitingForPlayback() ? Visibility.Visible : Visibility.Collapsed;
+            _held.Visibility = held ? Visibility.Visible : Visibility.Collapsed;
 
             foreach (var gone in _blocks.Keys.Except(entries.Select(e => e.Id)).ToList())
             {
@@ -210,7 +222,7 @@ internal sealed partial class ShellWindow
                     _list.Children.Remove(block.View);
                     _list.Children.Insert(i, block.View);
                 }
-                Fill(block, entries[i]);
+                Fill(block, _latest.Merge(entries[i]));
             }
             if (_order.SequenceEqual(entries.Select(e => e.Id))) return;
             _order = entries.Select(e => e.Id).ToArray();
@@ -301,7 +313,11 @@ internal sealed partial class ShellWindow
             // A finished file is gone for good; one still on its way starts again with a click.
             if (entry.State == DownloadState.Done && !await Ask("删除下载的文件？", $"《{EngineTrialSession.Caption(entry.Item)}》会从这台电脑上删除，要看的话得重新下载。", "删除", PlayerIcons.DeleteForever, dangerous: true)) return;
             var queue = Queue;
-            try { await Task.Run(() => queue.Remove(entry.Id)); }
+            try
+            {
+                var removed = await Task.Run(() => queue.RemoveIfCurrent(entry.Id, entry.AddedMs, entry.State));
+                if (!removed && shell.Showing(this)) shell.SayOnHome("下载状态已变更，请重新选择操作");
+            }
             catch (EngineException e) { shell.SayOnHome(EngineTrialSession.Describe(e)); }
             Draw();
         }

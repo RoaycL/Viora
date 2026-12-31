@@ -138,7 +138,13 @@ internal sealed class DanmakuLayer : Canvas
         // Use one immutable detection for the whole composition pass. Its
         // coordinates include the bars and use the full video panel height.
         var frame = PersonMask?.Current;
-        bool edgeOnly = PersonMask is not null && frame is null;
+        if (PersonMask is not null && frame is null)
+        {
+            // Retire comments already in central lanes as well as limiting
+            // new ones. Clearing their old clip would expose them over faces.
+            scrollLanes = PersonMaskGrid.EdgeLanes(scrollLanes, height, lineHeight);
+            fixedLanes = Math.Min(scrollLanes, fixedLanes);
+        }
         ulong Blocked(double y) => frame is { Occupied: true } ? frame.Blocked(y, lineHeight, height) : 0;
         if (_scrollTail.Length < scrollLanes) Array.Resize(ref _scrollTail, scrollLanes);
         if (_topTail.Length < fixedLanes)
@@ -183,7 +189,6 @@ internal sealed class DanmakuLayer : Canvas
             int? best = null;
             int fewest = 64;
             int available = scroll ? scrollLanes : fixedLanes;
-            if (edgeOnly) available = Math.Min(available, Math.Max(1, (int)(height * 0.20 / lineHeight)));
             for (var lane = 0; lane < available; lane++)
             {
                 var tail = tails[lane];

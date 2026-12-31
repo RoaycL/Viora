@@ -51,6 +51,8 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private readonly Dictionary<string, Grid> _places = [];
     private readonly Dictionary<string, string> _filled = [];
     private readonly Dictionary<string, Action> _deferred = [];
+    internal (string Row, double Offset)? PendingAnchor { get; set; }
+    private double? _initialOffset;
     internal IReadOnlyDictionary<string, string> Quality { private get; set; } = new Dictionary<string, string>();
     private Border? _heroQuality;
     private readonly string _wide;
@@ -161,6 +163,11 @@ internal sealed class EngineHomeSurface : EngineRowsPage
             _rest.Tick += Rest;
             _settle.Tick += Settle;
             _restore.Tick += Restore;
+            if (PendingAnchor is { } anchor)
+            {
+                RestoreAnchor(anchor);
+                PendingAnchor = null;
+            }
             VisibilityChanged();
         };
         Unloaded += (_, _) =>
@@ -367,14 +374,28 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         }
         _headings[id].Text = row.Title;
         _counts[id] = $"{row.Title} {row.Cards.Count}";
+        const string retryKey = "home:retry";
         var place = _places[id];
-        if (place.Children.Count > 1) place.Children.RemoveAt(1);
+        if (place.Children.Count <= 1 && retry is null) return;
+        if (CardRows.FirstOrDefault(r => r.Id == id) is not { } active) return;
+        if (place.Children.Count > 1)
+        {
+            var old = (Button)place.Children[1];
+            active.HeaderAction = null;
+            active.Stops.RemoveAll(stop => ReferenceEquals(stop.Target, old));
+            if (active.Remembered == retryKey) active.Remembered = null;
+            if (old.FocusState != FocusState.Unfocused) active.Entry()?.Focus(FocusState.Programmatic);
+            place.Children.RemoveAt(1);
+        }
         if (retry is not null)
         {
             var button = Chip("重试未更新的库", false, retry);
             button.Margin = new Thickness(0, 0, Right, 0);
             button.HorizontalAlignment = HorizontalAlignment.Right;
             button.VerticalAlignment = VerticalAlignment.Top;
+            active.Stops.Add((retryKey, button));
+            active.HeaderAction = button;
+            Follow(active, retryKey, button);
             place.Children.Add(button);
         }
     }
@@ -389,6 +410,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     public (string Row, double Offset)? ReadAnchor()
     {
+        if (PendingAnchor is not null) return PendingAnchor;
         if (Scroll.VerticalOffset < 1 || Column.XamlRoot is not { } root) return null;
         foreach (var id in _order)
         {
@@ -400,24 +422,25 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         return null;
     }
 
-    public void RestoreAnchor((string Row, double Offset) anchor)
+    private void RestoreAnchor((string Row, double Offset) anchor)
     {
         var place = _places[anchor.Row];
         if (place.Visibility != Visibility.Visible || Column.XamlRoot is not { } root || !ReferenceEquals(place.XamlRoot, root)) return;
         Scroll.UpdateLayout();
         var y = place.TransformToVisual(Column).TransformPoint(new Point()).Y + anchor.Offset;
-        Scroll.ChangeView(null, Math.Clamp(y, 0, Scroll.ScrollableHeight), null, true);
+        _initialOffset = Math.Clamp(y, 0, Scroll.ScrollableHeight);
+        if (!Scroll.ChangeView(null, _initialOffset, null, true)) _initialOffset = null;
     }
 
     private void LoadNear()
     {
-        if (_deferred.Count == 0 || !IsLoaded || _covered || Visibility != Visibility.Visible ||
+        if (PendingAnchor is not null || _deferred.Count == 0 || !IsLoaded || _covered || Visibility != Visibility.Visible ||
             _height <= 0 || Column.XamlRoot is not { } root) return;
         foreach (var id in _deferred.Keys.ToArray())
         {
             var place = _places[id];
             if (place.ActualHeight <= 0 || !ReferenceEquals(place.XamlRoot, root)) continue;
-            var y = place.TransformToVisual(Column).TransformPoint(new Point()).Y - Scroll.VerticalOffset;
+            var y = place.TransformToVisual(Column).TransformPoint(new Point()).Y - (_initialOffset ?? Scroll.VerticalOffset);
             if (y <= _height + 480 && y + place.ActualHeight >= -480 && _deferred.Remove(id, out var run)) run();
         }
     }
@@ -594,6 +617,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     protected override void Scrolled()
     {
+        _initialOffset = null;
         LoadNear();
         StopTrailer();
         Arm();

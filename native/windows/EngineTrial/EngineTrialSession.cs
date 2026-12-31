@@ -50,6 +50,15 @@ internal sealed class MemoryVault : ISecretVault
 
 internal sealed record SavedServer(ServerKind Kind, string Address, string Username);
 
+// Snapshots and progress arrive on different paths. A legitimate restart can
+// decrease the byte count, so order them by the transfer sequence instead.
+internal readonly record struct DownloadPulse(string Id, long AddedMs, ulong Sequence, long Received, long? Total)
+{
+    internal DownloadEntry Merge(DownloadEntry row) =>
+        row.State == DownloadState.Downloading && row.Id == Id && row.AddedMs == AddedMs && Sequence > row.ProgressSeq
+            ? row with { ProgressSeq = Sequence, Received = Received, Total = Total } : row;
+}
+
 /// <summary>One stream for the system player plus what the progress reports need.</summary>
 internal sealed record TrialPlayback(
     string Title, string Url, IReadOnlyDictionary<string, string> Headers, long StartMs,
@@ -85,6 +94,20 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
     private volatile bool _closed;
 
     public void RequireOpen() => ObjectDisposedException.ThrowIf(_closed, this);
+
+    // The relay records a 429 against its upstream URL, not the localhost
+    // address handed to mpv. A decoder fallback keeps the original session.
+    private string? _transcodeSource;
+
+    public async Task<string> TranscodeAddress(TrialPlayback fallback)
+    {
+        var address = await Address(fallback.Url, fallback.Headers);
+        _transcodeSource = fallback.Url;
+        return address;
+    }
+
+    public uint RetrySeconds(string direct, bool transcoded) =>
+        VioraEngineMethods.StreamRetrySeconds(transcoded ? _transcodeSource ?? direct : direct);
 
     public async Task<string> VideoAddress(TrialPlayback playback)
     {

@@ -25,6 +25,12 @@ internal static class AggregationTest
             var path = request.Url!.AbsolutePath.Replace("/emby/", "/");
             var show = "s" + name;
             var conflict = new { Tmdb = name == "B" ? "101" : "100", Imdb = "tt1234567" };
+            if (path == "/limited.mp4")
+            {
+                context.Response.StatusCode = 429;
+                context.Response.Headers["Retry-After"] = "30";
+                return;
+            }
             if (path == "/video.mp4")
             {
                 var video = "VIDEO-BYTES-0123456789"u8.ToArray();
@@ -152,6 +158,15 @@ internal static class AggregationTest
             check(trial.Mark(a, ep).IsEmpty && trial.MarkCount == 0, "both copies edit the same season mark");
             using var info = await trial.Versions(new ServerItem(a, ep));
             var stream = await trial.Open(info);
+            var limited = stream with
+            {
+                Url = servers.Last().Prefixes.Single() + "limited.mp4",
+                Headers = new Dictionary<string, string> { ["X-Fixture"] = "relay" },
+            };
+            using (var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) })
+            using (var response = await http.GetAsync(await info.TranscodeAddress(limited)))
+                check((int)response.StatusCode == 429 && info.RetrySeconds(stream.Url, true) > 0 &&
+                    info.RetrySeconds(stream.Url, false) == 0, "a transcoded relay reports its own cooldown without blocking the direct source");
             var queue = await trial.PlaybackQueue(stream);
             check(queue.Items.Select(e => e.Item.Id).SequenceEqual(["epA1", "epB2", "epA3"]) && queue.Next?.Is(b, "epB2") == true,
                 "player queues B's missing episode before A's third episode");
@@ -206,10 +221,22 @@ internal static class AggregationTest
                 MediaItem[] selected = [ep, ep with { Id = "epA2", EpisodeNumber = 2 }, ep with { Id = "epA21", SeasonNumber = 2 }];
                 foreach (var item in selected)
                     await downloads.Add(a, queue.Current.Owner, item, stream.Source with { ItemId = item.Id }, request);
+                await downloads.Add(b, queue.Next!.Owner, otherEpisode, stream.Source with { ItemId = otherEpisode.Id }, request);
                 for (var i = 0; i < 100 && downloads.Entries().Any(d => d.State != DownloadState.Done); i++)
                     await Task.Delay(50);
                 TrialPlayback Local(string id) => EngineTrialSession.Offline(
                     downloads.Entries().Single(d => d.Item.Id == id && d.State == DownloadState.Done));
+                var localNext = Local("epB2");
+                check(await trial.LocalPlayback(new(b, otherEpisode with { EpisodeNumber = 8 }), null, null) is null &&
+                    await trial.LocalPlayback(new(b, otherEpisode with { SeriesId = "different" }), null, null) is null &&
+                    await trial.LocalPlayback(new(b, otherEpisode with { SeasonNumber = null }), null, null) is { Offline: true } &&
+                    await trial.LocalPlayback(new(b, otherEpisode), null, null, localNext.Download) is { Offline: true },
+                    "an old download with a reused item ID cannot replace a different episode, while sparse and manual copies still play");
+                check(trial.VerifiedNext(queue, stream, localNext) &&
+                    !trial.VerifiedNext(queue, stream, EngineTrialSession.Offline(localNext.Download! with { Account = "other" })) &&
+                    !trial.VerifiedNext(queue, stream, EngineTrialSession.Offline(localNext.Download! with
+                        { Item = localNext.Item with { EpisodeNumber = 3 } })),
+                    "subtitle off follows a verified downloaded next episode, never a reused ID or another account");
                 var firstLocal = await trial.PlaybackQueue(Local("epA1"));
                 var lastLocal = await trial.PlaybackQueue(Local("epA2"));
                 check(firstLocal.Incomplete && firstLocal.Next?.Number == 2 &&

@@ -778,6 +778,9 @@ internal sealed partial class ShellWindow
                 var anchor = _last;
                 do
                 {
+                    // A partial restore owns the pages already read. Retry only
+                    // the interrupted request, without spending the page budget again.
+                    _next = start;
                     page = await shell.Engine.LibraryPageOf(server, library, (LibrarySort)_sort, start);
                     if (generation != _generation || !shell.Showing(this)) return;
                     if (!page.Paged) break;
@@ -793,7 +796,7 @@ internal sealed partial class ShellWindow
                 if (generation != _generation || !shell.Showing(this)) return;
                 _loading = false;
                 _failed = true;
-                if (initial && _first > 0) { Restart(0); return; }
+                if (initial && _first > 0 && e is EngineException.InvalidArgument) { Restart(0); return; }
                 var id = initial ? "wall" : "retry";
                 Set(initial ? _body! : _retry!, Failure(id, EngineTrialSession.Describe(e), () => _ = Fill()));
                 return;

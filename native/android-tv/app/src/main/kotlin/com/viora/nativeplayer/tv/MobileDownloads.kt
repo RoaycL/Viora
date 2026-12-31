@@ -25,18 +25,20 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
         AlertDialog.Builder(this).setTitle("删除下载？")
             .setMessage("将移除此设备上的《${PlayerRules.title(entry.item)}》及下载文件。")
             .setNegativeButton("取消", null)
-            .setPositiveButton("删除") { _, _ -> work { queue.remove(browser.currentDownload(entry.id, downloadDir).id) } }.show()
+            .setPositiveButton("删除") { _, _ -> work { browser.removeDownload(entry, downloadDir) } }.show()
     }
     val updates = Channel<Unit>(Channel.CONFLATED)
     work {
         // Only one transfer runs at a time. Its label belongs to this page's UI thread.
         var active: Pair<DownloadEntry, android.widget.TextView>? = null
         queue.setListener(object : DownloadListener {
-            override fun progress(id: String, received: Long, total: Long?) {
+            override fun progress(id: String, addedMs: Long, progressSeq: ULong, received: Long, total: Long?) {
                 entries.post {
                     val (entry, label) = active ?: return@post
-                    if (entry.id == id && label.isAttachedToWindow)
-                        label.text = downloadLabel(entry.copy(received = received, total = total))
+                    if (!label.isAttachedToWindow) return@post
+                    val latest = entry.withProgress(id, addedMs, progressSeq, received, total) ?: return@post
+                    active = latest to label
+                    label.text = downloadLabel(latest)
                 }
             }
             override fun changed() { updates.trySend(Unit) }

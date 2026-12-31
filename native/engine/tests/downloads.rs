@@ -133,7 +133,7 @@ async fn downloads_plays_offline_and_never_stores_the_address() {
     // re-enter the engine and must see committed data, including completion.
     struct Observer(std::sync::Weak<Downloads>, Mutex<Vec<(i64, bool)>>);
     impl viora_engine::downloads::DownloadListener for Observer {
-        fn progress(&self, _: String, _: i64, _: Option<i64>) {}
+        fn progress(&self, _: String, _: i64, _: u64, _: i64, _: Option<i64>) {}
         fn changed(&self) {
             let entries = self.0.upgrade().unwrap().entries().unwrap();
             self.1
@@ -806,9 +806,13 @@ async fn live_progress_needs_no_queue_reload_and_can_reenter_the_listener() {
     );
     impl viora_engine::downloads::DownloadListener for Progress {
         fn changed(&self) {}
-        fn progress(&self, id: String, received: i64, total: Option<i64>) {
+        fn progress(&self, id: String, added_ms: i64, seq: u64, received: i64, total: Option<i64>) {
             let queue = self.0.upgrade().unwrap();
-            assert_eq!(queue.entries().unwrap()[0].received, received);
+            let active = &queue.entries().unwrap()[0];
+            assert_eq!(active.added_ms, added_ms);
+            assert!(seq > 0);
+            assert_eq!(active.progress_seq, seq);
+            assert_eq!(active.received, received);
             queue.set_listener(None);
             self.1.lock().unwrap().push((id, received, total));
         }
@@ -836,5 +840,49 @@ async fn live_progress_needs_no_queue_reload_and_can_reenter_the_listener() {
     assert_eq!(events[0].0, row.id);
     assert!(events[0].1 > 0 && events[0].1 <= SIZE as i64);
     assert_eq!(events[0].2, Some(SIZE as i64));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn stale_cancel_cannot_delete_a_replacement_or_finished_file() {
+    let (base, _) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec()
+    }));
+    let dir = temp_dir("stale-delete");
+    let (queue, old) = held_download(&dir, &base).await;
+    assert!(queue
+        .remove_if_current(old.id.clone(), old.added_ms, old.state)
+        .unwrap());
+    let new = queue
+        .clone()
+        .add(
+            old.server_id,
+            old.account,
+            old.item,
+            old.source,
+            request(&base),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new.id, old.id);
+    assert!(new.added_ms > old.added_ms);
+    assert!(!queue
+        .remove_if_current(old.id, old.added_ms, old.state)
+        .unwrap());
+    queue.clone().set_playing(false).await;
+    let active = queue.entries().unwrap().pop().unwrap();
+    assert_eq!(active.state, DownloadState::Downloading);
+    wait_for(&queue, &new.id, DownloadState::Done).await;
+    assert!(!queue
+        .remove_if_current(active.id, active.added_ms, active.state)
+        .unwrap());
+    assert_eq!(std::fs::read(&new.path).unwrap(), b"abcdef");
+    assert!(queue
+        .remove_if_current(new.id.clone(), new.added_ms, DownloadState::Done)
+        .unwrap());
+    assert!(!queue
+        .remove_if_current(new.id, new.added_ms, DownloadState::Done)
+        .unwrap());
+    assert!(!std::path::Path::new(&new.path).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

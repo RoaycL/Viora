@@ -1037,7 +1037,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private fun seriesKey(o: PlayerSource, offline: Boolean) = Triple(o.accountScope, o.item.seriesId, offline)
 
-    private fun episodeList(o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS): Deferred<EpisodeBatch> {
+    private fun episodeList(o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS,
+        manualRetry: Boolean = false): Deferred<EpisodeBatch> {
         val local = playback?.takeIf { it.offline && it.accountScope == o.accountScope && it.item?.id == o.item.id }
         val id = seriesKey(o, local != null)
         episodes?.takeIf { id == series && !it.isCancelled && (retry == null || !it.isCompleted) }?.let { return it }
@@ -1045,7 +1046,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         series = id
         return scope.async {
             val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
-            if (local == null) return@async browser.episodeQueue(o, retry, budgetMs)
+            if (local == null) return@async browser.episodeQueue(o, retry, budgetMs, manualRetry)
             val remote = quietly { withTimeoutOrNull(3_000) { browser.playbackAccount(local)?.episodes(seriesId, null) } }
             browser.playbackAccount(local)
             val listed = remote?.takeIf { all -> all.any { it.id == o.item.id } }
@@ -1094,7 +1095,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         var error: Exception? = null
         val copies = episode.copies.sortedWith(compareBy({ it.server != pinned }, { it.server != o.serverId }))
         for (copy in copies) try {
-            browser.localCopy(copy.server, copy.item.id, copy.scope)?.let { return browser.downloadedSource(it) }
+            browser.localCopy(copy.server, copy.item.id, copy.scope)?.takeIf { copy.item.matchesEpisodeCopy(it.item) }
+                ?.let { return browser.downloadedSource(it) }
             browser.requireOwner(copy.server, copy.scope, browser.on(copy.server))
             val all = browser.ranked(browser.sourcesOf(copy.server, copy.item), copy.server)
             browser.requireOwner(copy.server, copy.scope)
@@ -1299,7 +1301,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val o = source ?: return
         panel(EpisodesPanel(this, o, scope, episodeList(o), images, { e -> still(e.server, e.item) }, { partial ->
             if (o.sameItem(source)) {
-                episodeList(o, partial)
+                episodeList(o, partial, manualRetry = true)
                 scope.launch { quietly { neighbours(o) } }
                 episodes()
             }

@@ -410,6 +410,31 @@ pub fn same_playback_item(a: MediaItem, b: MediaItem, same_series: bool) -> bool
     match_items(&a, &b, true, same_series)
 }
 
+/// Check an automatic local fallback within the same server and account.
+/// An item ID may be reused after a library rebuild. Reject known conflicts
+/// without making legacy downloads depend on complete provider metadata.
+#[uniffi::export]
+pub fn matches_download_item(item: MediaItem, saved: MediaItem) -> bool {
+    if item.id != saved.id || compare_ids(item_ids(&item), item_ids(&saved)) == Some(false) {
+        return false;
+    }
+    if item.kind != ItemKind::Episode && saved.kind != ItemKind::Episode {
+        return true;
+    }
+    item.kind == saved.kind
+        && id(&item.series_id)
+            .zip(id(&saved.series_id))
+            .is_none_or(|(a, b)| a == b)
+        && item
+            .season_number
+            .zip(saved.season_number)
+            .is_none_or(|(a, b)| a == b)
+        && item
+            .episode_number
+            .zip(saved.episode_number)
+            .is_none_or(|(a, b)| a == b)
+}
+
 /// Scope episode keys to their server and account in the caller. Per-episode
 /// provider IDs do not identify a series. Empty means insufficient evidence.
 #[uniffi::export]
@@ -1391,6 +1416,30 @@ mod budget_tests {
             "id":id, "name":"Movie", "kind": ItemKind::Movie, "genres":[]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_reused_library_id_does_not_select_a_conflicting_download() {
+        let mut episode = movie("1");
+        episode.kind = ItemKind::Episode;
+        episode.series_id = Some("show".into());
+        episode.season_number = Some(2);
+        episode.episode_number = Some(3);
+        episode.tmdb_id = Some("54".into());
+        episode.tvdb_id = Some("71".into());
+        let matches = |copy| matches_download_item(episode.clone(), copy);
+        assert!(!matches(movie("1")));
+        let mut old = episode.clone();
+        old.season_number = None;
+        assert!(matches(old.clone()));
+        old.episode_number = Some(4);
+        assert!(!matches(old.clone()));
+        old.episode_number = None;
+        old.tvdb_id = Some("72".into());
+        assert!(!matches(old.clone()));
+        old.tvdb_id = None;
+        old.series_id = Some("other".into());
+        assert!(!matches(old));
     }
 
     fn ids(store: &Store) -> Vec<String> {

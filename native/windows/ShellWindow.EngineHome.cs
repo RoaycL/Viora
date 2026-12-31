@@ -117,7 +117,6 @@ internal sealed partial class ShellWindow
                 ? Engine.HomeTrailer(server, item) : Task.FromResult<PlaybackRequest?>(null);
         _view.Visibility = Visibility.Collapsed;
         _welcomeBackdrop.Visibility = Visibility.Collapsed;
-        _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
         _engineHome = home;
         UpdateHomeRotation();
         AddAccelerator(home, Windows.System.VirtualKey.O, Windows.System.VirtualKeyModifiers.Control, () => OpenPlayer());
@@ -131,6 +130,9 @@ internal sealed partial class ShellWindow
             Names = visible.ToDictionary(r => r.Id, r => r.Name.Length > 0 ? r.Name : r.Username),
         };
         home.Quality = kept.Quality;
+        // Restore before the first proximity check, otherwise a deep return
+        // launches requests for the first screen as well as the target rows.
+        home.PendingAnchor = kept.Anchor;
         bool Alive() => ReferenceEquals(_engineHome, home) && !_exiting;
         var tmdb = Engine.TmdbOn;
         var servers = visible.Length > 0;
@@ -284,11 +286,11 @@ internal sealed partial class ShellWindow
             if (rows.Contains(PeopleRow)) home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, note, "设置 TMDB", ToSettings);
         }
 
+        _root.Children.Insert(Math.Max(0, _root.Children.IndexOf(_railShade)), home);
         WhenLoaded(home, () =>
         {
             if (!Alive() || _layers.Count != 0 || _enginePage is not null) return;
             home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
-            if (kept.Anchor is { } anchor) home.RestoreAnchor(anchor);
         });
     }
 
@@ -645,7 +647,7 @@ internal sealed partial class ShellWindow
             session is null ? null : async at =>
             {
                 var fallback = await engine.Transcoded(playback, at);
-                return new Uri(await session.Address(fallback.Url, fallback.Headers));
+                return new Uri(await session.TranscodeAddress(fallback));
             })
         {
             Activate = session is null ? null : () => engine.ActivatePlayback(session),

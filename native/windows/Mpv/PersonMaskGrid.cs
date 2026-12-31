@@ -13,6 +13,14 @@ internal sealed class PersonMaskGrid
     internal bool Occupied { get; }
     internal long PositionMs { get; }
 
+    // At 2x the media time runs out before the regular 250 ms sample.
+    // Allow up to eight samples/second, only while inference is idle.
+    internal static bool CaptureDue(long elapsed, long advanced) =>
+        elapsed >= 250 || elapsed >= 125 && advanced >= 250;
+
+    internal static int EdgeLanes(int lanes, double height, double lineHeight) =>
+        Math.Min(lanes, Math.Max(1, (int)(height * 0.20 / lineHeight)));
+
     // Age from the GPU capture, not from the completion of model inference.
     // The media clock advances faster than wall time at 2x.
     internal bool Fresh(int generation, long now, long positionMs) =>

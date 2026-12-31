@@ -400,11 +400,12 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
         app.downloadDir.mkdirs()
         // The downloader speaks from its own threads, many times a second.
         browser.downloads(app.downloadDir).setListener(object : DownloadListener {
-            override fun progress(id: String, received: Long, total: Long?) {
+            override fun progress(id: String, addedMs: Long, progressSeq: ULong, received: Long, total: Long?) {
                 view.post {
-                    val entry = active ?: return@post
-                    if (entry.id == id && view.isAttachedToWindow)
-                        blocks[id]?.let { fill(it, entry.copy(received = received, total = total)) }
+                    if (!view.isAttachedToWindow) return@post
+                    val latest = active?.withProgress(id, addedMs, progressSeq, received, total) ?: return@post
+                    active = latest
+                    blocks[id]?.let { fill(it, latest) }
                 }
             }
             override fun changed() {
@@ -485,7 +486,7 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
         block.track.visibility = if (e.state != DownloadState.DONE && part != null) View.VISIBLE else View.GONE
         block.bar.layoutParams = block.bar.layoutParams.apply { width = (640 * (part ?: 0.0)).toInt() }
         val goes = e.positionMs > 0 && !e.played
-        val drawn = "${e.state} $goes"
+        val drawn = "${e.addedMs} ${e.state} $goes"
         if (block.drawn == drawn) return
         block.drawn = drawn
         val had = block.buttons.hasFocus()
@@ -495,7 +496,8 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
         fun now(remove: Boolean = false, act: suspend (DownloadEntry) -> Unit) = run {
             try {
                 val current = browser.currentDownload(e.id, app.downloadDir)
-                if (!e.state.allowsAction(current.state, remove)) throw FormException("下载状态已变更，请重新选择操作")
+                if (e.addedMs != current.addedMs || !e.state.allowsAction(current.state, remove))
+                    throw FormException("下载状态已变更，请重新选择操作")
                 act(current)
             } finally {
                 if (isActive) draw()
@@ -510,7 +512,7 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
         }
         block.buttons.addView(main)
         block.buttons.addView(CircleButton(app, Icon.DELETE_OUTLINE, if (e.state == DownloadState.DONE) "删除下载的文件" else "取消下载") {
-            fun remove() = now(remove = true) { queue.remove(it.id) }
+            fun remove() = now(remove = true) { browser.removeDownload(e, app.downloadDir) }
             if (e.state == DownloadState.DONE) stage.confirm("删除下载的文件？", "《${PlayerRules.title(e.item)}》会从这台设备上删除，要看的话得重新下载。", "删除", Icon.DELETE_FOREVER, danger = true) { remove() }
             else remove()
         }, linear(68, 68, start = 16))

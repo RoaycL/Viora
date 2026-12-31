@@ -84,7 +84,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly PreviewThumb _seekThumb = new(400);
     private PlayerPreview? _preview;
     /// <summary>What <see cref="LoadExtras"/> last asked for: one file on one server.</summary>
-    private string? _extrasOf;
+    private PlayerContext? _extrasOf;
     private List<(double Start, string Name)> _chapters = [];
     private readonly Grid _skipHost = new() { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
     private readonly PlaybackJournal _journal = new(AppLog.Write);
@@ -442,6 +442,7 @@ internal sealed partial class MpvPlayerPage : Grid
             await EnsurePlayer();
             var skipped = await intro;
             if (_closed || !ReferenceEquals(_stream, stream) || _mpv is null) return;
+            Buffer(_mpv);
             var start = skipped?.EndMs ?? stream.StartMs;
             _segmentSession?.Start(start, skipped);
             LoadMedia(_mpv, stream, paused, start);
@@ -450,6 +451,7 @@ internal sealed partial class MpvPlayerPage : Grid
         {
             if (_closed || !ReferenceEquals(_stream, stream)) return;
             AppLog.Fault("Player.Open", e);
+            if (_mpv is not null) ReleasePlayer(clear: false);
             Fail("播放器未能打开视频：" + EngineTrialSession.Describe(e));
         }
     }
@@ -484,14 +486,8 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private EpisodeQueue? CurrentQueue => _episodes is { IsCompletedSuccessfully: true } ready ? ready.Result : _episodesSoFar;
 
-    private bool VerifiedNext(PlayerContext? to)
-    {
-        if (to is null || _context is not { } from || to.ServerId == from.ServerId ||
-            from.Playback.Session is not { } origin || to.Playback.Session is not { } target ||
-            !ReferenceEquals(_engine.AccountOf(from.ServerId), origin.Account) ||
-            !ReferenceEquals(_engine.AccountOf(to.ServerId), target.Account)) return false;
-        return CurrentQueue?.IsNext(to.ServerId, to.Item.Id, e => _engine.EpisodeAllowed(e, from.ServerId)) == true;
-    }
+    private bool VerifiedNext(PlayerContext? to) =>
+        to is not null && _context is { } from && _engine.VerifiedNext(CurrentQueue, from.Playback, to.Playback);
 
     private async Task<SkipSegment?> StartupIntro(ServerStream stream)
     {
@@ -520,7 +516,6 @@ internal sealed partial class MpvPlayerPage : Grid
         ResetSecondLine(mpv);
         _renderer?.OnNextPresentation(null);
         MpvTrace.Write("loading");
-        Buffer(mpv);
         if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
         mpv.Set("http-proxy", SystemProxy.ForPlayer(stream.Url));
         _journal.Record(PlayStep.Source, stream.Context?.Playback.Download is not null ? PlayResult.Local :
@@ -537,8 +532,18 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Buffer(MpvPlayer mpv)
     {
-        var result = PlayerBuffer.Apply(_engine.Options.BufferMb, PlaybackOptions.MemoryLimitMb,
-            () => PlayerBuffer.WritableDirectory(PlaybackCache.Dir), mpv.Set, mpv.Get);
+        PlayerBuffer result;
+        try
+        {
+            result = PlayerBuffer.Apply(_engine.Options.BufferMb, PlaybackOptions.MemoryLimitMb,
+                () => PlayerBuffer.WritableDirectory(PlaybackCache.Dir), mpv.Set, mpv.Get);
+        }
+        catch (InvalidOperationException)
+        {
+            _bufferMode = null;
+            _journal.Record(PlayStep.Buffer, PlayResult.Rejected);
+            throw;
+        }
         if (result.Failure is not null && result != _bufferMode)
         {
             AppLog.Write($"operation=playback stage=buffer outcome=fallback reason={result.Failure} requestedMb={result.Requested} limitMb={result.Limit}");
@@ -647,7 +652,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _sleepStopped = false;
         PlayerSleep.EndOfItem = false;
         _seekBar.Mark([]);
-        if (_extrasOf is not null && _extrasOf != _context?.VersionKey)
+        if (_extrasOf is not null && !ReferenceEquals(_extrasOf, _context))
         {
             _extrasOf = null;
             _chapters = [];
@@ -948,10 +953,11 @@ internal sealed partial class MpvPlayerPage : Grid
     private async void LoadExtras()
     {
         if (_context is not { } context) return;
-        var file = context.VersionKey;
-        if (_extrasOf == file) return; // the same one, transcoded or opened again
-        _extrasOf = file;
-        bool Same() => !_closed && _extrasOf == file && ReferenceEquals(context, _context);
+        // A new route can have the same version key while old requests are
+        // still in flight. Only the context that started them can reuse them.
+        if (ReferenceEquals(_extrasOf, context)) return;
+        _extrasOf = context;
+        bool Same() => !_closed && ReferenceEquals(context, _context);
         async Task Pictures()
         {
             if (context.Previews is null || await context.Previews() is not { } found) return;
@@ -979,6 +985,11 @@ internal sealed partial class MpvPlayerPage : Grid
         _journal.Record(PlayStep.Source, PlayResult.Failed, Environment.TickCount64 - _loadStarted, error);
         if (_openingMedia is { } opening) { opening.TrySetResult(false); return; }
         if (_switching) { _deferredError = error; return; }
+        HandleSourceError(error);
+    }
+
+    private void HandleSourceError(int error)
+    {
         StopOutput();
         var message = "这个片源播放失败：" + MpvNative.Error(error);
         if (_context is not { Reopen: not null } context) { Fail(message); return; }
@@ -994,7 +1005,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private bool RateLimited(PlayerContext context)
     {
-        var seconds = VioraEngineMethods.StreamRetrySeconds(context.Playback.Url);
+        var seconds = context.Playback.Session?.RetrySeconds(context.Playback.Url, _transcoded) ?? 0;
         if (seconds == 0) return false;
         _journal.Record(PlayStep.Source, PlayResult.Limited);
         AppLog.Write($"operation=playback stage=relay outcome=rateLimited retrySeconds={seconds}");
@@ -1189,6 +1200,7 @@ internal sealed partial class MpvPlayerPage : Grid
         var paused = false;
         var at = 0L;
         var previousDuration = 0L;
+        bool Live() => _loaded && !_finished && !_deferredError.HasValue && !old.Recorder.Closed;
         try
         {
             candidate = await prepare();
@@ -1222,7 +1234,6 @@ internal sealed partial class MpvPlayerPage : Grid
                 candidate = candidate with { StartMs = restart ? 0 : at };
             }
 
-            bool Live() => _loaded && !_finished && !_deferredError.HasValue && !old.Recorder.Closed;
             if (_mpv is not { } mpv || episodeFailed is null && !Live())
             {
                 // Replays and source changes keep automatic decoder fallback.
@@ -1235,6 +1246,8 @@ internal sealed partial class MpvPlayerPage : Grid
 
             var skipped = await StartupIntro(candidate);
             if (_closed || !ReferenceEquals(_stream, old) || !ReferenceEquals(_mpv, mpv)) return false;
+            // A rejected budget must leave the current file, clock and recorder intact.
+            Buffer(mpv);
             var start = skipped?.EndMs ?? candidate.StartMs;
             paused = mpv.Paused;
             previousDuration = (long)(_durationS * 1000);
@@ -1276,7 +1289,7 @@ internal sealed partial class MpvPlayerPage : Grid
             var loading = _openingMedia is not null;
             _journal.Record(PlayStep.Switch, e is TimeoutException ? PlayResult.Timeout :
                 e is VersionUnavailable ? PlayResult.Unavailable : PlayResult.Failed, Environment.TickCount64 - started, e.HResult);
-            if (!loading && _loaded && !_finished) _journal.Record(PlayStep.Source, PlayResult.KeptOriginal);
+            if (!loading && Live()) _journal.Record(PlayStep.Source, PlayResult.KeptOriginal);
             if (e is VersionUnavailable) unavailable?.Invoke();
             if (loading && episodeFailed is not null && candidate is { } next)
             {
@@ -1300,9 +1313,9 @@ internal sealed partial class MpvPlayerPage : Grid
                 Toast("切换失败，正在恢复原视频", 4);
             }
             if (episodeFailed is not null) episodeFailed(new("prepare", EngineTrialSession.Describe(e)));
-            else if (!loading && !quiet)
+            else if (!loading && !quiet && !_deferredError.HasValue)
             {
-                if (_loaded && !_finished) Toast(e is VersionUnavailable ? "所选版本已不可用，继续播放原视频" : "切换失败，继续播放原视频", 4);
+                if (Live()) Toast(e is VersionUnavailable ? "所选版本已不可用，继续播放原视频" : "切换失败，继续播放原视频", 4);
                 else Fail(EngineTrialSession.Describe(e));
             }
             return false;
@@ -1315,7 +1328,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (_deferredError is { } error)
             {
                 _deferredError = null;
-                if (!_closed && ReferenceEquals(_stream, old)) OnEnd(MpvNative.EndFileError, error);
+                if (!_closed && ReferenceEquals(_stream, old)) HandleSourceError(error);
             }
         }
     }

@@ -361,6 +361,23 @@ internal sealed partial class EngineTrialSession
         Record(episode.ServerId) is { } r && (episode.ServerId == current || r.Aggregate)
         && VioraEngineMethods.ParentalServerVisible(r) && ScopeOf(r.Id) == episode.Owner;
 
+    // A queued online episode may resolve to its already downloaded copy.
+    // Recheck its owner and episode coordinates before carrying subtitle-off.
+    public bool VerifiedNext(EpisodeQueue? queue, TrialPlayback from, TrialPlayback to)
+    {
+        if (queue is null || from.ServerId == to.ServerId || !queue.Current.Is(from.ServerId, from.Item.Id)) return false;
+        return queue.IsNext(to.ServerId, to.Item.Id, row =>
+        {
+            var actual = ReferenceEquals(row, queue.Current) ? from : to;
+            if (!EpisodeAllowed(row, from.ServerId) || row.Item.SeriesId != actual.Item.SeriesId ||
+                row.Item.SeasonNumber != actual.Item.SeasonNumber || !VioraEngineMethods.SamePlaybackItem(row.Item, actual.Item, true))
+                return false;
+            return actual.Download is { } file
+                ? file.Account == row.Owner && AllowsPlayback(actual)
+                : actual.Session is { } session && ReferenceEquals(AccountOf(row.ServerId), session.Account);
+        });
+    }
+
     // early: this server's own episodes, shown while other libraries are still being asked
     // (an aggregate read can take a server's whole deadline). Marked incomplete, so it never
     // continues a queue or bridges seasons on its own.

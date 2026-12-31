@@ -77,6 +77,7 @@ internal abstract class EngineRowsPage : Grid
         public string Id => id;
         public FrameworkElement View => view;
         public ScrollViewer? Scroll { get; init; }
+        public Control? HeaderAction { get; set; }
         public List<(string Key, Control Target)> Stops { get; } = [];
         public List<CardPicture?> Loads { get; } = [];
         private int _first, _end;
@@ -565,7 +566,7 @@ internal abstract class EngineRowsPage : Grid
         LoadVisible();
     }
 
-    private void Follow(Line line, string key, Control target) => target.GotFocus += (_, _) =>
+    protected void Follow(Line line, string key, Control target) => target.GotFocus += (_, _) =>
     {
         _last = target;
         line.Remembered = key;
@@ -607,7 +608,7 @@ internal abstract class EngineRowsPage : Grid
     {
         if (!IsLoaded || XamlRoot is not { } root || !target.IsLoaded || !ReferenceEquals(target.XamlRoot, root)
             || !ReferenceEquals(line.View.XamlRoot, root) || !ReferenceEquals(Column.XamlRoot, root)) return;
-        if (line.Scroll is { } scroll)
+        if (line.Scroll is { } scroll && !ReferenceEquals(target, line.HeaderAction))
         {
             var box = target.TransformToVisual((UIElement)scroll.Content).TransformBounds(new Rect(0, 0, target.ActualWidth, target.ActualHeight));
             double left = box.Left, right = box.Right + Bleed;

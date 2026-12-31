@@ -878,6 +878,7 @@ internal class EngineBrowser(
     suspend fun playback(chosen: PlayerSource, startMs: Long? = null, prepared: Playback? = null, downloadId: String? = null): Playback {
         require(startMs == null || startMs >= 0) { "startMs must be non-negative or null to resume" }
         val local = localCopy(chosen.serverId, chosen.item.id, chosen.accountScope, chosen.source.id)
+            ?.takeIf { downloadId != null || chosen.item.matchesEpisodeCopy(it.item) }
         if (downloadId != null && local?.id != downloadId) throw FormException("此下载已删除或账号已切换，请刷新")
         if (local != null) return offline(local).let { it.copy(startMs = startMs ?: it.startMs) }
         if (prepared != null && !prepared.offline && prepared.serverId == chosen.serverId && prepared.accountScope == chosen.accountScope &&

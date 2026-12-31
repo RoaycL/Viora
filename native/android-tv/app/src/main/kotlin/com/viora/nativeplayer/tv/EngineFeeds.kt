@@ -200,9 +200,9 @@ private suspend fun EngineBrowser.bindIndexes() = withContext(Dispatchers.IO) {
 
 // A server that stopped answering is skipped until a background check finds it again.
 // A sign-in that outlasts the wait goes on; pages stop waiting for it meanwhile.
-private suspend fun EngineBrowser.signedIn(id: String): ServerAccount? {
+private suspend fun EngineBrowser.signedIn(id: String, retryOffline: Boolean = false): ServerAccount? {
     accountOf(id)?.let { return it }
-    if (unreachable(id)) return null
+    if (!retryOffline && unreachable(id)) return null
     val opened = withTimeoutOrNull(SIDE_TIMEOUT_MS) { listOf(open(id)) }
     if (opened == null) unreached(id, EngineException.Timeout("sign-in"), "signIn")
     return opened?.single()
@@ -451,6 +451,7 @@ internal suspend fun EngineBrowser.localCopiesOf(home: ServerItem?, series: Bool
 internal suspend fun EngineBrowser.copiesOf(
     home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?, card: TmdbCard? = null,
     playback: Boolean = false, only: Set<String>? = null, missed: (String) -> Unit = {},
+    retryOffline: Boolean = false,
     partial: (suspend (List<ServerItem>) -> Unit)? = null,
 ): List<ServerItem> = coroutineScope {
     val probe = detailProbe(home, series, tmdbId, imdbId, card)
@@ -466,7 +467,7 @@ internal suspend fun EngineBrowser.copiesOf(
     val asked = buildList<Deferred<SearchReply>> {
         for (server in servers) {
             if (playback && server.id == home?.serverId) continue
-            val login = async { quietly { signedIn(server.id) } }
+            val login = async { quietly { signedIn(server.id, retryOffline && only?.contains(server.id) == true) } }
             if (server.id != home?.serverId && (probe.name.isNotBlank() || !probe.originalTitle.isNullOrBlank())) add(async {
                 val account = login.await()
                 val items = account?.let { quietly { it.searchCopies(probe) } }
@@ -533,7 +534,7 @@ internal suspend fun EngineBrowser.sourcesOf(server: String, item: MediaItem): L
 /** Discover the parent before matching an episode. Never compare an episode ID with a series ID. */
 private suspend fun EngineBrowser.playbackPeers(
     home: ServerItem, missed: (String) -> Unit, only: Set<String>? = null,
-    knownParent: MediaItem? = null, rememberParent: (MediaItem) -> Unit = {}, visit: (ServerItem) -> Unit,
+    knownParent: MediaItem? = null, rememberParent: (MediaItem) -> Unit = {}, retryOffline: Boolean = false, visit: (ServerItem) -> Unit,
 ) {
     val episode = home.item.kind == ItemKind.EPISODE
     val title = if (!episode) home.item else {
@@ -551,7 +552,7 @@ private suspend fun EngineBrowser.playbackPeers(
         for (copy in all) if (seen.add(copy.serverId to copy.item.id) && samePlaybackItem(title, copy.item, false)) visit(copy)
     }
     add(copiesOf(ServerItem(home.serverId, title), episode, title.tmdbId, title.imdbId, playback = true,
-        only = only, missed = missed, partial = { add(it) }))
+        only = only, missed = missed, retryOffline = retryOffline, partial = { add(it) }))
 }
 
 /** One failed server or an expired budget must not discard another server's usable replies. */
@@ -667,7 +668,7 @@ internal suspend fun EngineBrowser.ownEpisodeSlots(o: PlayerSource): List<Episod
 
 /** Include the current server even when the parent metadata is unavailable or aggregation is off. */
 internal suspend fun EngineBrowser.episodeQueue(
-    o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS,
+    o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS, manualRetry: Boolean = false,
 ): EpisodeBatch = withContext(Dispatchers.IO) {
     val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
     requireOwner(o.serverId, o.accountScope)
@@ -680,12 +681,15 @@ internal suspend fun EngineBrowser.episodeQueue(
     val only = previous?.failures?.keys
     val home = ServerItem(o.serverId, o.item)
     val requested = visibleServers().filter { (it.id == o.serverId || it.aggregate) && (only == null || it.id in only) }.map { it.id }
+    // An explicit retry may contact failed peers once. Autoplay still observes
+    // the cooldown, even if a previously opened account remains in memory.
+    val force = manualRetry && only != null
+    val eligible = requested.filterTo(mutableSetOf()) { id ->
+        if (force || id == o.serverId || !unreachable(id)) true
+        else { missed[id] = "离线"; false }
+    }
     var parentItem = previous?.parent
     suspend fun load(id: String, parent: String) {
-        if (id != o.serverId && unreachable(id)) {
-            missed[id] = "离线"
-            return
-        }
         try {
             val account = on(id)
             val scope = scopeOf(id)
@@ -696,6 +700,7 @@ internal suspend fun EngineBrowser.episodeQueue(
             }
             found.add(items)
             completed.add(id)
+            if (force) reached(id, "episodeRetry")
             if (id == o.serverId && parent == seriesId && items.none { it.matches(o) }) missed[id] = "缺少当前集"
         } catch (cancelled: CancellationException) {
             missed[id] = "超时"
@@ -706,12 +711,12 @@ internal suspend fun EngineBrowser.episodeQueue(
         }
     }
     val complete = withTimeoutOrNull(budgetMs) {
-        if (o.serverId in requested) launch { load(o.serverId, seriesId) }
-        if (requested.any { it != o.serverId }) playbackPeers(home, { id ->
-            if (id == o.serverId) requested.filter { it != id }.forEach { missed[it] = "剧集信息未就绪" }
-            else if (id in requested) missed[id] = "查询失败"
-        }, only, parentItem, { parentItem = it }) { copy ->
-            if (copy.serverId in requested) launch { load(copy.serverId, copy.item.id) }
+        if (o.serverId in eligible) launch { load(o.serverId, seriesId) }
+        if (eligible.any { it != o.serverId }) playbackPeers(home, { id ->
+            if (id == o.serverId) eligible.filter { it != id }.forEach { missed[it] = "剧集信息未就绪" }
+            else if (id in eligible) missed[id] = "查询失败"
+        }, eligible, parentItem, { parentItem = it }, retryOffline = force) { copy ->
+            if (copy.serverId in eligible) launch { load(copy.serverId, copy.item.id) }
         }
     } != null
     requireOwner(o.serverId, o.accountScope)
@@ -932,10 +937,25 @@ internal suspend fun EngineBrowser.localCopy(server: String, item: String, owner
         store.playableDownload(server, item, owner, version)?.takeIf { allowsDownload(server, owner, it.item) }
     }
 
+internal fun MediaItem.matchesEpisodeCopy(saved: MediaItem): Boolean =
+    uniffi.viora_engine.matchesDownloadItem(this, saved)
+
 /** Recheck visibility when acting on a row. The account may have changed since it was drawn. */
 internal fun EngineBrowser.currentDownload(id: String, dir: java.io.File): DownloadEntry =
     downloadsShown(dir).firstOrNull { it.id == id }
         ?: throw FormException("此下载已删除或账号已切换，请刷新")
+
+/** Compare the exact row the user confirmed again under the engine's queue lock. */
+internal suspend fun EngineBrowser.removeDownload(shown: DownloadEntry, dir: java.io.File) = withContext(Dispatchers.IO) {
+    if (!allowsDownload(shown.serverId, shown.account, shown.item) ||
+        !downloads(dir).removeIfCurrent(shown.id, shown.addedMs, shown.state))
+        throw FormException("下载状态或账号已变更，请重新选择操作")
+}
+
+internal fun DownloadEntry.withProgress(id: String, addedMs: Long, seq: ULong, received: Long, total: Long?): DownloadEntry? =
+    if (state == DownloadState.DOWNLOADING && this.id == id && this.addedMs == addedMs && seq > progressSeq)
+        copy(received = received, total = total, progressSeq = seq)
+    else null
 
 internal fun EngineBrowser.playableDownload(id: String, dir: java.io.File): DownloadEntry {
     val entry = currentDownload(id, dir)

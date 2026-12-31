@@ -109,7 +109,7 @@ internal sealed partial class EngineTrialSession
         var server = selected.ServerId;
         var entry = await LocalCopy(server, selected.Item.Id, sourceId, requested?.Account);
         if (requested is not null && requested.Id != entry?.Id) throw new FormException("下载已不可用，或账号已切换");
-        if (entry is null) return null;
+        if (entry is null || requested is null && !VioraEngineMethods.MatchesDownloadItem(selected.Item, entry.Item)) return null;
         var playback = Offline(entry);
         if (atMs is long at) playback = playback with { StartMs = Math.Max(0, at) };
         if (AccountOf(server) is not null || _store.Server(server) is not { } record || SavedSession(server) is not { } saved)

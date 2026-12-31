@@ -488,6 +488,14 @@ class EngineBrowserTest {
                 entry = browser.downloads(target).entries().single()
             }
             assertEquals(entry.error, uniffi.viora_engine.DownloadState.DONE, entry.state)
+            val stale = entry.copy(state = uniffi.viora_engine.DownloadState.DOWNLOADING, progressSeq = 7uL, received = 15)
+            val restarted = stale.withProgress(entry.id, entry.addedMs, 9uL, 4, 22)!!
+            assertEquals(4L, restarted.received)
+            assertNull(restarted.withProgress(entry.id, entry.addedMs, 8uL, 20, 22))
+            assertNull(entry.withProgress(entry.id, entry.addedMs, 9uL, 4, 22))
+            assertNull(stale.withProgress(entry.id, entry.addedMs - 1, 10uL, 16, 22))
+            assertTrue(runCatching { browser.removeDownload(stale, target) }.exceptionOrNull() is FormException)
+            assertTrue(runCatching { browser.removeDownload(entry.copy(addedMs = entry.addedMs - 1), target) }.exceptionOrNull() is FormException)
             assertEquals("VIDEO-BYTES-0123456789", File(entry.path).readText())
             assertEquals(entry.id, browser.downloadOf(version, target)?.id)
             seen.clear()
@@ -536,7 +544,7 @@ class EngineBrowserTest {
             assertTrue(runCatching { browser.currentDownload(entry.id, target) }.exceptionOrNull() is FormException)
             browser.store.saveServer(record)
             assertEquals(entry.id, browser.currentDownload(entry.id, target).id)
-            browser.downloads(target).remove(entry.id)
+            browser.removeDownload(entry, target)
             assertFalse(File(entry.path).exists())
         }
     }
@@ -1129,6 +1137,11 @@ class EngineBrowserTest {
                 assertEquals(second, peer.server)
                 assertEquals(browser.scopeOf(second), peer.scope)
                 assertEquals("peer", peer.item.seriesId)
+                val saved = peer.item.copy(tmdbId = "123")
+                assertFalse(saved.matchesEpisodeCopy(saved.copy(episodeNumber = 8)))
+                assertFalse(saved.matchesEpisodeCopy(saved.copy(seriesId = "different")))
+                assertFalse(saved.matchesEpisodeCopy(saved.copy(tmdbId = "456")))
+                assertTrue(saved.matchesEpisodeCopy(saved.copy(seasonNumber = null, tmdbId = null)))
                 other.removeContext("/Shows/peer/Episodes")
                 other.createContext("/Shows/peer/Episodes") { it.sendResponseHeaders(503, -1); it.close() }
                 val partial = browser.episodeQueue(now)
@@ -1148,7 +1161,14 @@ class EngineBrowserTest {
                 server.removeContext("/Shows/s1/Episodes")
                 val repeated = java.util.concurrent.atomic.AtomicInteger()
                 server.createContext("/Shows/s1/Episodes") { repeated.incrementAndGet(); it.sendResponseHeaders(503, -1); it.close() }
-                val recovered = browser.episodeQueue(now, timed)
+                browser.reach.reportFailure(second, browser.reachTarget(browser.record(second)!!))
+                assertTrue(browser.unreachable(second))
+                val automatic = browser.episodeQueue(now, timed)
+                assertEquals("离线", automatic.failures[second])
+                assertFalse(automatic.neighbour(now, 1)!!.follows(now.item))
+                browser.drop(second)
+                val recovered = browser.episodeQueue(now, automatic, manualRetry = true)
+                assertFalse(browser.unreachable(second))
                 assertEquals(0, repeated.get())
                 assertEquals(listOf(1, 2, 3), recovered.map { it.item.episodeNumber })
                 assertTrue(recovered.failures.isEmpty())

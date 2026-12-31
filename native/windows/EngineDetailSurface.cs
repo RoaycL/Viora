@@ -289,7 +289,13 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         {
             if (e.Key == VirtualKey.Enter) { e.Handled = true; Jump(); }
         };
-        var tools = Buttons("jump", [("number", number), ("go", Chip("定位", false, Jump)),
+        var go = Chip("定位", false, Jump);
+        number.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Right && number.SelectionLength == 0 && number.SelectionStart == number.Text.Length)
+                e.Handled = go.Focus(FocusState.Keyboard);
+        };
+        var tools = Buttons("jump", [("number", number), ("go", go),
             ("current", Chip("当前集", false, () => Locate(show, "当前集不在本季"))),
             ("latest", Chip("最新可播", false, () => Locate(latest is null ? null : prefix + latest, "本季暂无可播资源")))]);
         error.VerticalAlignment = VerticalAlignment.Center;

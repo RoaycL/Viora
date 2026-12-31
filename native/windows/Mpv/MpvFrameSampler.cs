@@ -17,7 +17,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
     private readonly ID3D11Texture2D _sample, _staging;
     private readonly ID3D11UnorderedAccessView _output;
     private readonly byte[] _pixels = new byte[Side * Side * 4];
-    private long _pending, _next, _position;
+    private long _pending, _lastCapture, _position;
 
     // The shader reads normalized RGB from either BGRA8 or RGB10A2. The PQ
     // adjustment is for recognition only and never touches the displayed image.
@@ -90,8 +90,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
             if (now - _pending < 250) submit(_pixels, Side, Side, _pending, _position);
             _pending = 0;
         }
-        if (now < _next) return;
-        _next = now + 250;
+        if (_lastCapture != 0 && !PersonMaskGrid.CaptureDue(now - _lastCapture, position - _position)) return;
         // Only direct rendering binds the back buffer as an RTV. The normal
         // post-Present path reinstates that binding for ANGLE.
         if (direct) _context.OMSetRenderTargets(0, [], null);
@@ -109,7 +108,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
             _context.CSSetShader(null);
         }
         _context.CopyResource(_staging, _sample);
-        _pending = now;
+        _pending = _lastCapture = now;
         _position = position;
     }
 
