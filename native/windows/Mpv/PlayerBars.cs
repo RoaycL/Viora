@@ -244,7 +244,7 @@ internal sealed class PlayerSeekBar : Grid
 }
 
 /// <summary>
-/// A slider in the stable player's look: the volume (120 wide, amber past 100%) and the
+/// A slider in the stable player's look: the volume (upright, 150 tall, amber past 100%) and the
 /// adjust panel (520 wide, filled from zero).
 /// </summary>
 internal sealed class PlayerSlider : Grid
@@ -265,20 +265,26 @@ internal sealed class PlayerSlider : Grid
     private readonly Ellipse _knob;
     private readonly double _width, _knobSize;
     private readonly double _zero;
+    private readonly bool _upright;
     private bool _dragging;
+
+    public bool Dragging => _dragging;
+    /// <summary>The drag is over, also when the pointer was taken away.</summary>
+    public event Action? Released;
 
     /// <summary>0–1 along the rail, while dragging and on a click.</summary>
     public event Action<double>? Moved;
     /// <summary>One wheel step up (+1) or down (-1).</summary>
     public event Action<int>? Wheel;
 
-    public PlayerSlider(double width, double height, double rail, double knob, double zero = 0)
+    public PlayerSlider(double width, double height, double rail, double knob, double zero = 0, bool upright = false)
     {
         _width = width;
         _knobSize = knob;
         _zero = zero;
-        Width = width;
-        Height = height;
+        _upright = upright;
+        Width = upright ? height : width;
+        Height = upright ? width : height;
         Background = PlayerUi.Brush(0);
         ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.Hand);
         _rail = new Rectangle { Height = rail, RadiusX = 3, RadiusY = 3, Fill = PlayerUi.Brush(0x4DFFFFFF), IsHitTestVisible = false };
@@ -287,6 +293,13 @@ internal sealed class PlayerSlider : Grid
             Height = rail, RadiusX = 3, RadiusY = 3, IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Left,
         };
         _knob = new Ellipse { Width = knob, Height = knob, IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Left };
+        if (upright)
+        {
+            (_rail.Width, _rail.Height) = (rail, width);
+            (_fill.Width, _fill.Height) = (rail, 0);
+            _rail.HorizontalAlignment = _fill.HorizontalAlignment = _knob.HorizontalAlignment = HorizontalAlignment.Center;
+            _fill.VerticalAlignment = _knob.VerticalAlignment = VerticalAlignment.Bottom;
+        }
         Children.Add(_rail);
         if (zero > 0)
             Children.Add(new Rectangle
@@ -304,12 +317,23 @@ internal sealed class PlayerSlider : Grid
             Moved?.Invoke(At(e));
         };
         PointerMoved += (_, e) => { if (_dragging) Moved?.Invoke(At(e)); };
-        PointerReleased += (_, e) => { e.Handled = true; _dragging = false; ReleasePointerCapture(e.Pointer); };
-        PointerCaptureLost += (_, _) => _dragging = false;
+        PointerReleased += (_, e) => { e.Handled = true; ReleasePointerCapture(e.Pointer); Drop(); };
+        PointerCaptureLost += (_, _) => Drop();
         PointerWheelChanged += (_, e) => { e.Handled = true; Wheel?.Invoke(PlayerUi.Wheel(e, this)); };
     }
 
-    private double At(PointerRoutedEventArgs e) => Math.Clamp(e.GetCurrentPoint(this).Position.X / _width, 0, 1);
+    private void Drop()
+    {
+        if (!_dragging) return;
+        _dragging = false;
+        Released?.Invoke();
+    }
+
+    private double At(PointerRoutedEventArgs e)
+    {
+        var at = e.GetCurrentPoint(this).Position;
+        return Math.Clamp(_upright ? 1 - at.Y / _width : at.X / _width, 0, 1);
+    }
 
     public void Show(double fraction, uint fill, uint knob)
     {
@@ -319,10 +343,16 @@ internal sealed class PlayerSlider : Grid
             FrameworkElementAutomationPeer.FromElement(this)?.RaisePropertyChangedEvent(RangeValuePatternIdentifiers.ValueProperty, previous, _volumePercent);
         fraction = Math.Clamp(fraction, 0, 1);
         double from = Math.Min(fraction, _zero), to = Math.Max(fraction, _zero);
-        _fill.Margin = new Thickness(_width * from, 0, 0, 0);
-        _fill.Width = _width * (to - from);
         _fill.Fill = PlayerUi.Brush(fill);
         _knob.Fill = PlayerUi.Brush(knob);
+        if (_upright)
+        {
+            _fill.Height = _width * to;
+            _knob.Margin = new Thickness(0, -_knobSize, 0, _width * fraction - _knobSize / 2);
+            return;
+        }
+        _fill.Margin = new Thickness(_width * from, 0, 0, 0);
+        _fill.Width = _width * (to - from);
         _knob.Margin = new Thickness(_width * fraction - _knobSize / 2, 0, -_knobSize, 0);
     }
 }

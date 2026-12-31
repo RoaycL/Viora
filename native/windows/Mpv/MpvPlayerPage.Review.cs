@@ -57,7 +57,7 @@ internal sealed partial class MpvPlayerPage
         {
             if (repeat) return true;
             ShowOsd();
-            if (_seekBar.FocusState == FocusState.Keyboard) _volumeSlider.Focus(FocusState.Keyboard);
+            if (_seekBar.FocusState == FocusState.Keyboard) { ShowVolumePop(true); _volumeSlider.Focus(FocusState.Keyboard); }
             else if (_volumeSlider.FocusState == FocusState.Keyboard) Focus(FocusState.Programmatic);
             else _seekBar.Focus(FocusState.Keyboard);
             return true;

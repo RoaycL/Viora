@@ -26,6 +26,7 @@ internal sealed partial class MpvPlayerPage
         _adjuster?.Finish();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
+        ShowVolumePop(false);
         return true;
     }
 
@@ -42,57 +43,109 @@ internal sealed partial class MpvPlayerPage
     /// <summary>Where a menu opens when no button did: a third down the middle.</summary>
     private Rect Center => new(_design.Width / 2, _design.Height / 3, 0, 0);
 
-    // ---- 更多 ----
-
-    private void OpenMoreMenu(Rect at, bool keyboard) => OpenMenu("播放设置", MoreItems, at, keyboard);
-
-    private IReadOnlyList<PlayerMenuItem> MoreItems()
+    /// <summary>Opens a menu over its bar button, which stays marked while the menu is open.</summary>
+    private void OpenOver(PlayerUi.IconButton button, Action<Rect> open)
     {
-        var tracks = _mpv?.Tracks() ?? [];
-        var audio = tracks.Count(t => t.Type == "audio");
-        var items = new List<PlayerMenuItem>
+        if (!PrepareMenu()) return;
+        MarkOpen(null);
+        open(Over(button));
+        if (_menu.IsOpen) MarkOpen(button);
+    }
+
+    private PlayerUi.IconButton? _openButton;
+
+    private void MarkOpen(PlayerUi.IconButton? button)
+    {
+        _openButton?.Select(false);
+        _openButton = button;
+        button?.Select(true);
+    }
+
+    // ---- 播放设置 ----
+
+    private void OpenMoreMenu(Rect? at = null, bool keyboard = false)
+    {
+        if (at is { } point)
         {
-            audio == 0
-                ? new("音轨", PlayerIcons.Audiotrack, () => Toast("没有可选的音轨")) { Value = "0 条" }
-                : new("音轨", PlayerIcons.Audiotrack, () => OpenAudioMenu(_menuKeyboard)) { Value = $"{audio} 条", ClosesAll = true, Opens = true },
-            new("字幕", PlayerIcons.Subtitles, () => OpenSubtitleMenu(_menuKeyboard)) { Value = $"{tracks.Count(t => t.Type == "sub")} 条", ClosesAll = true, Opens = true },
-        };
-        if (_context is { } context)
-        {
-            items.Add(_engine.DanmakuReady || _danmakuTrack is not null || CanLoadSavedComments
-                ? new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu(_menuKeyboard)) { Value = DanmakuStatus, ClosesAll = true, Opens = true }
-                : new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu()) { Value = DanmakuStatus });
-            items.Add(new("切换资源（所有服务器）", PlayerIcons.SwapHoriz, OpenSources) { ClosesAll = true, Opens = true });
-            if (context.Reopen is { } reopen && _engine.Record(context.ServerId)?.Lines is { Length: > 1 } lines)
-            {
-                var current = context.Playback.Session?.LineId;
-                items.Add(Sub("本次播放线路", PlayerIcons.SwapHoriz, lines.FirstOrDefault(l => l.Id == current)?.Name ?? "",
-                    "切换线路 · 仅本次播放", () => lines.Select(l => PlayerMenuItem.Option(
-                        l.Name + (l.LatencyMs is { } ms ? $" · {ms} ms" : ""), l.Id == current, () =>
-                        {
-                            if (l.Id != current && ReferenceEquals(context, _context))
-                                _ = HandOver(() => reopen(l.Id), sameTitle: true, notice: "正在切换播放线路…");
-                        }) with { ClosesAll = true }).ToList()));
-            }
-            if (IsEpisode) items.Add(new("选集", PlayerIcons.VideoLibraryOutlined, OpenEpisodes) { ClosesAll = true, Opens = true });
+            if (PrepareMenu()) { MarkOpen(null); Open(point); }
         }
-        items.Add(Sub("倍速", PlayerIcons.Speed, $"{PlayerRules.Rate(_rate)}x", "倍速", RateItems));
-        items.Add(PlayerMenuItem.Sub("定位与复看", PlayerIcons.Replay, "定位与复看", ReviewItems));
-        items.Add(new("快捷键", PlayerIcons.Keyboard, () => _ = ShowReviewDialog(shortcuts: true)) { Value = "?", ClosesAll = true });
-        if (Chapters() is { Count: >= 2 } chapters)
-            items.Add(Sub("章节", PlayerIcons.BookmarksOutlined, $"{chapters.Count} 个", "章节", ChapterItems));
-        items.Add(Sub("睡眠定时", PlayerIcons.BedtimeOutlined, PlayerSleep.Label, "睡眠定时", SleepItems));
-        items.Add(Sub("画面比例", PlayerIcons.AspectRatio, Fits[_fit], "画面比例",
-            () => Fits.Select((label, i) => PlayerMenuItem.Option(label, i == _fit, () => SetFit(i))).ToList()));
-        items.Add(PlayerMenuItem.Sub("画面增强", PlayerIcons.AutoAwesome, "画面增强 · 下次打开生效", PictureItems));
-        if (IsEpisode) items.Add(new("上一集", PlayerIcons.SkipPrevious, () => PlayNeighbour(-1)) { ClosesAll = true });
+        else OpenOver(_moreButton, Open);
+        void Open(Rect where) => _menu.OpenPanel(new PlayerControlPanel(MorePanel), where, keyboard, width: 580);
+    }
+
+    /// <summary>
+    /// Everything without a bar button of its own, on one panel: the values inline, what needs a list
+    /// or a page as tiles at the end.
+    /// </summary>
+    private void MorePanel(PlayerControlPanel p)
+    {
+        p.Header("播放设置", DecoderStatus() + (PlayerSleep.Active ? $" · 睡眠定时：{PlayerSleep.Label}" : ""));
+        void Pick(string label, params (string Text, bool On, Action Run)[] options) =>
+            p.Segments(label, options.Select(o => new PlayerControlPanel.Segment(o.Text, o.On, () => { o.Run(); p.Refresh(); })).ToArray());
+        Pick("画面比例", Fits.Select((name, i) => (name, i == _fit, (Action)(() => SetFit(i)))).ToArray());
+        if (_context is not null)
+        {
+            var skips = _prefs.Skips;
+            Pick("跳过片头", Modes("自动跳过", skips.Intro, m => skips with { Intro = m }));
+            Pick("跳过片尾", Modes(IsEpisode ? "自动下一集" : "自动跳过", skips.Credits, m => skips with { Credits = m }));
+        }
+        Pick("解码方式", ("硬解优先", _prefs.HardwareDecoding, ToggleDecoding), ("仅软解", !_prefs.HardwareDecoding, ToggleDecoding));
+        Pick("睡眠定时", [("关", !PlayerSleep.Active, () => { PlayerSleep.Clear(); _sleepStopped = false; Toast("已关闭睡眠定时"); }),
+            ("播完", PlayerSleep.EndOfItem, () =>
+            {
+                PlayerSleep.AfterItem();
+                _sleepStopped = false;
+                StopCountdown();
+                Toast(IsEpisode ? "本集播完后停止，不自动播下一集" : "播完后停止");
+            }),
+            .. PlayerSleep.Presets.Select(m => ($"{m}分", PlayerSleep.Minutes == m, (Action)(() =>
+            {
+                PlayerSleep.In(m);
+                _sleepStopped = false;
+                Toast($"{m} 分钟后暂停播放");
+            })))]);
+        p.Divider();
+        p.Caption("画面增强 · 下次打开播放器生效");
+        foreach (var item in PictureItems())
+            p.Toggle(item.Label, item.Detail, item.Ticked == true, () => { item.Run?.Invoke(); p.Refresh(); });
+        p.Divider();
+
+        void Beside(FrameworkElement at, string title, Func<IReadOnlyList<PlayerMenuItem>> items) => _menu.OpenBeside(at, title, items, _menuKeyboard, 400);
+        Action<FrameworkElement> Leave(Action run) => _ => { _menu.CloseAll(); run(); };
+        List<(string, Action<FrameworkElement>)> tiles = [];
+        if (Chapters() is { Count: >= 2 }) tiles.Add(("章节", at => Beside(at, "章节", ChapterItems)));
         if (_context is { } title && _durationS > 0)
-            items.Add(Sub("片头片尾标记", PlayerIcons.BookmarkAddOutlined, _mark.IsEmpty ? "" : "已标记",
-                $"片头片尾标记（{(IsEpisode ? $"第 {title.Item.SeasonNumber ?? 0} 季各集通用" : "这部电影")}）", MarkItems));
-        var policy = _prefs.HardwareDecoding ? "硬解优先" : "仅软解";
-        items.Add(new(policy, PlayerIcons.DeveloperBoard, ToggleDecoding) { Value = DecoderStatus() });
-        items.Add(new("媒体信息", PlayerIcons.InfoOutlined, ToggleInfo));
-        return items;
+            tiles.Add(("片头片尾标记", at => Beside(at, $"片头片尾标记（{(IsEpisode ? $"第 {title.Item.SeasonNumber ?? 0} 季各集通用" : "这部电影")}）", MarkItems)));
+        tiles.Add(("定位与复看", at => Beside(at, "定位与复看", ReviewItems)));
+        if (_context is { Reopen: { } reopen } context && _engine.Record(context.ServerId)?.Lines is { Length: > 1 } lines)
+        {
+            var current = context.Playback.Session?.LineId;
+            tiles.Add(("播放线路", at => Beside(at, "切换线路 · 仅本次播放", () => lines.Select(l => PlayerMenuItem.Option(
+                l.Name + (l.LatencyMs is { } ms ? $" · {ms} ms" : ""), l.Id == current, () =>
+                {
+                    if (l.Id != current && ReferenceEquals(context, _context))
+                        _ = HandOver(() => reopen(l.Id), sameTitle: true, notice: "正在切换播放线路…");
+                }) with { ClosesAll = true }).ToList())));
+        }
+        if (IsEpisode) tiles.Add(("上一集", Leave(() => PlayNeighbour(-1))));
+        tiles.Add(("快捷键", Leave(() => _ = ShowReviewDialog(shortcuts: true))));
+        tiles.Add(("媒体信息", Leave(ToggleInfo)));
+        p.Tiles(tiles);
+    }
+
+    private (string, bool, Action)[] Modes(string auto, SkipMode now, Func<SkipMode, SkipModes> with) =>
+        new[] { (SkipMode.Auto, auto), (SkipMode.Button, "显示按钮"), (SkipMode.Off, "关闭") }
+            .Select(m => (m.Item2, m.Item1 == now, (Action)(() => SetSkips(with(m.Item1))))).ToArray();
+
+    /// <summary>The same setting as 设置 → 片头片尾, in force at once for what is playing.</summary>
+    private void SetSkips(SkipModes modes)
+    {
+        try { _prefs.Skips = modes; }
+        catch (EngineException e) { Toast("跳过设置未保存：" + EngineTrialSession.Describe(e)); return; }
+        ShowSkip(null);
+        _segmentSession?.Dispose();
+        _segmentSession = modes.Session(_context?.Item);
+        _segmentSession.SetSegments(_segments.ToArray());
     }
 
     private static readonly string[] Fits = ["适应", "填满", "拉伸"];
@@ -207,32 +260,9 @@ internal sealed partial class MpvPlayerPage
             with { Value = PlayerRules.Clock(c.Start) }).ToList();
     }
 
-    private IReadOnlyList<PlayerMenuItem> SleepItems()
-    {
-        var items = new List<PlayerMenuItem>
-        {
-            PlayerMenuItem.Option("关闭", !PlayerSleep.Active, () => { PlayerSleep.Clear(); _sleepStopped = false; Toast("已关闭睡眠定时"); }),
-            PlayerMenuItem.Option(IsEpisode ? "本集播完" : "播完", PlayerSleep.EndOfItem, () =>
-            {
-                PlayerSleep.AfterItem();
-                _sleepStopped = false;
-                StopCountdown();
-                Toast(IsEpisode ? "本集播完后停止，不自动播下一集" : "播完后停止");
-            }),
-        };
-        items.AddRange(PlayerSleep.Presets.Select(m => PlayerMenuItem.Option($"{m} 分钟", false, () =>
-        {
-            PlayerSleep.In(m);
-            _sleepStopped = false;
-            Toast($"{m} 分钟后暂停播放");
-        })));
-        if (PlayerSleep.Deadline is not null) items.Add(new("现在", PlayerIcons.BedtimeOutlined) { Value = PlayerSleep.Label });
-        return items;
-    }
-
     // ---- 倍速 ----
 
-    private void OpenRateMenu() => OpenMenu("倍速", RateItems, RectOf(_rateButton.View));
+    private void OpenRateMenu() => OpenOver(_rateButton, at => _menu.Open("倍速", RateItems, at, _menuKeyboard = false, width: 220));
 
     private IReadOnlyList<PlayerMenuItem> RateItems() => PlayerRules.Rates.Select(r =>
         PlayerMenuItem.Option($"{r.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture)}x", Math.Abs(_rate - r) < 0.001,
@@ -243,8 +273,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenAudioMenu(bool keyboard = false)
     {
         if (_mpv?.Tracks().Any(t => t.Type == "audio") != true) { Toast("没有可选的音轨"); return; }
-        if (!PrepareMenu()) return;
-        _menu.OpenPanel(new PlayerControlPanel(AudioPanel), RectOf(_audioButton.View), keyboard, width: 480);
+        OpenOver(_audioButton, at => _menu.OpenPanel(new PlayerControlPanel(AudioPanel), at, keyboard, width: 480));
     }
 
     private AudioSelection? _pendingAudio;
@@ -336,11 +365,10 @@ internal sealed partial class MpvPlayerPage
 
     // ---- 字幕 ----
 
-    /// <summary>The 字幕 panel: tracks as cards on top, then every setting inline, below the 字幕 button.</summary>
+    /// <summary>The 字幕 panel: tracks as cards on top, then every setting inline, over the 字幕 button.</summary>
     private void OpenSubtitleMenu(bool keyboard = false)
     {
-        if (!PrepareMenu()) return;
-        _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), RectOf(_subtitleButton.View), keyboard, width: 500);
+        OpenOver(_subtitleButton, at => _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), at, keyboard, width: 500));
     }
 
     private double _subtitleDelay, _secondDelay;
@@ -523,7 +551,7 @@ internal sealed partial class MpvPlayerPage
                     new("设为主字幕", PlayerIcons.Subtitles, () => _ = Use(found, i, false)) { ClosesAll = true },
                     new("设为副字幕", PlayerIcons.SubtitlesOutlined, () => _ = Use(found, i, true)) { ClosesAll = true },
                 ])).ToList(),
-                RectOf(_subtitleButton.View));
+                Over(_subtitleButton));
         }
         catch (Exception e) when (e is not OutOfMemoryException) { if (Same()) Toast("搜索字幕失败：" + EngineTrialSession.Describe(e), 4); }
 
@@ -621,8 +649,7 @@ internal sealed partial class MpvPlayerPage
     {
         if (_context is null) return;
         if (!_engine.DanmakuReady && _danmakuTrack is null && !CanLoadSavedComments) { Toast("还没有配置弹幕服务器：设置 → 弹幕"); return; }
-        if (!PrepareMenu()) return;
-        _menu.OpenPanel(new PlayerControlPanel(DanmakuPanel), RectOf(_danmakuButton.View), keyboard, width: 500);
+        OpenOver(_danmakuSetup, at => _menu.OpenPanel(new PlayerControlPanel(DanmakuPanel), at, keyboard, width: 500));
     }
 
     /// <summary>The 弹幕 panel: on/off, the look inline, the time shift as a stepper, then finding other comments.</summary>
@@ -714,7 +741,7 @@ internal sealed partial class MpvPlayerPage
             Toast($"找到 {works.Length} 个作品");
             OpenMenu($"选择作品 · {works.Length} 个结果", () => works.Take(40).Select(w => new PlayerMenuItem(
                     w.EpisodeCount is { } n ? $"{w.Title} · {n} 集" : w.Title, PlayerIcons.MovieFilterOutlined, () => _ = Pick(w)) { ClosesAll = true }).ToList(),
-                RectOf(_danmakuButton.View));
+                Over(_danmakuSetup));
         }
         catch (Exception e) when (e is not OutOfMemoryException) { if (Same()) Toast("搜索弹幕失败：" + EngineTrialSession.Describe(e), 4); }
 
@@ -734,7 +761,7 @@ internal sealed partial class MpvPlayerPage
                 if (episodes.Length == 1) { Load(0); return; }
                 OpenMenu($"选择集 · {work.Title}", () => episodes.Select((e, i) => PlayerMenuItem.Option(
                     e.Title, target.Episode is { } n && e.Number == n, () => Load(i)) with { ClosesAll = true }).ToList(),
-                    RectOf(_danmakuButton.View));
+                    Over(_danmakuSetup));
             }
             catch (Exception e) when (e is not OutOfMemoryException) { if (Same()) Toast("获取集列表失败：" + EngineTrialSession.Describe(e), 4); }
         }
@@ -828,6 +855,7 @@ internal sealed partial class MpvPlayerPage
         _adjuster?.Finish();
         ClosePanel();
         _panel = panel;
+        ShowVolumePop(false);
         if (panel is PlayerSourcesPanel)
         {
             _info.Visibility = Visibility.Collapsed;

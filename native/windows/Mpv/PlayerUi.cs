@@ -414,6 +414,38 @@ internal static class PlayerUi
         return glyph;
     }
 
+    /// <summary>「弹」 in a rounded frame with a gear on its corner: the 弹幕设置 button beside the on/off one.</summary>
+    public static UIElement DanmakuSettingsGlyph(bool hover)
+    {
+        var color = hover ? Ink : 0xFFFFFFFF;
+        var word = Text(14, bold: true, color: color);
+        word.Text = "弹";
+        word.HorizontalAlignment = HorizontalAlignment.Center;
+        // The disc under the gear keeps it apart from the frame.
+        var gear = new Border
+        {
+            Width = 19, Height = 19, CornerRadius = new CornerRadius(9.5), Background = Brush(hover ? 0xFFFFFFFF : Ink),
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+            Child = PlayerIcons.Create(PlayerIcons.Settings, 17, Brush(color)),
+        };
+        return new Grid
+        {
+            Width = 36, Height = 36, IsHitTestVisible = false,
+            Children =
+            {
+                new Border { Width = 28, Height = 26, CornerRadius = new CornerRadius(6), BorderBrush = Brush(color), BorderThickness = new Thickness(2), Child = word },
+                gear,
+            },
+        };
+    }
+
+    /// <summary>A thin line between groups of bar buttons.</summary>
+    public static Border Separator() => new()
+    {
+        Width = 1.5, Height = 26, Margin = new Thickness(14, 0, 14, 0), Background = Brush(0x4DFFFFFF),
+        VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
+    };
+
     /// <summary>+1 for a wheel turn away from the viewer, -1 towards.</summary>
     public static int Wheel(PointerRoutedEventArgs e, UIElement on) => e.GetCurrentPoint(on).Properties.MouseWheelDelta > 0 ? 1 : -1;
 }
