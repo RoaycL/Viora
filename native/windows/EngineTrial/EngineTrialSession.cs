@@ -821,12 +821,40 @@ internal sealed partial class EngineTrialSession : IDisposable
     private const int IndexConcurrency = 2;
     private readonly System.Threading.SemaphoreSlim _indexSlots = new(IndexConcurrency, IndexConcurrency);
 
-    private Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope, bool full = false, bool automaticPrimary = false)
+    // An automatic refresh that failed (server down, 522, a page it can't
+    // read) waits before the next page visit tries again: every Home, search
+    // or player return used to start another 20 s request against the same
+    // server. Manual syncs from settings always run.
+    private readonly Dictionary<string, (long Until, long Delay)> _indexBackoff = new();
+    private static readonly long IndexRetryFirstMs = (long)TimeSpan.FromMinutes(2).TotalMilliseconds;
+    private static readonly long IndexRetryMaxMs = (long)TimeSpan.FromMinutes(30).TotalMilliseconds;
+
+    private bool IndexBackingOff(string scope)
+    {
+        lock (_refreshing)
+            return _indexBackoff.TryGetValue(scope, out var b) && b.Until > Environment.TickCount64;
+    }
+
+    private void IndexFailed(string scope, Exception error)
+    {
+        long delay;
+        lock (_refreshing)
+        {
+            delay = _indexBackoff.TryGetValue(scope, out var b) ? Math.Min(b.Delay * 2, IndexRetryMaxMs) : IndexRetryFirstMs;
+            _indexBackoff[scope] = (Environment.TickCount64 + delay, delay);
+        }
+        AppLog.Write($"operation=sync_index stage=backoff retryInMs={delay} errorCode={error.GetType().Name}");
+    }
+
+    private Task<IndexSync> RefreshIndex(ServerAccount account, string id, string scope, bool full = false, bool automaticPrimary = false,
+        bool manual = false)
     {
         var key = (account, scope);
         Lazy<Task<IndexSync>>? request = null;
         lock (_refreshing)
         {
+            if (!manual && !full && !_refreshing.ContainsKey(key) && IndexBackingOff(scope))
+                return Task.FromResult(new IndexSync(false, 0, false));
             // The bind in EnsureIndex may have overlapped another completed sync.
             // Manual incremental requests must still run after an automatic one.
             if (automaticPrimary && _indexed == scope) return Task.FromResult(new IndexSync(false, 0, false));
@@ -870,7 +898,13 @@ internal sealed partial class EngineTrialSession : IDisposable
                     }
                 });
                 written = result.Written;
+                if (written) lock (_refreshing) _indexBackoff.Remove(scope);
                 return result;
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                IndexFailed(scope, error);
+                throw;
             }
             finally
             {
@@ -978,6 +1012,7 @@ internal sealed partial class EngineTrialSession : IDisposable
                 next.Dispose();
                 AppLog.Write($"operation=signIn stage=restore provider={record.Kind} outcome=failed errorCode={error.GetType().Name}");
                 if (primary) throw;
+                _sideRetryAt[record.Id] = Environment.TickCount64 + SideRetryMs;
                 return null; // A temporary outage must not trigger a password login.
             }
         }

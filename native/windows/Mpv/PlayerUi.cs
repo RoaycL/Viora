@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Viora.WinUI.EngineTrial;
 using Windows.UI;
 
 namespace Viora.WinUI.Mpv;
@@ -72,30 +73,58 @@ internal static class PlayerUi
     }
 
     /// <summary>
-    /// The one surface of every popup (menus, the 字幕 panel, dialogs, forms): denser glass than the
-    /// control bar so text behind it never reads as part of it, a lit top edge and a thin outline.
+    /// The one surface of every popup (menus, the 字幕 panel, dialogs, forms): see-through frosted glass.
+    /// Two acrylic layers, each with only a light tint: the inner one blurs what the outer one already
+    /// blurred, so whatever is behind melts into soft colour instead of showing as text, while the
+    /// low tint lets the picture's colours through. A lit top edge, a faint white sheen and a thin outline.
     /// </summary>
     public static Border Popup(double radius, Thickness padding, UIElement? child)
     {
-        var glass = Glass(radius, padding, child);
-        if (glass.Background is AcrylicBrush tint)
+        var corner = new CornerRadius(radius);
+        var sheen = new Border
         {
-            tint.TintColor = Argb(0xFF16181E);
-            tint.TintOpacity = 0.62;
-            tint.TintLuminosityOpacity = 0.85;
-            tint.FallbackColor = Argb(0xFF1C1E25);
-        }
-        glass.BorderBrush = new LinearGradientBrush
-        {
-            StartPoint = new Windows.Foundation.Point(0.5, 0), EndPoint = new Windows.Foundation.Point(0.5, 1),
-            GradientStops =
+            CornerRadius = corner, Padding = padding, Child = child,
+            Background = new LinearGradientBrush
             {
-                new GradientStop { Color = Argb(0x38FFFFFF), Offset = 0 },
-                new GradientStop { Color = Argb(0x14FFFFFF), Offset = 1 },
+                StartPoint = new Windows.Foundation.Point(0.5, 0), EndPoint = new Windows.Foundation.Point(0.5, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = Argb(0x1CFFFFFF), Offset = 0 },
+                    new GradientStop { Color = Argb(0x06FFFFFF), Offset = 0.45 },
+                    new GradientStop { Color = Argb(0x02FFFFFF), Offset = 1 },
+                },
             },
         };
-        return glass;
+        var deeper = new Border
+        {
+            CornerRadius = corner, Child = sheen,
+            Background = new AcrylicBrush
+            {
+                TintColor = Argb(0xFF101218), TintOpacity = 0.12, TintLuminosityOpacity = 0.18, FallbackColor = Argb(0x00000000),
+            },
+        };
+        return new Border
+        {
+            CornerRadius = corner, BorderThickness = new Thickness(1), Child = deeper, Tag = sheen,
+            Background = new AcrylicBrush
+            {
+                TintColor = Argb(0xFF14161D), TintOpacity = 0.26, TintLuminosityOpacity = 0.42, FallbackColor = Argb(0xF01C1E25),
+            },
+            BorderBrush = new LinearGradientBrush
+            {
+                StartPoint = new Windows.Foundation.Point(0.5, 0), EndPoint = new Windows.Foundation.Point(0.5, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = Argb(0x4DFFFFFF), Offset = 0 },
+                    new GradientStop { Color = Argb(0x14FFFFFF), Offset = 0.5 },
+                    new GradientStop { Color = Argb(0x0FFFFFFF), Offset = 1 },
+                },
+            },
+        };
     }
+
+    /// <summary>The border of a <see cref="Popup"/> whose Child is the content passed in.</summary>
+    public static Border PopupContent(Border popup) => (Border)popup.Tag;
 
     /// <summary>
     /// A system <see cref="ContentDialog"/> in the popup look: the same glass, radius and outline as
@@ -325,6 +354,45 @@ internal static class PlayerUi
         }
 
         public void Draw() => View.Content = _draw(_icon, _hover);
+
+        /// <summary>A soft disc behind the icon while what it opened is showing.</summary>
+        public void Select(bool on) => View.Background = Brush(on ? 0x2EFFFFFFu : 0);
+    }
+
+    /// <summary>「1080P」 in a thin rounded outline, drawn like an icon (no fill), for the 片源 button.</summary>
+    public static UIElement TagGlyph(string text, bool hover)
+    {
+        var color = hover ? Ink : 0xFFFFFFFF;
+        var words = Text(text.Length > 3 ? 13 : 15, bold: true, color: color);
+        words.Text = text;
+        words.HorizontalAlignment = HorizontalAlignment.Center;
+        words.TextTrimming = TextTrimming.None;
+        return new Border
+        {
+            Height = 26, MinWidth = 32, Padding = new Thickness(5, 0, 5, 1), CornerRadius = new CornerRadius(6),
+            BorderBrush = Brush(color), BorderThickness = new Thickness(2), Child = words, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        };
+    }
+
+    /// <summary>The speed gauge; once the rate isn't 1x a small 「1.5x」 sits on its lower right.</summary>
+    public static UIElement RateGlyph(string icon, double rate, bool hover)
+    {
+        var color = hover ? Ink : 0xFFFFFFFF;
+        var glyph = new Grid { Width = 60, Height = 60, IsHitTestVisible = false };
+        var gauge = PlayerIcons.Create(icon, 34, Brush(color));
+        glyph.Children.Add(gauge);
+        if (Math.Abs(rate - 1) < 0.001) return glyph;
+        var words = Text(12, bold: true, color: hover ? 0xFFFFFFFF : Ink);
+        words.Text = PlayerRules.Rate(rate) + "x";
+        words.TextTrimming = TextTrimming.None;
+        glyph.Children.Add(new Border
+        {
+            Height = 18, Padding = new Thickness(4, 0, 4, 1), CornerRadius = new CornerRadius(9), Background = Brush(hover ? Ink : 0xFFFFFFFF),
+            Child = words, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, -2, 4),
+        });
+        return glyph;
     }
 
     /// <summary>「弹」 in a ring; a slash across it while danmaku is off.</summary>

@@ -112,9 +112,15 @@ internal sealed partial class EngineTrialSession
 
     // The home rows and live search can ask for the same login. Register the task before
     // it starts, even without a UI synchronization context. A late login is still useful.
+    // A side server that just timed out or answered 5xx is left alone for a
+    // minute, so switching pages doesn't queue another 20 s sign-in each time.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> _sideRetryAt = new();
+    private static readonly long SideRetryMs = (long)TimeSpan.FromMinutes(1).TotalMilliseconds;
+
     private async Task<bool> SignInOther(ServerRecord record)
     {
         if (AccountOf(record.Id) is not null) return true;
+        if (_sideRetryAt.TryGetValue(record.Id, out var at) && at > Environment.TickCount64) return false;
         var opening = _opening.GetOrAdd(record.Id, id => Opening(id, OpenMode.Side));
         try { return await opening.Value.WaitAsync(SideTimeout); }
         catch (TimeoutException) { return false; }
@@ -153,6 +159,7 @@ internal sealed partial class EngineTrialSession
                     return mode != OpenMode.Reconnect && AccountOf(id) is not null;
                 }
                 if (opened is not { } login) return false;
+                _sideRetryAt.TryRemove(id, out _);
                 if (mode != OpenMode.Side) Take(id, login.Account, login.UserId);
                 else if (_others.TryAdd(id, (login.Account, login.UserId))) _ = ReplayPlayback(id, login.Account);
                 else
@@ -596,7 +603,7 @@ internal sealed partial class EngineTrialSession
         if (!scopes.TryGetValue(id, out var scope)) return;
         _store.BindIndexAccounts(scopes);
         var account = On(id);
-        var result = await RefreshIndex(account, id, scope, full);
+        var result = await RefreshIndex(account, id, scope, full, manual: true);
         if (!result.Written || !ReferenceEquals(account, AccountOf(id)))
             throw new FormException("账号已切换或有更新的同步任务，本次结果未采用");
         Count(id);

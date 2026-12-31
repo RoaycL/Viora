@@ -66,10 +66,10 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly TextBlock _durationText = PlayerUi.Text(24, bold: true, tabular: true);
     private readonly PlayerSeekBar _seekBar = new();
     private readonly PlayerSlider _volumeSlider = new(120, 40, 5, 14);
-    private readonly TextBlock _qualityText = PlayerUi.ButtonLabel("资源");
-    private readonly TextBlock _rateText = PlayerUi.ButtonLabel("倍速");
+    /// <summary>The source's resolution in the 片源 button's frame (「4K」「1080P」), empty when unknown.</summary>
+    private string _qualityLabel = "";
     private readonly PlayerUi.IconButton _danmakuButton, _fullButton, _audioButton, _subtitleButton, _moreButton, _playButton, _nextButton, _muteButton;
-    private readonly Button _qualityButton, _episodesButton, _rateButton;
+    private readonly PlayerUi.IconButton _qualityButton, _episodesButton, _rateButton;
     private readonly Grid _row = new() { Height = 76 };
     private readonly Border _panelHost = new() { Visibility = Visibility.Collapsed };
     private Border _bar = null!;
@@ -155,9 +155,12 @@ internal sealed partial class MpvPlayerPage : Grid
         _playButton = new(PlayerIcons.Pause, "暂停", TogglePause, 50, 76);
         _nextButton = new(PlayerIcons.SkipNext, "下一集", () => PlayNeighbour(1), 40);
         _muteButton = new(PlayerIcons.VolumeUp, "静音", ToggleMute, 34);
-        _qualityButton = PlayerUi.TextButton(_qualityText, OpenSources);
-        _episodesButton = PlayerUi.TextButton(PlayerUi.ButtonLabel("选集"), OpenEpisodes);
-        _rateButton = PlayerUi.TextButton(_rateText, () => OpenRateMenu());
+        // Plain icons like the rest of the bar, no frames: the resolution as a small outlined tag,
+        // the speed as a gauge with the rate beside it once it isn't 1x.
+        _qualityButton = new(PlayerIcons.SwapHoriz, "切换资源", OpenSources, 34,
+            draw: (icon, hover) => _qualityLabel.Length > 0 ? PlayerUi.TagGlyph(_qualityLabel, hover) : PlayerIcons.Create(icon, 34, PlayerUi.Brush(hover ? PlayerUi.Ink : 0xFFFFFFFF)));
+        _episodesButton = new(PlayerIcons.VideoLibraryOutlined, "选集", OpenEpisodes, 34);
+        _rateButton = new(PlayerIcons.Speed, "倍速", () => OpenRateMenu(), 34, draw: (icon, hover) => PlayerUi.RateGlyph(icon, _rate, hover));
 
         _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } });
         _seekText.HorizontalAlignment = HorizontalAlignment.Center;
@@ -283,7 +286,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _durationText.TextAlignment = TextAlignment.Right;
         Line(time, 1, _positionText, _seekBar, _durationText);
         _volumeSlider.VerticalAlignment = VerticalAlignment.Center;
-        Line(_row, 4, _playButton.View, _nextButton.View, _muteButton.View, _volumeSlider, new Grid(), _qualityButton, _episodesButton, _rateButton);
+        Line(_row, 4, _playButton.View, _nextButton.View, _muteButton.View, _volumeSlider, new Grid(), _qualityButton.View, _episodesButton.View, _rateButton.View);
         _panelHost.Margin = _row.Margin = new Thickness(0, 14, 0, 0);
         var column = new StackPanel { Children = { time, _row, _panelHost } };
         _bar = new Border { Padding = new Thickness(28, 18, 28, 12), Child = column, Background = PlayerUi.Brush(0) };
@@ -614,12 +617,14 @@ internal sealed partial class MpvPlayerPage : Grid
         _danmaku.Comments = [];
         _danmaku.ShiftMs = 0;
         ShowDanmaku(_engine.Settings.Danmaku.Enabled);
-        _qualityButton.Visibility = _context is null ? Visibility.Collapsed : Visibility.Visible;
-        _nextButton.View.Visibility = _episodesButton.Visibility = IsEpisode ? Visibility.Visible : Visibility.Collapsed;
+        _qualityButton.View.Visibility = _context is null ? Visibility.Collapsed : Visibility.Visible;
+        _nextButton.View.Visibility = _episodesButton.View.Visibility = IsEpisode ? Visibility.Visible : Visibility.Collapsed;
         _nextButton.View.IsEnabled = false;
         if (_context is not { } context) return;
         var resolution = PlayerRules.Resolution(context.Source);
-        _qualityText.Text = resolution == "未知" ? "片源" : resolution;
+        _qualityLabel = resolution == "未知" ? "" : resolution;
+        _qualityButton.Set(PlayerIcons.SwapHoriz, _qualityLabel.Length > 0 ? $"切换资源（当前 {_qualityLabel}）" : "切换资源");
+        _qualityButton.Draw();
         if (_danmakuWanted && _engine.DanmakuReady)
         {
             var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
@@ -770,7 +775,12 @@ internal sealed partial class MpvPlayerPage : Grid
             _buffering = b;
             if (b) CancelPreload();
         });
-        mpv.SpeedChanged += s => Ui(() => { _rate = s; _rateText.Text = Math.Abs(s - 1) < 0.001 ? "倍速" : PlayerRules.Rate(s) + "x"; });
+        mpv.SpeedChanged += s => Ui(() =>
+        {
+            _rate = s;
+            _rateButton.Set(PlayerIcons.Speed, Math.Abs(s - 1) < 0.001 ? "倍速" : $"倍速 {PlayerRules.Rate(s)}x");
+            _rateButton.Draw();
+        });
         // Arm on the mpv thread. A busy dispatcher can miss the only frame of a paused open.
         var queue = DispatcherQueue;
         mpv.FileLoaded += () =>
@@ -2011,6 +2021,14 @@ internal sealed partial class MpvPlayerPage : Grid
         _seekGlass.Visibility = Visibility.Collapsed;
         if (what != "small" && _info.Visibility == Visibility.Visible) ToggleInfo();
         ShowOsd();
+        if (what.StartsWith("more>", StringComparison.Ordinal))
+        {
+            // 「更多」 then a tap on each named row in turn, through the same path as the pointer.
+            OpenMoreMenu(RectOf(_moreButton.View), keyboard: false);
+            foreach (var label in what.Split('>')[1..])
+                if (!_menu.ShotPick(label)) throw new InvalidOperationException($"更多 menu has no row 「{label}」");
+            return;
+        }
         switch (what)
         {
             case "more": OpenMoreMenu(RectOf(_moreButton.View), keyboard: true); break;
