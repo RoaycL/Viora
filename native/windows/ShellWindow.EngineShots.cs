@@ -592,6 +592,7 @@ internal sealed partial class ShellWindow
                         }
                         for (var i = 0; i < 8; i++) TopDetail?.View.Navigate(Windows.System.VirtualKey.Down);
                         await Shot("5a-detail-end", 4);
+                        await ShotDownloadDialogs(item);
                         NavigateBack(false);
                         if (TopDetail is not null || _enginePage is not WallPage)
                             throw new InvalidOperationException("Back from details did not return to the library grid");
@@ -881,6 +882,25 @@ internal sealed partial class ShellWindow
             finally
             {
                 Close();
+            }
+
+            // The demo server has no external subtitles or danmaku, so the dialogs get local rows. Nothing is downloaded.
+            async Task ShotDownloadDialogs(MediaItem item)
+            {
+                var (one, _) = EngineDetail.DownloadDialog(_root.XamlRoot, ["简体中文 · srt", "English · ass"], danmaku: true);
+                await ShotDialog(one, "5a-download-version");
+                var rows = Enumerable.Range(1, 48).Select(i => new EpisodeDownload(
+                    item with { Id = $"episode-{i}", Name = $"第 {i} 集", Kind = ItemKind.Episode, SeasonNumber = 1, EpisodeNumber = i }, null, i < 3 ? DownloadState.Done : null)).ToArray();
+                var (season, _) = EngineDetail.SeasonDialog(_root.XamlRoot, new(rows, 1L << 40), 1);
+                await ShotDialog(season, "5a-download-season");
+            }
+
+            async Task ShotDialog(ContentDialog dialog, string name)
+            {
+                var answer = dialog.ShowAsync();
+                await Shot(name, 1, includePopup: true);
+                dialog.Hide();
+                await answer;
             }
 
             async Task VerifyCalendar(string name)

@@ -526,6 +526,23 @@ internal open class SettingLine(context: Context, title: String, note: String? =
     }
 }
 
+/** One of several in a list; the present one is ticked. */
+internal class PickLine(context: Context, private val title: String, run: () -> Unit) : SettingLine(context, title) {
+    private val tick = context.icon(Icon.CHECK, 26)
+    var picked = false
+        set(value) {
+            field = value
+            tick.visibility = if (value) View.VISIBLE else View.INVISIBLE
+            contentDescription = if (value) "$title，已选" else title
+        }
+
+    init {
+        line.addView(tick, linear(26, 26))
+        onOpen = run
+        picked = false
+    }
+}
+
 /** 开关行 */
 internal class SwitchLine(context: Context, private val title: String, on: Boolean, note: String? = null, private val changed: (Boolean) -> Unit) : SettingLine(context, title, note) {
     private val knob = View(context).apply { background = Tv.round(Tv.WHITE, 14f) }

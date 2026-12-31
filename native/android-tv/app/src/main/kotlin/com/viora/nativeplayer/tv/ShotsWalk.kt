@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.ServerItem
+import uniffi.viora_engine.StreamKind
 
 /** Debug builds only, for CI: walks the pages against the public Jellyfin demo and saves a PNG of each under files/shots. */
 internal class ShotsWalk(private val app: EngineTvActivity, private val dir: File) {
@@ -43,6 +44,17 @@ internal class ShotsWalk(private val app: EngineTvActivity, private val dir: Fil
                     quietly { browser.itemsOf(server.id, movies.id) }?.firstOrNull { !it.backdropImageTag.isNullOrEmpty() }?.let {
                         app.cards.open(ServerItem(server.id, it))
                         shot("5-detail", 10_000)
+                        quietly { browser.sourcesOf(server.id, it) }?.firstOrNull()?.let { version ->
+                            // The demo has no subtitle files, so two made-up ones; nothing is downloaded.
+                            version.source.streams.firstOrNull()?.let { one ->
+                                val file = one.copy(kind = StreamKind.SUBTITLE, codec = "srt", title = "简体中文", isExternal = true)
+                                val choices = DownloadChoices(version.source.copy(streams = listOf(file, file.copy(title = "English"))), comments = true)
+                                choices.chooseMain(0u)
+                                app.stage.chooseDownload(choices) {}
+                                shot("5c-download-choices", 1_200)
+                                app.stage.closeAll()
+                            }
+                        }
                         repeat(3) { press(app, KeyEvent.KEYCODE_DPAD_DOWN); delay(400) }
                         shot("5a-detail-below", 1_500)
                     }

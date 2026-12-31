@@ -428,7 +428,7 @@ private class MobileDetail(
                     render()
                 }
             }
-            if (state == null) browser.chooseDownload(o.source, this@MobileDetail::select) { start(it) }
+            if (state == null) chooseDownload(browser.downloadChoices(o.source)) { if (body.isAttachedToWindow) start(it) }
             else start(null)
         }.apply { isEnabled = !updatingDownload }
     }

@@ -162,7 +162,7 @@ internal static partial class EngineForm
         return null;
     }
 
-    private static Button Press(string name)
+    internal static Button Press(string name)
     {
         var button = new Button
         {
@@ -175,7 +175,7 @@ internal static partial class EngineForm
     }
 
     /// <summary>Draws now and whenever the pointer or the keyboard comes and goes; the result draws again.</summary>
-    private static Action Follow(Button button, Action<bool> paint)
+    internal static Action Follow(Button button, Action<bool> paint)
     {
         var over = false;
         void Draw() => paint(over || button.FocusState == FocusState.Keyboard);
