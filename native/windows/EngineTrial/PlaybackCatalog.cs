@@ -308,7 +308,11 @@ internal sealed partial class EngineTrialSession
         Record(episode.ServerId) is { } r && (episode.ServerId == current || r.Aggregate)
         && VioraEngineMethods.ParentalServerVisible(r) && ScopeOf(r.Id) == episode.Owner;
 
-    public async Task<EpisodeQueue> PlaybackQueue(TrialPlayback playback, CancellationToken stop = default, EpisodeQueue? previous = null)
+    // early: this server's own episodes, shown while other libraries are still being asked
+    // (an aggregate read can take a server's whole deadline). Marked incomplete, so it never
+    // continues a queue or bridges seasons on its own.
+    public async Task<EpisodeQueue> PlaybackQueue(TrialPlayback playback, CancellationToken stop = default,
+        EpisodeQueue? previous = null, Action<EpisodeQueue>? early = null)
     {
         var here = playback.ServerId;
         stop.ThrowIfCancellationRequested();
@@ -329,25 +333,39 @@ internal sealed partial class EngineTrialSession
                 return [];
             }
         }
-        try
+        var wide = Wide();
+        async Task Wide()
         {
-            if (!playback.Offline && VisibleServers().Any(s => s.Id != here && s.Aggregate))
-                await ReadPlaybackLibraries(playback, true, x => others.AddRange(x.Episodes), _ => incomplete = true, stop);
-        }
-        catch (Exception e) when (e is EngineException or TimeoutException or FormException)
-        {
-            incomplete = true;
-            AppLog.Write($"operation=playback_queue stage=series errorCode={e.GetType().Name}");
+            try
+            {
+                if (!playback.Offline && VisibleServers().Any(s => s.Id != here && s.Aggregate))
+                    await ReadPlaybackLibraries(playback, true, x => { lock (others) others.AddRange(x.Episodes); }, _ => incomplete = true, stop);
+            }
+            catch (Exception e) when (e is EngineException or TimeoutException or FormException)
+            {
+                incomplete = true;
+                AppLog.Write($"operation=playback_queue stage=series errorCode={e.GetType().Name}");
+            }
         }
         var list = await own;
         stop.ThrowIfCancellationRequested();
         if (!EpisodeAllowed(current, here)) throw new FormException("播放账号已变更，请重新打开剧集");
         if (!list.Any(e => e.Id == current.Item.Id && (string.IsNullOrEmpty(e.SeriesId) || e.SeriesId == current.Item.SeriesId)))
             incomplete = true;
-        var selected = Options;
         var local = list.Where(i => string.IsNullOrEmpty(i.SeriesId) || i.SeriesId == current.Item.SeriesId)
-            .Select(i => new QueueEpisode(here, current.Owner, i, current.ServerName));
-        var pinned = selected.Order == SourceOrder.Server ? selected.PinnedServer : null;
-        return await Task.Run(() => new EpisodeQueue(current, local.Concat(others), pinned, incomplete), stop);
+            .Select(i => new QueueEpisode(here, current.Owner, i, current.ServerName)).ToArray();
+        string? Pinned() => Options is { Order: SourceOrder.Server } selected ? selected.PinnedServer : null;
+        if (early is not null && !wide.IsCompleted && local.Length > 0)
+        {
+            QueueEpisode[] sofar;
+            lock (others) sofar = [.. others];
+            var pinned = Pinned();
+            early(await Task.Run(() => new EpisodeQueue(current, local.Concat(sofar), pinned, true), stop));
+        }
+        await wide;
+        stop.ThrowIfCancellationRequested();
+        if (!EpisodeAllowed(current, here)) throw new FormException("播放账号已变更，请重新打开剧集");
+        var final = Pinned();
+        return await Task.Run(() => new EpisodeQueue(current, local.Concat(others), final, incomplete), stop);
     }
 }

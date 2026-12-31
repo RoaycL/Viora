@@ -805,12 +805,15 @@ internal sealed partial class MpvPlayerPage
     private void OpenEpisodes()
     {
         if (_context is not { } context || !IsEpisode) return;
-        if (_episodes is { IsCompletedSuccessfully: true, Result.Incomplete: true })
+        if (_episodes is { IsCompletedSuccessfully: true, Result.Incomplete: true } partial)
         {
+            // Ask the missing libraries again, but show what was found right away:
+            // an offline server would otherwise blank the panel for its whole timeout.
+            _episodesSoFar = partial.Result;
             _episodes = null;
             _ = FindNeighbours(context);
         }
-        OpenPanel(new PlayerEpisodesPanel(Episodes(context), context.Picture, episode =>
+        OpenPanel(new PlayerEpisodesPanel(Episodes(context), _episodesSoFar, context.Picture, episode =>
         {
             ClosePanel();
             if (ReferenceEquals(_context, context) && !episode.Is(context.ServerId, context.Item.Id)) _ = GoTo(episode);
