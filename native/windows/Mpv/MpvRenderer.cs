@@ -1,5 +1,6 @@
 #if VIORA_ENGINE || VIORA_MPV_TEST
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -45,6 +46,24 @@ internal sealed unsafe class MpvRenderer : IDisposable
     // acquired after the player announces the new media, and only on successful Present.
     public void OnNextPresentation(Action<long>? report) => Volatile.Write(ref _onPresent, report);
     private MpvFrameSampler? _sampler;
+    private IReadOnlyList<MpvBlur.Area>? _blurWanted, _blurDrawn;
+    private MpvBlur? _blur;
+    private bool _blurFailed;
+
+    /// <summary>
+    /// Areas of the picture to show frosted (under the open popups), in swap chain pixels; null or
+    /// empty for none. A new list redraws the frame, also while paused.
+    /// </summary>
+    public void Blur(IReadOnlyList<MpvBlur.Area>? areas)
+    {
+        lock (_wake)
+        {
+            if (_stop || _terminated) return;
+            if (areas is not { Count: > 0 } && _blurWanted is not { Count: > 0 }) return;
+            Volatile.Write(ref _blurWanted, areas is { Count: > 0 } ? areas : null);
+            _wake.Set();
+        }
+    }
     internal sealed record Analysis(Func<bool> CanAccept, Action<byte[], int, int> Submit, Action Clear);
     private Analysis? _analysis, _sampling;
     private volatile string? _sampleError;
@@ -95,6 +114,10 @@ internal sealed unsafe class MpvRenderer : IDisposable
     }
 #if VIORA_MPV_TEST
     internal Action<uint>? TestPixel;
+#if VIORA_MPV_TEST
+    /// <summary>The middle column of every presented SDR frame, top to bottom (popup blur test).</summary>
+    internal Action<uint[]>? TestColumn;
+#endif
 #endif
 
     private PanelSize _wanted;
@@ -279,8 +302,9 @@ internal sealed unsafe class MpvRenderer : IDisposable
                 var flags = MpvNative.RenderContextUpdate(_render);
                 bool updated = (flags & MpvNative.RenderUpdateFrame) != 0;
                 hasFrame |= updated;
+                bool blurChanged = !ReferenceEquals(Volatile.Read(ref _blurWanted), _blurDrawn);
                 if (!hasFrame) probe?.TrySetResult(null);
-                else if (updated || resized || probe != null ||
+                else if (updated || resized || probe != null || blurChanged ||
                          (_redraw && !_changingColor && _applied!.Hdr == Volatile.Read(ref _wanted).Hdr))
                     Draw(probe, updated ? present : null);
             }
@@ -549,6 +573,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
         var result = MpvNative.RenderContextRender(_render, parameters);
         if (result < 0) throw new InvalidOperationException(MpvNative.Error(result));
         var rendered = Stopwatch.GetTimestamp();
+        ApplyBlur(fbo.W, fbo.H);
         _submit();
         if (_rtx != null && !_rtx.TryBlit(out var reason))
         {
@@ -572,6 +597,8 @@ internal sealed unsafe class MpvRenderer : IDisposable
 #if VIORA_MPV_TEST
         if (TestPixel is { } check && ReadBack(null, _applied.Width, _applied.Height) is { } sampled)
             check(sampled.Item1);
+        if (TestColumn is { } column && _back!.Description.Format == Format.B8G8R8A8_UNorm)
+            column(ReadColumn(_applied.Width, _applied.Height));
 #endif
         var submitted = Stopwatch.GetTimestamp();
         (uint, uint)? sample = null;
@@ -609,6 +636,51 @@ internal sealed unsafe class MpvRenderer : IDisposable
         _frames = 0;
         _renderTicks = _submitTicks = _presentTicks = 0;
     }
+
+    private void ApplyBlur(int fboW, int fboH)
+    {
+        var areas = Volatile.Read(ref _blurWanted);
+        _blurDrawn = areas;
+        if (areas is not { Count: > 0 } || _blurFailed) return;
+        try
+        {
+            _blur ??= MpvBlur.TryCreate();
+            if (_blur is null || !_blur.Apply(areas, fboW, fboH, _applied!.Width, _applied.Height, FlipY))
+            {
+                _blurFailed = true;
+                MpvTrace.Write(_blur is null ? "popup blur: no framebuffer blit" : "popup blur: refused");
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _blurFailed = true;
+            MpvTrace.Write($"popup blur: {e.GetType().Name} 0x{e.HResult:X8}");
+        }
+    }
+
+#if VIORA_MPV_TEST
+    private uint[] ReadColumn(int w, int h)
+    {
+        var desc = _back!.Description;
+        desc.MiscFlags = ResourceOptionFlags.None;
+        desc.Usage = ResourceUsage.Staging;
+        desc.BindFlags = BindFlags.None;
+        desc.CPUAccessFlags = CpuAccessFlags.Read;
+        using var staging = _device.CreateTexture2D(desc);
+        _context.CopyResource(staging, _back);
+        var map = _context.Map(staging, 0, MapMode.Read);
+        try
+        {
+            var column = new uint[h];
+            for (int y = 0; y < h; y++) column[y] = *(uint*)((byte*)map.DataPointer + (long)y * map.RowPitch + (w / 2) * 4);
+            return column;
+        }
+        finally
+        {
+            _context.Unmap(staging, 0);
+        }
+    }
+#endif
 
     private (uint, uint)? ReadBack(string? file, int w, int h)
     {
@@ -662,6 +734,8 @@ internal sealed unsafe class MpvRenderer : IDisposable
             MpvNative.RenderContextSetUpdateCallback(_render, IntPtr.Zero, IntPtr.Zero);
             MpvNative.RenderContextFree(_render);
             _render = IntPtr.Zero;
+            _blur?.Dispose();
+            _blur = null;
         }
         if (_display != IntPtr.Zero)
         {
