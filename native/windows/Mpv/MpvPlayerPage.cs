@@ -135,6 +135,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private bool _sleepStopped;
 
     private Task<EpisodeQueue>? _episodes;
+    private EpisodeQueue? _episodesSoFar;
     private CancellationTokenSource? _episodeStop;
     private QueueEpisode? _next, _previous, _retryEpisode, _afterGap;
     private SourceSearch? _elsewhere;
@@ -608,6 +609,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _episodeStop?.Dispose();
         _episodeStop = null;
         _episodes = null;
+        _episodesSoFar = null;
         _next = _previous = _afterGap = null;
         _neighboursPending = IsEpisode;
         _nextWarm = new();
@@ -633,7 +635,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (IsEpisode)
         {
             _episodeStop = new();
-            _episodes = _engine.PlaybackQueue(context.Playback, _episodeStop.Token, previous);
+            _episodes = _engine.PlaybackQueue(context.Playback, _episodeStop.Token, previous, q => EarlyEpisodes(context, q));
             _ = FindNeighbours(context);
         }
     }
@@ -644,10 +646,18 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_episodes is null || _episodes.IsFaulted)
         {
             _episodeStop ??= new();
-            _episodes = _engine.PlaybackQueue(context.Playback, _episodeStop.Token);
+            _episodes = _engine.PlaybackQueue(context.Playback, _episodeStop.Token, early: q => EarlyEpisodes(context, q));
         }
         return _episodes;
     }
+
+    // This server's own episodes arrive long before a slow or offline library gives up.
+    private void EarlyEpisodes(PlayerContext context, EpisodeQueue sofar) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (_closed || !ReferenceEquals(_context, context)) return;
+        _episodesSoFar = sofar;
+        if (_panel is PlayerEpisodesPanel panel) panel.Early(sofar);
+    });
 
     private async Task FindNeighbours(PlayerContext context)
     {
@@ -1087,11 +1097,15 @@ internal sealed partial class MpvPlayerPage : Grid
             }
             at = RecoveryPosition(old);
             var restart = false;
+            var differs = false;
             if (sameTitle && _context is { } from && candidate.Context is { } to)
             {
                 var runtime = to.Source.RuntimeMs is > 0 ? to.Source.RuntimeMs : to.Item.RuntimeMs;
-                restart = !VioraEngineMethods.CompatibleResume(at, Runtime(from), runtime);
-                if (restart && quiet) return false;
+                differs = !VioraEngineMethods.CompatibleResume(at, Runtime(from), runtime);
+                if (differs && quiet) return false;
+                // A version picked by hand keeps the current time even when its length
+                // differs; only a position past its end has nowhere to go.
+                restart = differs && !PlayerRules.FitsIn(at, runtime);
                 candidate = candidate with { StartMs = restart ? 0 : at };
             }
 
@@ -1133,9 +1147,11 @@ internal sealed partial class MpvPlayerPage : Grid
             _clockReady = true;
             UpdateMask();
             Report();
-            AppLog.Write($"operation=playback stage=switch outcome=ok elapsedMs={Environment.TickCount64 - started} restart={restart}");
+            AppLog.Write($"operation=playback stage=switch outcome=ok elapsedMs={Environment.TickCount64 - started} restart={restart} lengthDiffers={differs}");
             if (sameTitle && active.Context is { } context)
-                Toast(restart ? "版本时长不匹配，已从头播放" : $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}");
+                Toast(restart ? "当前进度超出此版本时长，已从头播放"
+                    : differs ? $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}，版本时长不同，进度可能略有偏差"
+                    : $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}");
             else _toast.Visibility = Visibility.Collapsed;
             return true;
         }

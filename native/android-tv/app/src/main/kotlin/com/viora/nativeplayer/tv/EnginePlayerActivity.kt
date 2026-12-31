@@ -1202,8 +1202,14 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             closePanel()
             if (other.sameVersion(o) || source !== o) return@SourcesPanel
             val runtime = player?.durationMs?.takeIf { it > 0 } ?: o.resumeRuntimeMs
-            if (compatibleResume(positionMs, runtime, other.resumeRuntimeMs)) switchTo(o, other, null, true)
-            else stage.dialog("版本时长不同", "此版本无法沿用当前进度，是否从头播放？", 660) { close ->
+            val at = positionMs
+            val length = other.resumeRuntimeMs?.takeIf { it > 0 }
+            // A version picked by hand keeps the current time even when its length differs;
+            // only a time at or near its end has nowhere to go.
+            val fits = at == 0L || at > 0 && (length == null || at < length - 30_000)
+            if (compatibleResume(at, runtime, other.resumeRuntimeMs)) switchTo(o, other, null, true)
+            else if (fits) switchTo(o, other, null, true, lengthDiffers = true)
+            else stage.dialog("版本时长不同", "当前进度超出此版本时长，是否从头播放？", 660) { close ->
                 val stay = PillButton(context, "取消") { close() }
                 val start = PillButton(context, "从头播放", Icon.PLAY_ARROW) { close(); switchTo(o, other, null, false) }
                 with(stage) { this@dialog.addView(this@dialog.buttons(stay, start)) }
@@ -1213,12 +1219,16 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     /** Keep decoding the old stream until the selected file and route are both usable. */
-    private fun switchTo(o: PlayerSource, other: PlayerSource, line: String?, resume: Boolean) {
+    private fun switchTo(o: PlayerSource, other: PlayerSource, line: String?, resume: Boolean, lengthDiffers: Boolean = false) {
         if (source !== o) return
         val old = player ?: return
         opening?.cancel()
         stopCountdown()
-        stage.toast(if (line == null) "正在获取所选版本…" else "正在连接所选线路…")
+        stage.toast(when {
+            line != null -> "正在连接所选线路…"
+            lengthDiffers -> "版本时长不同，将接着当前进度播放，可能略有偏差…"
+            else -> "正在获取所选版本…"
+        })
         opening = scope.launch {
             try {
                 val selected = if (line != null) browser.playbackOnLine(other, line, positionMs)
