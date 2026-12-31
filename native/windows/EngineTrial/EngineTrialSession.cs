@@ -1004,7 +1004,13 @@ internal sealed partial class EngineTrialSession : IDisposable
             try
             {
                 await RestoreSaved(next, record.Id, saved);
-                return (next, saved.UserId, await next.Libraries());
+                var libraries = await next.Libraries();
+                // The token had run out and the engine signed in again: keep the new one.
+                if (await next.Session() is { } renewed && renewed.Token != saved.Token && renewed.UserId == saved.UserId)
+                    lock (_probes)
+                        if (stillWanted() && SavedSession(record.Id) == saved)
+                            _secrets.Put(SessionKey + record.Id, JsonSerializer.Serialize(new { userId = renewed.UserId, token = renewed.Token }));
+                return (next, saved.UserId, libraries);
             }
             catch (EngineException.AuthRejected)
             {

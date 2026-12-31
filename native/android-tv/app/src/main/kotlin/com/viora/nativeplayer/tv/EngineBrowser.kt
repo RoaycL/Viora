@@ -565,6 +565,10 @@ internal class EngineBrowser(
             try {
                 restoreSaved(next, id, user, token)
                 next.libraries()
+                // The token had run out and the engine signed in again: keep the new one.
+                next.session()?.takeIf { it.token != token && it.userId == user }?.let { fresh ->
+                    synchronized(serverWrites) { if (current()) keepSession(record.id, fresh.userId, fresh.token) }
+                }
                 return Opened(next, user)
             } catch (expired: EngineException.AuthRejected) {
                 next.close()

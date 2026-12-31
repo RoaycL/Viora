@@ -679,7 +679,12 @@ impl Store {
             ));
         }
         let mut db = self.conn();
-        let tx = db.transaction().map_err(storage)?;
+        // Immediate: it reads before it writes, and a deferred transaction
+        // can't take the write lock once another connection committed (WAL
+        // answers SQLITE_BUSY at once, without the busy timeout).
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
         let previous: HashMap<String, String> = {
             let mut stmt = tx
                 .prepare("SELECT server_id, account FROM index_accounts")
@@ -1138,7 +1143,8 @@ impl<'a> IndexWriter<'a> {
             .collect();
         let written = self
             .with_db(|db| -> rusqlite::Result<Option<usize>> {
-                let tx = db.transaction()?;
+                // Immediate: `live` reads before the writes (see bind_index_accounts).
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 if !Self::live(&tx, server_id, sync_id)? {
                     return Ok(None);
                 }
@@ -1225,7 +1231,9 @@ impl<'a> IndexWriter<'a> {
         for chunk in removed.chunks(2000) {
             let done = self
                 .with_db(|db| -> rusqlite::Result<Option<usize>> {
-                    let tx = db.transaction()?;
+                    // Immediate: `live` reads before the writes (see bind_index_accounts).
+                    let tx =
+                        db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                     if !Self::live(&tx, server_id, sync_id)? {
                         return Ok(None);
                     }

@@ -379,6 +379,16 @@ impl ServerAccount {
         }
     }
 
+    /// The session in use now: after an automatic sign-in it differs from the
+    /// one restored, and the host saves it for the next start.
+    pub async fn session(&self) -> Option<Session> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.session(),
+            Client::Plex(c) => c.session().cloned(),
+            Client::Fnos(c) => c.session(),
+        }
+    }
+
     pub async fn device_id(&self) -> String {
         match &*self.client.read().await {
             Client::Emby(c) => c.device_id().to_owned(),

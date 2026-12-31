@@ -208,7 +208,9 @@ impl EmbyClient {
             .send_once(method.clone(), path, query, body.clone(), with_token)
             .await;
         match (first, token) {
-            (Err(Error::AuthRejected(e)), Some(token)) => {
+            // 401 only: a 403 is a permission (a hidden library, a disabled
+            // feature), not an expired token, as in the stable app.
+            (Err(Error::AuthRejected(e)), Some(token)) if e.contains("HTTP 401") => {
                 if self.relogin(&token).await {
                     self.send_once(method, path, query, body, with_token).await
                 } else {
