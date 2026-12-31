@@ -27,6 +27,56 @@ pub(crate) fn response_etag(response: &reqwest::Response) -> Option<&str> {
     (tags.next().is_none() && strong_etag(tag)).then_some(tag)
 }
 
+pub(crate) fn imf_fixdate(s: &str) -> Option<i64> {
+    if s.len() != 29
+        || !s.is_ascii()
+        || &s[3..5] != ", "
+        || &s[7..8] != " "
+        || &s[11..12] != " "
+        || &s[16..17] != " "
+        || &s[22..23] != ":"
+        || &s[25..] != " GMT"
+    {
+        return None;
+    }
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == &s[8..11])?
+        + 1;
+    // Validate the calendar and clock in UTC, allowing a leap second separately.
+    let (year, day, hm) = (&s[12..16], &s[5..7], &s[17..22]);
+    let at = crate::time::parse_iso_ms(&format!("{year}-{month:02}-{day}T{hm}:00Z"))? / 1000;
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let weekday = (at.div_euclid(86_400) + 4).rem_euclid(7) as usize;
+    if &s[..3] != weekdays[weekday] || !s[23..25].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seconds = s[23..25].parse::<i64>().ok()?;
+    (seconds <= 60).then_some(at + seconds)
+}
+
+fn single_date<'a>(response: &'a reqwest::Response, name: &'static str) -> Option<(&'a str, i64)> {
+    let mut values = response.headers().get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values
+        .next()
+        .is_none()
+        .then_some((value, imf_fixdate(value)?))
+}
+
+pub(crate) fn single_modified(response: &reqwest::Response) -> Option<&str> {
+    Some(single_date(response, "last-modified")?.0)
+}
+
+pub(crate) fn response_modified(response: &reqwest::Response) -> Option<&str> {
+    let (value, modified) = single_date(response, "last-modified")?;
+    let (_, date) = single_date(response, "date")?;
+    // RFC 9110 §8.8.2.2: only a strong date can be used for If-Range.
+    (date - modified >= 60).then_some(value)
+}
+
 /// Server address → base URL without trailing slash. Credentials, query
 /// and fragment are refused: they would leak into every request and log.
 pub fn base_url(address: &str) -> Result<Url, Error> {
@@ -293,6 +343,43 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_imf_fixdate_in_utc() {
+        for (date, seconds) in [
+            ("Wed, 31 Dec 1969 23:59:59 GMT", -1),
+            ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777),
+            ("Tue, 29 Feb 2000 00:00:00 GMT", 951_782_400),
+            ("Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_800),
+        ] {
+            assert_eq!(imf_fixdate(date), Some(seconds));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_or_obsolete_http_dates() {
+        for date in [
+            "",
+            "Sun, 6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT ",
+            "Sué 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Mon, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+            "Thu, 29 Feb 1900 00:00:00 GMT",
+            "Wed, 31 Apr 2024 00:00:00 GMT",
+            "Sun, +6 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:60:37 GMT",
+            "Sun, 06 Nov 1994 08:49:61 GMT",
+            "Sun, 06 Nov 1994 08:49:+1 GMT",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+        ] {
+            assert_eq!(imf_fixdate(date), None);
+        }
+    }
 
     #[test]
     fn system_proxy_leaves_the_local_network_alone() {
