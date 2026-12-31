@@ -118,6 +118,7 @@ internal suspend fun EngineBrowser.probe(id: String): ServerRecord? {
     // A saved sign-in that ran out reads as "no line works": only the addresses then.
     if (saved != null && lines.all { it.latencyMs == null }) lines = measure(null, null)
     if (lines.all { it.latencyMs == null }) offline += id else offline -= id
+    if (id in offline) unreached(id, EngineException.Timeout("probe"), "probe") else reached(id, "probe")
     change(id) { r -> r.copy(lines = r.lines.map { l -> lines.firstOrNull { it.id == l.id }?.let { l.copy(latencyMs = it.latencyMs) } ?: l }) }
     if (id !in offline && store.server(id)?.name?.isEmpty() == true) quietly {
         accountOf(id)?.publicInfo()?.serverName?.ifEmpty { null }?.let { name -> change(id) { r -> if (r.name.isEmpty()) r.copy(name = name) else r } }
@@ -195,6 +196,7 @@ internal fun EngineBrowser.removeServer(id: String) = synchronized(serverWrites)
     commitServer(id, null, null) { store.removeServer(id) }
     drop(id)
     offline -= id
+    reach.forget(id)
     settings.touch()
     if (store.setting(EngineBrowser.LAST_SERVER) == id) store.setSetting(EngineBrowser.LAST_SERVER, store.servers().firstOrNull()?.id)
 }
@@ -284,6 +286,7 @@ internal suspend fun EngineBrowser.saveServer(draft: ServerDraft): ServerRecord 
             val session = JSONObject().put("userId", userId).put("token", token).toString()
             commitServer(record.id, draft.password, session) { store.saveServer(record) }
             offline -= record.id
+            reach.forget(record.id)
             take(record.id, account, userId)
         }
     } catch (failure: Throwable) {

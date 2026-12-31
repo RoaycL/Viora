@@ -1102,6 +1102,20 @@ try
             && !trial.Offline(b.Id) && trial.SearchRetryTurn is null
             && seen.Count == 0 && Volatile.Read(ref secondRequests) == beforeSecond + 1,
             "manual retry bypasses a failed probe once, clears its cooldown and deduplicates the local copy without querying other servers or TMDB");
+        // 失联服务器: a side server that stopped answering is skipped by Home until a background check finds it.
+        Volatile.Write(ref offlineSecond, true);
+        await trial.Probe(b.Id);
+        beforeSecond = Volatile.Read(ref secondRequests);
+        await trial.HistoryEverywhere();
+        Check(trial.Offline(b.Id) && beforeSecond == Volatile.Read(ref secondRequests),
+            "home skips an unreachable side server without a request");
+        await trial.RecheckNow();
+        Check(trial.Offline(b.Id) && beforeSecond == Volatile.Read(ref secondRequests), "the next check waits for its interval");
+        Volatile.Write(ref offlineSecond, false);
+        trial.RecheckOffline();
+        for (var wait = 0; trial.Offline(b.Id) && wait < 200; wait++) await Task.Delay(50);
+        Check(!trial.Offline(b.Id) && Volatile.Read(ref secondRequests) > beforeSecond,
+            "coming back to the app checks again and the server is back");
         var indexedScope = trial.HomeScope;
         await trial.SetIndexed(b.Id, false);
         Check(indexedScope != trial.HomeScope && (await trial.SearchEverywhere("p")).Count == 0,
