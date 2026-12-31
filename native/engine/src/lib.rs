@@ -12,6 +12,7 @@ mod error;
 pub mod ffi;
 pub mod fnos;
 pub mod index;
+pub mod index_gate;
 pub mod lan_sync;
 mod legacy;
 mod legacy_media;

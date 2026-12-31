@@ -900,3 +900,85 @@ fn backdrop_is_the_first_scaled_backdrop() {
         req.url
     );
 }
+
+/// The stable app's `_request`: a token that stops working mid-session signs
+/// in again once with the saved password and repeats the request; without a
+/// password, or when the password is refused, it stays AuthRejected.
+#[tokio::test]
+async fn expired_token_signs_in_again_once_with_the_remembered_password() {
+    let (base, log) = serve(Box::new(|seen| {
+        if seen.target.ends_with("/Users/AuthenticateByName") {
+            let body: Value = serde_json::from_str(&seen.body).unwrap_or_default();
+            return if body["Pw"] == "pw" {
+                (
+                    200,
+                    json!({"AccessToken": "fresh", "User": {"Id": "user1"}}).to_string(),
+                )
+            } else {
+                (401, "{}".into())
+            };
+        }
+        if seen.header("X-Emby-Token") == Some("fresh") {
+            (
+                200,
+                json!({"Items": [{"Id": "m", "Name": "电影", "CollectionType": "movies"}]})
+                    .to_string(),
+            )
+        } else {
+            (401, "{}".into())
+        }
+    }));
+    let account =
+        ServerAccount::new(ServerKind::Emby, base.clone(), "alice".into(), identity()).unwrap();
+    account
+        .restore("user1".into(), "expired".into())
+        .await
+        .unwrap();
+    // No password: the 401 stands, nothing signs in.
+    assert!(matches!(
+        account.libraries().await.unwrap_err(),
+        Error::AuthRejected(_)
+    ));
+    assert_eq!(log.lock().unwrap().len(), 1);
+
+    account.remember_password("pw".into()).await;
+    let libs = account.libraries().await.unwrap();
+    assert_eq!(libs.len(), 1);
+    let targets: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.target.clone())
+        .collect();
+    assert_eq!(
+        targets[1..],
+        [
+            "/emby/Users/user1/Views",
+            "/emby/Users/AuthenticateByName",
+            "/emby/Users/user1/Views"
+        ]
+    );
+    // The new token sticks: the next call goes straight through.
+    account.libraries().await.unwrap();
+    assert_eq!(log.lock().unwrap().len(), 5);
+
+    // A refused password is not retried in a loop.
+    let (base, log) = serve(Box::new(|_| (401, "{}".into())));
+    let account =
+        ServerAccount::new(ServerKind::Jellyfin, base, "alice".into(), identity()).unwrap();
+    account
+        .restore("user1".into(), "expired".into())
+        .await
+        .unwrap();
+    account.remember_password("wrong".into()).await;
+    assert!(matches!(
+        account.libraries().await.unwrap_err(),
+        Error::AuthRejected(_)
+    ));
+    assert!(matches!(
+        account.libraries().await.unwrap_err(),
+        Error::AuthRejected(_)
+    ));
+    // views, login, views (second call: within 30 s, no second login)
+    assert_eq!(log.lock().unwrap().len(), 3);
+}

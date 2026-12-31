@@ -111,6 +111,9 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
 pub fn http_client(identity: &ClientIdentity, timeout: Duration) -> Result<reqwest::Client, Error> {
     client_builder()
         .connect_timeout(Duration::from_secs(8))
+        // Reverse proxies and NAS web servers drop idle keep-alive connections
+        // quietly (nginx after 75 s, some after 15–60 s). Don't keep them long.
+        .pool_idle_timeout(Duration::from_secs(20))
         .timeout(timeout)
         .user_agent(identity.user_agent.clone())
         .redirect(reqwest::redirect::Policy::none())
@@ -130,7 +133,23 @@ pub async fn send(
     let method = request.method().clone();
     let what = format!("{provider} {method} {}", request.url().path());
     let started = Instant::now();
-    let result = client.execute(request).await;
+    // The stable app's stale-connection retry: a pooled connection the server
+    // or a proxy already closed only shows when the request goes out. A read
+    // (GET/HEAD) is repeated once on a new connection; anything else, a
+    // refused connection or a timeout is reported as it is.
+    let again = matches!(method, reqwest::Method::GET | reqwest::Method::HEAD)
+        .then(|| request.try_clone())
+        .flatten();
+    let mut result = client.execute(request).await;
+    if let (Err(e), Some(again)) = (&result, again) {
+        if stale_connection(e) {
+            log::emit(
+                Level::Debug,
+                &format!("operation=http provider={provider} method={method} stage=stale_retry"),
+            );
+            result = client.execute(again).await;
+        }
+    }
     let ms = started.elapsed().as_millis();
     match result {
         Ok(response) => {
@@ -151,6 +170,33 @@ pub async fn send(
             Err(err)
         }
     }
+}
+
+/// A pooled connection that was closed under us: not a refusal or a timeout,
+/// and the server never answered this request.
+fn stale_connection(e: &reqwest::Error) -> bool {
+    if e.is_connect() || e.is_timeout() || e.is_status() || e.is_redirect() || e.is_decode() {
+        return false;
+    }
+    let mut source: Option<&dyn std::error::Error> = Some(e);
+    while let Some(err) = source {
+        let text = err.to_string().to_ascii_lowercase();
+        if [
+            "connection closed",
+            "connection reset",
+            "broken pipe",
+            "incomplete message",
+            "connection was reset",
+            "forcibly closed",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+        {
+            return true;
+        }
+        source = err.source();
+    }
+    false
 }
 
 /// Reads a JSON body; a body that isn't JSON names the request.

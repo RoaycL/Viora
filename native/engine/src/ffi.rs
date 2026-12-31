@@ -366,6 +366,29 @@ impl ServerAccount {
         Ok(())
     }
 
+    /// The saved password, so a restored session whose token stops working
+    /// signs in again by itself (Emby, Jellyfin, fnOS) instead of failing
+    /// until the user signs in by hand. Memory only; `login` keeps it too.
+    pub async fn remember_password(&self, password: String) {
+        // A read guard: an index sync holds one for minutes, and a waiting
+        // writer would stall every other call on this account meanwhile.
+        match &*self.client.read().await {
+            Client::Emby(c) => c.remember_password(&password),
+            Client::Fnos(c) => c.remember_password(&password),
+            Client::Plex(_) => {}
+        }
+    }
+
+    /// The session in use now: after an automatic sign-in it differs from the
+    /// one restored, and the host saves it for the next start.
+    pub async fn session(&self) -> Option<Session> {
+        match &*self.client.read().await {
+            Client::Emby(c) => c.session(),
+            Client::Plex(c) => c.session().cloned(),
+            Client::Fnos(c) => c.session(),
+        }
+    }
+
     pub async fn device_id(&self) -> String {
         match &*self.client.read().await {
             Client::Emby(c) => c.device_id().to_owned(),

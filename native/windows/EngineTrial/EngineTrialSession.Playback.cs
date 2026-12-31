@@ -118,7 +118,7 @@ internal sealed partial class EngineTrialSession
         try
         {
             restored = new ServerAccount(record.Kind, Saved(record).Address, record.Username, IdentityFor(record));
-            await restored.Restore(saved.UserId, saved.Token);
+            await RestoreSaved(restored, server, saved);
             return playback with { Restored = restored };
         }
         catch (EngineException)
