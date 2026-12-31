@@ -60,15 +60,18 @@ internal sealed class EpisodeQueue
         var chosen = new List<QueueEpisode>();
         foreach (var group in slots)
         {
-            var first = group.First();
-            // All members already have the same season and episode. An
-            // ID-less row must not bridge incompatible provider IDs.
-            if (ConflictingIds(group))
-            {
-                _ambiguous.UnionWith(group);
-                chosen.AddRange(group);
-            }
-            else chosen.Add(first);
+            // One row per episode number: copies on other libraries are versions of it
+            // (the 片源 panel lists them), never extra rows in 选集.
+            // This server's own episode is authoritative, as the stable app played the
+            // next episode from its own list: copies whose provider IDs contradict it are
+            // dropped instead of turning the slot into a manual choice.
+            var home = group.FirstOrDefault(x => x.ServerId == current.ServerId && x.Owner == current.Owner);
+            var members = home is null ? group.ToArray()
+                : group.Where(x => x == home || !ConflictingIds([home, x])).ToArray();
+            chosen.Add(members[0]);
+            // Without a copy here, an ID-less row must not bridge incompatible provider
+            // IDs: show the slot once, but don't jump into it unattended.
+            if (home is null && ConflictingIds(members)) _ambiguous.Add(members[0]);
         }
         Items = chosen.Concat(all.Where(x => x.ServerId == current.ServerId && x.Number is null or <= 0))
             .OrderBy(x => x.Season == 0 ? int.MaxValue : x.Season).ThenBy(x => x.Number ?? int.MaxValue).ToArray();

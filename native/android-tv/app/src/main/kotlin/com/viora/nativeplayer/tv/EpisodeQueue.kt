@@ -42,7 +42,10 @@ internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: 
         for (other in candidates.drop(1)) {
             if (same.all { samePlaybackItem(it.item, other.item, true) }) same += other
         }
-        EpisodeSlot(same, same.size != candidates.size, canCrossSeason)
+        // This server's own episode is authoritative (the stable app continued from its own
+        // list): copies that contradict it are dropped, not turned into a manual choice.
+        val home = first.server == o.serverId && first.scope == o.accountScope
+        EpisodeSlot(same, !home && same.size != candidates.size, canCrossSeason)
     }
     val unnamed = unique.filter { it.server == o.serverId && it.item.episodeNumber == null }.map { EpisodeSlot(listOf(it), true, false) }
     return (slots + unnamed).sortedWith(compareBy(
