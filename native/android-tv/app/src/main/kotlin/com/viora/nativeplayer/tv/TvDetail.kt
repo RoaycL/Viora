@@ -510,9 +510,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
                     showButtons()
                 }
                 if (state != null) start(null)
-                else browser.chooseDownload(download.source, { title, rows, index, pick ->
-                    stage.choose(title, rows.mapIndexed { i, label -> i to label }, index, pick = pick)
-                }) { start(it) }
+                else stage.chooseDownload(browser.downloadChoices(download.source)) { start(it) }
             }
         })
         if (libraryCopy != null) {

@@ -1,5 +1,11 @@
 package com.viora.nativeplayer.tv
 
+import android.app.AlertDialog
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.ScrollView
+import android.widget.Switch
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import uniffi.viora_engine.AttachmentRole
@@ -9,40 +15,99 @@ import uniffi.viora_engine.DownloadSelection
 import uniffi.viora_engine.MediaSource
 import uniffi.viora_engine.StreamKind
 
-/** TV and touch share the same choices, while using their own native menus. */
-internal fun EngineBrowser.chooseDownload(
-    source: MediaSource, select: (String, List<String>, Int, (Int) -> Unit) -> Unit,
-    accept: (DownloadSelection?) -> Unit,
-) {
-    val tracks = source.streams.mapIndexedNotNull { index, track ->
+/** What can be saved with a version, and what is chosen so far. One panel shows all of it at once. */
+internal class DownloadChoices(source: MediaSource, val comments: Boolean) {
+    /** Each external subtitle file: its place among the version's tracks and its name. */
+    val tracks: List<Pair<UInt, String>> = source.streams.mapIndexedNotNull { index, track ->
         if (track.kind != StreamKind.SUBTITLE || !track.isExternal || EngineBrowser.subtitleMime(track.codec) == null) null
         else index.toUInt() to "${track.title ?: track.language ?: "字幕 ${track.index}"} · ${track.codec}"
     }
-    val comments = danmakuConfig() != null
-    fun save(main: UInt?, second: UInt?) {
-        if (!comments) accept(DownloadSelection(main, second, false))
-        else select("离线弹幕", listOf("一并保存弹幕", "不保存弹幕"), 0) { accept(DownloadSelection(main, second, it == 0)) }
-    }
-    if (tracks.isEmpty() && !comments) return accept(null)
-    val options = buildList {
-        add("仅下载视频")
-        if (comments) add("视频和弹幕")
-        if (tracks.isNotEmpty()) add("选择外挂字幕…")
-    }
-    select("下载此版本", options, 0) { action ->
-        when {
-            action == 0 -> accept(null)
-            comments && action == 1 -> accept(DownloadSelection(null, null, true))
-            else -> select("主字幕", tracks.map { it.second } + "不使用主字幕", 0) { at ->
-                val main = tracks.getOrNull(at)?.first
-                val other = tracks.filterNot { it.first == main }
-                if (other.isEmpty()) save(main, null)
-                else select("副字幕", listOf("不使用副字幕") + other.map { it.second }, 0) { second ->
-                    save(main, other.getOrNull(second - 1)?.first)
-                }
+    val empty get() = tracks.isEmpty() && !comments
+    var main: UInt? = null
+        private set
+    var second: UInt? = null
+        private set
+    var danmaku = false
+
+    /** One track can't be both: choosing it in one list takes it out of the other. */
+    fun chooseMain(track: UInt?) { main = track; if (track != null && second == track) second = null }
+    fun chooseSecond(track: UInt?) { second = track; if (track != null && main == track) main = null }
+
+    /** Null = the video alone. */
+    fun selection() = if (main == null && second == null && !danmaku) null else DownloadSelection(main, second, danmaku)
+}
+
+internal fun EngineBrowser.downloadChoices(source: MediaSource) = DownloadChoices(source, danmakuConfig() != null)
+
+/** 下载此版本 on TV: every choice in one dialog. */
+internal fun Stage.chooseDownload(choices: DownloadChoices, accept: (DownloadSelection?) -> Unit) {
+    if (choices.empty) return accept(null)
+    dialog("下载此版本") { close ->
+        val list = context.column()
+        val marks = ArrayList<() -> Unit>()
+        fun group(title: String, now: () -> UInt?, pick: (UInt?) -> Unit) {
+            list.addView(context.text(20, Tv.TEXT3, value = title), linear(top = if (list.childCount == 0) 0 else 24, bottom = 4))
+            for ((track, name) in listOf<Pair<UInt?, String>>(null to "不保存") + choices.tracks) {
+                val line = PickLine(context, name) { pick(track); marks.forEach { it() } }
+                marks += { line.picked = now() == track }
+                list.addView(line, linear(FILL, top = 8))
             }
         }
+        if (choices.tracks.isNotEmpty()) {
+            group("主字幕", { choices.main }, choices::chooseMain)
+            group("副字幕", { choices.second }, choices::chooseSecond)
+        }
+        marks.forEach { it() }
+        if (choices.comments) list.addView(SwitchLine(context, "保存弹幕", choices.danmaku) { choices.danmaku = it }, linear(FILL, top = if (list.childCount == 0) 0 else 24))
+        // The sheet lets focused buttons glow over its edge; the frame keeps a long list off the buttons below.
+        val scroll = LimitedScroll(context, 700).apply { addView(list, frame(FILL)) }
+        addView(FrameLayout(context).apply { addView(scroll, frame(FILL)) }, linear(FILL, top = 20))
+        val start = PillButton(context, "开始下载", Icon.DOWNLOAD) { close(); accept(choices.selection()) }
+        addView(buttons(PillButton(context, "取消", onPress = close), start))
+        start
     }
+}
+
+/** 下载此版本 on a phone: the same choices, in one touch dialog. */
+internal fun MobileActivity.chooseDownload(choices: DownloadChoices, accept: (DownloadSelection?) -> Unit) {
+    if (choices.empty) return accept(null)
+    val list = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(8), dp(20), dp(4))
+    }
+    val marks = ArrayList<() -> Unit>()
+    fun group(title: String, now: () -> UInt?, pick: (UInt?) -> Unit) {
+        list.addView(label(title, 13, Tv.TEXT2, true), linear(FILL, top = dp(12)))
+        for ((track, name) in listOf<Pair<UInt?, String>>(null to "不保存") + choices.tracks) {
+            val line = RadioButton(this).apply {
+                text = name
+                textSize = 15f
+                minHeight = dp(48)
+                setTextColor(Tv.WHITE)
+                buttonTintList = checkedTint(Tv.ACCENT, 0xFFB5BDCC.toInt())
+                setOnClickListener { pick(track); marks.forEach { it() } }
+            }
+            marks += { line.isChecked = now() == track }
+            list.addView(line, linear(FILL))
+        }
+    }
+    if (choices.tracks.isNotEmpty()) {
+        group("主字幕", { choices.main }, choices::chooseMain)
+        group("副字幕", { choices.second }, choices::chooseSecond)
+    }
+    marks.forEach { it() }
+    if (choices.comments) list.addView(Switch(this).apply {
+        text = "保存弹幕"
+        textSize = 15f
+        minHeight = dp(52)
+        thumbTintList = checkedTint(Tv.ACCENT, 0xFFB5BDCC.toInt())
+        trackTintList = checkedTint(0xAA818FEB.toInt(), 0x45BDCAE1)
+        setTextColor(Tv.WHITE)
+        isChecked = choices.danmaku
+        setOnCheckedChangeListener { _, on -> choices.danmaku = on }
+    }, linear(FILL, top = dp(8)))
+    AlertDialog.Builder(this).setTitle("下载此版本").setView(ScrollView(this).apply { addView(list) })
+        .setNegativeButton("取消", null).setPositiveButton("开始下载") { _, _ -> accept(choices.selection()) }.show()
 }
 
 internal val DownloadEntry.attachmentStatus: String get() = attachments.joinToString(" · ") {

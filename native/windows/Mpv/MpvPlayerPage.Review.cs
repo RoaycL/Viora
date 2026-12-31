@@ -214,40 +214,48 @@ internal sealed partial class MpvPlayerPage
         ShowPointer(true);
         try
         {
-            var input = new TextBox
-            {
-                Header = shortcuts ? "按住临时倍速（单个英文字母，留空关闭）" : "跳转到（时:分:秒.毫秒、分:秒或秒数）",
-                Text = shortcuts && _boostKey != VirtualKey.None ? _boostKey.ToString() : "",
-                PlaceholderText = shortcuts ? "未启用" : "例如 01:23.500",
-                MaxLength = shortcuts ? 2 : 24,
-            };
-            var help = shortcuts ? $"""
-                ← → 或 J / L   快退、快进 {Math.Max(1, _host.SeekSeconds())} 秒，按住加快
-                Shift + ← →   跳转 60 秒     0–9   按百分比跳转
-                Ctrl + G   精确跳转     Shift + 拖动进度条   精确定位
-                F6   聚焦进度、音量、画面     Home / End   起点、终点
-                ↑ ↓   音量     M   静音     空格 / K   播放或暂停
-                Enter   确认或播放     S   跳过当前片段
-                N / Shift + N   下一集、上一集     [ ]   变速     \   原速
-                B   设置 A、B 点或退出循环     Shift + B   清除标记
-                暂停时 , / .   上一帧、下一帧
-                Ctrl + S   保存画面（不含字幕和弹幕）
-                A   音轨     C   字幕     D   弹幕     Ctrl + ← →   字幕延时
-                F / F11   全屏     P   小窗     I   媒体信息
-                菜单键   播放设置     ? / F1   快捷键     Esc   返回
-                """ : $"当前 {PlayerRules.Clock(_positionS)}  /  总时长 {PlayerRules.Clock(_durationS)}";
-            var message = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            var field = shortcuts
+                ? new DialogParts.Field("按住临时倍速（单个英文字母，留空关闭）", _boostKey != VirtualKey.None ? _boostKey.ToString() : "", "未启用", 2)
+                : new DialogParts.Field("跳转到（时:分:秒.毫秒、分:秒或秒数）", "", "例如 01:23.500", 24);
+            var input = field.Box;
+            FrameworkElement help = shortcuts ? DialogParts.Scroll(DialogParts.Shortcuts(
+            [
+                ("← → 或 J / L", $"快退、快进 {Math.Max(1, _host.SeekSeconds())} 秒，按住加快"),
+                ("Shift + ← →", "跳转 60 秒"),
+                ("0–9", "按百分比跳转"),
+                ("Home / End", "起点、终点"),
+                ("Ctrl + G", "精确跳转"),
+                ("Shift + 拖动进度条", "精确定位"),
+                (", / .", "暂停时上一帧、下一帧"),
+                ("B", "设置 A、B 点或退出循环"),
+                ("Shift + B", "清除标记"),
+                ("S", "跳过当前片段"),
+                ("N / Shift + N", "下一集、上一集"),
+                ("[ ]", "变速"),
+                ("\\", "原速"),
+                ("空格 / K", "播放或暂停"),
+                ("Enter", "确认或播放"),
+                ("↑ ↓", "音量"),
+                ("M", "静音"),
+                ("A", "音轨"),
+                ("C", "字幕"),
+                ("Ctrl + ← →", "字幕延时"),
+                ("D", "弹幕"),
+                ("F / F11", "全屏"),
+                ("P", "小窗"),
+                ("I", "媒体信息"),
+                ("Ctrl + S", "保存画面（不含字幕和弹幕）"),
+                ("F6", "聚焦进度、音量、画面"),
+                ("菜单键", "播放设置"),
+                ("? / F1", "快捷键"),
+                ("Esc", "返回"),
+            ]), XamlRoot, 330, 300) : DialogParts.Words($"当前 {PlayerRules.Clock(_positionS)}  /  总时长 {PlayerRules.Clock(_durationS)}");
             var dialog = PlayerUi.Dress(new ContentDialog
             {
                 XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,
                 Title = shortcuts ? "播放快捷键" : "精确跳转",
                 PrimaryButtonText = shortcuts ? "保存" : "跳转", CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Primary,
-                Content = new StackPanel
-                {
-                    Spacing = 10, MaxWidth = 450,
-                    Children = { new TextBlock { Text = help, TextWrapping = TextWrapping.Wrap }, input, message },
-                },
+                Content = DialogParts.Stack(20, help, field.View),
             });
             string Key() => PlaybackReview.Input(input.Text);
             void Validate()
@@ -255,12 +263,21 @@ internal sealed partial class MpvPlayerPage
                 var error = shortcuts ? TemporarySpeed.Conflict(Key()) :
                     PlaybackReview.Timestamp(input.Text, _durationS).HasValue ? null : "请输入片长范围内的有效时间";
                 dialog.IsPrimaryButtonEnabled = error is null;
-                message.Text = input.Text.Length > 0 ? error ?? "" : "";
+                field.Error = input.Text.Length > 0 ? error : null;
             }
             input.TextChanged += (_, _) => Validate();
             dialog.Opened += (_, _) => input.Focus(FocusState.Keyboard);
+            // Enter saves too; DefaultButton would swap the button's look (see DialogParts).
+            var entered = false;
+            field.Entered = () =>
+            {
+                if (!dialog.IsPrimaryButtonEnabled) return;
+                entered = true;
+                dialog.Hide();
+            };
             Validate();
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary || _closed) return;
+            var answer = await dialog.ShowAsync();
+            if (answer != ContentDialogResult.Primary && !entered || _closed) return;
             if (shortcuts)
             {
                 var key = Key();

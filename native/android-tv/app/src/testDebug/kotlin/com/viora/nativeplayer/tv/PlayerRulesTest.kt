@@ -3,6 +3,7 @@ package com.viora.nativeplayer.tv
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import uniffi.viora_engine.DownloadSelection
 import uniffi.viora_engine.DownloadState
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
@@ -38,6 +39,25 @@ class PlayerRulesTest {
         }
         assertEquals(true, DownloadState.FAILED.allowsAction(DownloadState.PAUSED, remove = false))
         assertEquals(false, DownloadState.DONE.allowsAction(DownloadState.QUEUED, remove = true))
+    }
+
+    @Test
+    fun downloadChoicesNeverUseOneTrackTwiceAndNothingChosenMeansTheVideoAlone() {
+        val source = version("one", 1920).source
+        val video = source.streams.single()
+        val file = video.copy(kind = StreamKind.SUBTITLE, codec = "srt", title = "简体中文", isExternal = true)
+        val choices = DownloadChoices(source.copy(streams = listOf(video, file.copy(isExternal = false), file, file.copy(title = "English"))), comments = true)
+        assertEquals(listOf(2u to "简体中文 · srt", 3u to "English · srt"), choices.tracks)
+        assertNull(choices.selection())
+        choices.chooseMain(2u)
+        choices.chooseSecond(3u)
+        choices.danmaku = true
+        assertEquals(DownloadSelection(2u, 3u, true), choices.selection())
+        choices.chooseSecond(2u)
+        assertEquals(DownloadSelection(null, 2u, true), choices.selection())
+        choices.chooseMain(2u)
+        assertEquals(DownloadSelection(2u, null, true), choices.selection())
+        assertEquals(true, DownloadChoices(source, comments = false).empty)
     }
 
     @Test
