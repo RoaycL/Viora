@@ -18,21 +18,24 @@ def system_ui_wait(tree):
     # Never acknowledge a dialog for Viora or click a bare "Wait" button.
     system = [n for n in tree.iter("node") if n.get("package") in ("android", "com.android.systemui")]
     labels = {n.get("text", "").replace("’", "'").strip() for n in system}
-    if "Quickstep isn't responding" in labels:
-        # The AOSP launcher can time out behind Viora during an in-place upgrade.
-        # Check the focused dialog owner as well as the system button and label.
-        focus = shell("dumpsys", "window")
-        if not re.search(r"mCurrentFocus=.*Application Not Responding: com\.android\.launcher3\b", focus):
-            return None
-    elif "System UI isn't responding" not in labels:
+    owner = {"Quickstep isn't responding": "com.android.launcher3",
+             "System UI isn't responding": "com.android.systemui"}
+    dialogs = labels.intersection(owner)
+    if len(dialogs) != 1:
+        return None
+    focus = re.search(r"mCurrentFocus=.*Application Not Responding: ([^}\s]+)", shell("dumpsys", "window"))
+    if not focus or focus[1] != owner[dialogs.pop()]:
         return None
     return next((n for n in system if n.get("resource-id") == "android:id/aerr_wait"
                  and n.get("text") == "Wait" and n.get("enabled") == "true"), None)
 
 
-def find(label, *, click=False, rotation=None, allow_system_wait=False):
+def find(label, *, click=False, rotation=None):
     print(f"Checking {label!r} (rotation={rotation}, tap={click})", flush=True)
     deadline = time.monotonic() + 40
+    # Quickstep can report a second ANR after the first rotation. Allow one
+    # verified system wait per lookup, without renewing the deadline.
+    waited = False
     while time.monotonic() < deadline:
         time.sleep(0.7)
         path = "/data/local/tmp/viora-mobile-ui.xml"
@@ -42,11 +45,13 @@ def find(label, *, click=False, rotation=None, allow_system_wait=False):
         if "</hierarchy>" not in result:
             continue
         tree = ElementTree.fromstring(result)
-        if allow_system_wait and (wait := system_ui_wait(tree)) is not None:
-            allow_system_wait = False
-            print("The emulator's system UI or launcher stopped responding at startup. Waiting once.", flush=True)
-            capture("system-ui-wait")
+        if not waited and (wait := system_ui_wait(tree)) is not None:
+            waited = True
+            print(f"Emulator system dialog before {label!r}. Waiting once.", flush=True)
+            capture(f"system-ui-wait-{tree.get('rotation', 'unknown')}")
             x1, y1, x2, y2 = map(int, re.findall(r"\d+", wait.get("bounds")))
+            if x2 <= x1 or y2 <= y1:
+                raise SystemExit("Invalid system wait button bounds.")
             shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
             continue
         if rotation is not None and tree.get("rotation") != str(rotation):
@@ -76,7 +81,7 @@ def main():
         raise SystemExit("This check requires a disposable Android emulator.")
     try:
         shell("wm", "user-rotation", "lock", "0")
-        home = find("我的", rotation=0, allow_system_wait=True)
+        home = find("我的", rotation=0)
         controls = {n.get("content-desc"): int(re.findall(r"\d+", n.get("bounds"))[0]) for n in home.iter("node")
                     if n.get("package") == APP and n.get("content-desc") in ("我的", "搜索")}
         if len(controls) != 2 or controls["我的"] >= controls["搜索"]:
