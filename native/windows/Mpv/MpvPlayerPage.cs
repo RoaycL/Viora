@@ -155,12 +155,16 @@ internal sealed partial class MpvPlayerPage : Grid
         _playButton = new(PlayerIcons.Pause, "暂停", TogglePause, 50, 76);
         _nextButton = new(PlayerIcons.SkipNext, "下一集", () => PlayNeighbour(1), 40);
         _muteButton = new(PlayerIcons.VolumeUp, "静音", ToggleMute, 34);
-        // Plain icons like the rest of the bar, no frames: the resolution as a small outlined tag,
-        // the speed as a gauge with the rate beside it once it isn't 1x.
-        _qualityButton = new(PlayerIcons.SwapHoriz, "切换资源", OpenSources, 34,
-            draw: (icon, hover) => _qualityLabel.Length > 0 ? PlayerUi.TagGlyph(_qualityLabel, hover) : PlayerIcons.Create(icon, 34, PlayerUi.Brush(hover ? PlayerUi.Ink : 0xFFFFFFFF)));
-        _episodesButton = new(PlayerIcons.VideoLibraryOutlined, "选集", OpenEpisodes, 34);
-        _rateButton = new(PlayerIcons.Speed, "倍速", () => OpenRateMenu(), 34, draw: (icon, hover) => PlayerUi.RateGlyph(icon, _rate, hover));
+        // The words as before (USER 2026-12-31), but without frames: plain text that lights up like the icons.
+        _qualityButton = new("", "切换资源", OpenSources, draw: (_, hover) => PlayerUi.WordGlyph(_qualityLabel.Length > 0 ? _qualityLabel : "片源", hover));
+        _episodesButton = new("", "选集", OpenEpisodes, draw: (_, hover) => PlayerUi.WordGlyph("选集", hover));
+        _rateButton = new("", "倍速", () => OpenRateMenu(),
+            draw: (_, hover) => PlayerUi.WordGlyph(Math.Abs(_rate - 1) < 0.001 ? "倍速" : PlayerRules.Rate(_rate) + "x", hover));
+        foreach (var words in new[] { _qualityButton, _episodesButton, _rateButton })
+        {
+            words.View.Width = double.NaN;
+            words.View.Padding = new Thickness(20, 0, 20, 0);
+        }
 
         _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } });
         _seekText.HorizontalAlignment = HorizontalAlignment.Center;
@@ -623,7 +627,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_context is not { } context) return;
         var resolution = PlayerRules.Resolution(context.Source);
         _qualityLabel = resolution == "未知" ? "" : resolution;
-        _qualityButton.Set(PlayerIcons.SwapHoriz, _qualityLabel.Length > 0 ? $"切换资源（当前 {_qualityLabel}）" : "切换资源");
+        _qualityButton.Set("", _qualityLabel.Length > 0 ? $"切换资源（当前 {_qualityLabel}）" : "切换资源");
         _qualityButton.Draw();
         if (_danmakuWanted && _engine.DanmakuReady)
         {
@@ -778,7 +782,7 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.SpeedChanged += s => Ui(() =>
         {
             _rate = s;
-            _rateButton.Set(PlayerIcons.Speed, Math.Abs(s - 1) < 0.001 ? "倍速" : $"倍速 {PlayerRules.Rate(s)}x");
+            _rateButton.Set("", Math.Abs(s - 1) < 0.001 ? "倍速" : $"倍速 {PlayerRules.Rate(s)}x");
             _rateButton.Draw();
         });
         // Arm on the mpv thread. A busy dispatcher can miss the only frame of a paused open.

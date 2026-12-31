@@ -8,7 +8,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Viora.WinUI.EngineTrial;
 using Windows.UI;
 
 namespace Viora.WinUI.Mpv;
@@ -359,40 +358,14 @@ internal static class PlayerUi
         public void Select(bool on) => View.Background = Brush(on ? 0x2EFFFFFFu : 0);
     }
 
-    /// <summary>「1080P」 in a thin rounded outline, drawn like an icon (no fill), for the 片源 button.</summary>
-    public static UIElement TagGlyph(string text, bool hover)
+    /// <summary>A bar button's words (「1080P」「选集」「倍速」): bold, no frame, dark on the hover disc.</summary>
+    public static UIElement WordGlyph(string text, bool hover)
     {
-        var color = hover ? Ink : 0xFFFFFFFF;
-        var words = Text(text.Length > 3 ? 13 : 15, bold: true, color: color);
+        var words = Text(26, bold: true, color: hover ? Ink : 0xFFFFFFFF);
         words.Text = text;
+        words.TextTrimming = TextTrimming.None;
         words.HorizontalAlignment = HorizontalAlignment.Center;
-        words.TextTrimming = TextTrimming.None;
-        return new Border
-        {
-            Height = 26, MinWidth = 32, Padding = new Thickness(5, 0, 5, 1), CornerRadius = new CornerRadius(6),
-            BorderBrush = Brush(color), BorderThickness = new Thickness(2), Child = words, IsHitTestVisible = false,
-            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-        };
-    }
-
-    /// <summary>The speed gauge; once the rate isn't 1x a small 「1.5x」 sits on its lower right.</summary>
-    public static UIElement RateGlyph(string icon, double rate, bool hover)
-    {
-        var color = hover ? Ink : 0xFFFFFFFF;
-        var glyph = new Grid { Width = 60, Height = 60, IsHitTestVisible = false };
-        var gauge = PlayerIcons.Create(icon, 34, Brush(color));
-        glyph.Children.Add(gauge);
-        if (Math.Abs(rate - 1) < 0.001) return glyph;
-        var words = Text(12, bold: true, color: hover ? 0xFFFFFFFF : Ink);
-        words.Text = PlayerRules.Rate(rate) + "x";
-        words.TextTrimming = TextTrimming.None;
-        glyph.Children.Add(new Border
-        {
-            Height = 18, Padding = new Thickness(4, 0, 4, 1), CornerRadius = new CornerRadius(9), Background = Brush(hover ? Ink : 0xFFFFFFFF),
-            Child = words, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(0, 0, -2, 4),
-        });
-        return glyph;
+        return words;
     }
 
     /// <summary>「弹」 in a ring; a slash across it while danmaku is off.</summary>
