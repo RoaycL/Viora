@@ -436,6 +436,9 @@ impl PlexClient {
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total) = (0, -1);
         loop {
+            if offset > 0 {
+                crate::index_gate::between_pages().await;
+            }
             let query = [
                 ("type", kind.to_owned()),
                 ("sort", "addedAt:desc".to_owned()),

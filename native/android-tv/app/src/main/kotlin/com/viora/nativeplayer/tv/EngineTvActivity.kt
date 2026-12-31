@@ -175,6 +175,7 @@ class EngineTvActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         FocusBox.animations = android.provider.Settings.Global.getFloat(contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
         browser = TvEngine.of(this)
+        browser.probeAllAtStart()
         Backdrop.fades = !browser.local(SettingsPage.LITE, true)
         // Installed over the stable app (same package): its settings file is in our data folder.
         val imported = TvEngine.importStable(this)

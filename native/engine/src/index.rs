@@ -1314,7 +1314,7 @@ pub async fn sync_index(
         || full_at.is_none_or(|t| t > started || started.saturating_sub(t) > FULL_EVERY_MS);
     let mut writer =
         IndexWriter::new(&store, &server_id, sync_id).inspect_err(|e| failed("begin", e))?;
-    let read = async {
+    let read = crate::index_gate::syncing(async {
         let mut sink = |page: Vec<MediaItem>| writer.page(page);
         if let Some(since) = synced.filter(|s| !due && (0..=started).contains(s)) {
             if client
@@ -1333,7 +1333,7 @@ pub async fn sync_index(
                 .map_err(|e| ("items", e))?;
         }
         Ok::<_, (&str, Error)>(true)
-    }
+    })
     .await;
     drop(client);
     let full = match read {

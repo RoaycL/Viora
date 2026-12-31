@@ -124,6 +124,11 @@ impl FnosClient {
         });
     }
 
+    /// The password to sign in again with when a restored token expires.
+    pub fn remember_password(&mut self, password: &str) {
+        self.password = (!password.is_empty()).then(|| password.to_owned());
+    }
+
     pub fn session(&self) -> Option<Session> {
         self.session.lock().expect("lock").clone()
     }
@@ -555,6 +560,9 @@ impl FnosClient {
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total, mut page) = (0, -1, 1);
         loop {
+            if page > 1 {
+                crate::index_gate::between_pages().await;
+            }
             let mut d = self
                 .post(path, Self::list_query(library_id, page, PAGE_SIZE))
                 .await?;

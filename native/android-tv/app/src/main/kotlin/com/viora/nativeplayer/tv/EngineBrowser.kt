@@ -207,6 +207,7 @@ internal class EngineBrowser(
     /** Servers skipped because they stopped answering, and when to check them again (EngineReachability.kt). */
     internal val reach = uniffi.viora_engine.ServerReachability()
     internal val recheckStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val probedAtStart = java.util.concurrent.atomic.AtomicBoolean(false)
     internal val rechecking = java.util.concurrent.atomic.AtomicBoolean(false)
     internal val foregroundCheckAt = java.util.concurrent.atomic.AtomicLong(0)
 
@@ -562,7 +563,7 @@ internal class EngineBrowser(
         session?.let { (user, token) ->
             val next = ServerAccount(record.kind, address, record.username, identityFor(record))
             try {
-                next.restore(user, token)
+                restoreSaved(next, id, user, token)
                 next.libraries()
                 return Opened(next, user)
             } catch (expired: EngineException.AuthRejected) {
@@ -615,6 +616,15 @@ internal class EngineBrowser(
             return true
         }
         return false
+    }
+
+    /**
+     * Restores a saved session and hands the engine the saved password, so a token that stops
+     * working later signs in again by itself (the stable app's 401 → login → retry).
+     */
+    internal suspend fun restoreSaved(account: ServerAccount, id: String, user: String, token: String) {
+        account.restore(user, token)
+        secrets.get(PW + id)?.takeIf { it.isNotEmpty() }?.let { account.rememberPassword(it) }
     }
 
     fun hasPassword(id: String) = !secrets.get(PW + id).isNullOrEmpty()
@@ -845,7 +855,7 @@ internal class EngineBrowser(
         if (scopeOf(record) != what.accountScope) return null
         val account = quietly { ServerAccount(record.kind, saved(record).address, record.username, identityFor(record)) } ?: return null
         try {
-            account.restore(user, token)
+            restoreSaved(account, record.id, user, token)
             return account
         } catch (failure: Exception) {
             account.close()
@@ -916,7 +926,7 @@ internal class EngineBrowser(
             throw FormException("服务器账号已切换，请重新登录")
         val address = lineAddress(line, settings.proxyBase)
         return ServerAccount(server.kind, address, server.username, identityFor(server)).use { temp ->
-            temp.restore(user, token)
+            restoreSaved(temp, id, user, token)
             val info = temp.playbackInfo(chosen.item.id, true)
             val what = playbackRequest(chosen, at, temp, info)
             requireOwner(id, chosen.accountScope, active)

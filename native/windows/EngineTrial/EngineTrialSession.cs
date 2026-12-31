@@ -966,6 +966,14 @@ internal sealed partial class EngineTrialSession : IDisposable
         return readable;
     }
 
+    /// <summary>Restores a saved session and hands the engine the saved password, so a token that
+    /// stops working later signs in again by itself (the stable app's 401 → login → retry).</summary>
+    private async Task RestoreSaved(ServerAccount account, string id, (string UserId, string Token) saved)
+    {
+        await account.Restore(saved.UserId, saved.Token);
+        if (_secrets.Get(Pw + id) is { Length: > 0 } password) await account.RememberPassword(password);
+    }
+
     private (string UserId, string Token)? SavedSession(string id)
     {
         if (_secrets.Get(SessionKey + id) is not { } json) return null;
@@ -995,7 +1003,7 @@ internal sealed partial class EngineTrialSession : IDisposable
             var next = new ServerAccount(record.Kind, address, record.Username, IdentityFor(record));
             try
             {
-                await next.Restore(saved.UserId, saved.Token);
+                await RestoreSaved(next, record.Id, saved);
                 return (next, saved.UserId, await next.Libraries());
             }
             catch (EngineException.AuthRejected)
@@ -1204,7 +1212,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         var route = new ServerAccount(server.Kind, address, server.Username, IdentityFor(server));
         try
         {
-            await route.Restore(login.UserId, login.Token).WaitAsync(SideTimeout);
+            await RestoreSaved(route, id, login).WaitAsync(SideTimeout);
             var info = await route.PlaybackInfo(selected.Item.Id, true).WaitAsync(SideTimeout);
             if (info.Sources.Length == 0) throw new FormException("此线路没有可播放的版本");
             var session = new PlaybackSession(id, account, selected.Item, info, _identity, account)

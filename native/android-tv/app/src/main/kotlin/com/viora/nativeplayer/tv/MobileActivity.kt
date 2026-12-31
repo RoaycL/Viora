@@ -78,6 +78,7 @@ internal class MobileActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         browser = TvEngine.of(this)
+        browser.probeAllAtStart()
         val imported = TvEngine.importStable(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val root = column()

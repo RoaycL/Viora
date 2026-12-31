@@ -132,22 +132,10 @@ internal sealed partial class EngineTrialSession
             _reach.Forget(id);
             return;
         }
-        var saved = SavedSession(id);
-        var proxy = Settings.ProxyBase;
-        var identity = IdentityFor(record);
-        async Task<bool> Answers(string? user, string? token)
-        {
-            try
-            {
-                var lines = await Task.Run(() => VioraEngineMethods.ProbeLines(
-                    new LineProbe(record.Kind, record.Username, record.Lines, proxy, user, token, RecheckTimeoutMs), identity));
-                return lines.Any(l => l.LatencyMs is not null);
-            }
-            catch (EngineException) { return false; }
-        }
-        // An expired saved sign-in reads as "no line works": the addresses alone then.
-        var up = await Answers(saved?.UserId, saved?.Token) || (saved is not null && await Answers(null, null));
-        if (up) Reached(id, "recheck");
-        else Unreached(id, new TimeoutException(), "recheck");
+        // A full speed test, like the stable app's: the lines' times are saved, so the next sign-in
+        // goes to a line that answers (away from home the LAN address fails, the public one works).
+        // It reports back or still offline itself.
+        try { await Probe(id, RecheckTimeoutMs); }
+        catch (Exception e) when (e is EngineException or FormException) { Unreached(id, new TimeoutException(), "recheck"); }
     }
 }

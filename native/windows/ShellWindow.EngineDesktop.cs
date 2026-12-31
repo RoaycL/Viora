@@ -81,6 +81,7 @@ internal sealed partial class ShellWindow
         if (Watched) return;
         if (Engine.Local(FullscreenOnLaunch)) AppWindow.SetPresenter(AppWindowPresenterKind.FullScreen);
         Engine.StartAutoSync();
+        _ = Engine.ProbeAllAtStart();
         if (Engine.Local(AutoUpdate, true) && Engine.HasUpdateSource) _ = LookForUpdate();
     }
 

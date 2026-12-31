@@ -6,6 +6,7 @@ mod trailers;
 use crate::previews::{self, Bif, Previews, Tiles};
 use crate::segments::{ServerChapter, ServerMarkers, ServerMediaSegment};
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -49,7 +50,14 @@ pub struct EmbyClient {
     identity: ClientIdentity,
     username: String,
     device_id: String,
-    session: Option<Session>,
+    /// Shared with clones (trickplay tiles): a fresh token reaches them too.
+    session: Arc<Mutex<Option<Session>>>,
+    /// Kept in memory only, to sign in again once when the token stops
+    /// working (the stable app's 401 → login → retry).
+    password: Arc<Mutex<Option<String>>>,
+    /// One sign-in at a time: concurrent calls that all hit 401 must not
+    /// each log in. Holds when the last automatic sign-in was tried.
+    relogin: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
     http: reqwest::Client,
 }
 
@@ -81,7 +89,9 @@ impl EmbyClient {
             identity,
             username: username.to_owned(),
             device_id,
-            session: None,
+            session: Arc::new(Mutex::new(None)),
+            password: Arc::new(Mutex::new(None)),
+            relogin: Arc::new(tokio::sync::Mutex::new(None)),
             http,
         })
     }
@@ -93,15 +103,32 @@ impl EmbyClient {
     }
 
     pub fn set_session(&mut self, user_id: &str, token: &str) {
-        self.session = Some(Session {
+        let mut session = self.session.lock().expect("lock");
+        if session.as_ref().is_some_and(|s| s.user_id != user_id) {
+            *self.password.lock().expect("lock") = None;
+        }
+        *session = Some(Session {
             user_id: user_id.to_owned(),
             token: token.to_owned(),
             device_id: self.device_id.clone(),
         });
     }
 
-    pub fn session(&self) -> Option<&Session> {
-        self.session.as_ref()
+    pub fn session(&self) -> Option<Session> {
+        self.session.lock().expect("lock").clone()
+    }
+
+    /// The password to sign in again with when a restored token stops working.
+    pub fn remember_password(&self, password: &str) {
+        *self.password.lock().expect("lock") = (!password.is_empty()).then(|| password.to_owned());
+    }
+
+    fn token(&self) -> Option<String> {
+        self.session
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .map(|s| s.token.clone())
     }
 
     pub fn device_id(&self) -> &str {
@@ -131,8 +158,8 @@ impl EmbyClient {
             format!("DeviceId=\"{}\"", q(&self.device_id)),
             format!("Version=\"{}\"", q(&self.identity.app_version)),
         ];
-        if let (true, Some(s)) = (with_token, &self.session) {
-            parts.push(format!("Token=\"{}\"", s.token));
+        if let (true, Some(token)) = (with_token, self.token()) {
+            parts.push(format!("Token=\"{token}\""));
         }
         format!("MediaBrowser {}", parts.join(", "))
     }
@@ -152,8 +179,8 @@ impl EmbyClient {
             .request(method, url)
             .header("Accept-Language", "zh-CN,zh;q=0.9")
             .header(header, self.authorization(with_token));
-        if let (true, ServerKind::Emby, Some(s)) = (with_token, self.kind, &self.session) {
-            req = req.header("X-Emby-Token", &s.token);
+        if let (true, ServerKind::Emby, Some(token)) = (with_token, self.kind, self.token()) {
+            req = req.header("X-Emby-Token", token);
         }
         req
     }
@@ -166,7 +193,83 @@ impl EmbyClient {
         }
     }
 
+    /// A 401/403 with a token signs in again once with the remembered
+    /// password and repeats the request (the stable app's `_request`).
     async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+        with_token: bool,
+    ) -> Result<reqwest::Response, Error> {
+        let token = with_token.then(|| self.token()).flatten();
+        let first = self
+            .send_once(method.clone(), path, query, body.clone(), with_token)
+            .await;
+        match (first, token) {
+            (Err(Error::AuthRejected(e)), Some(token)) => {
+                if self.relogin(&token).await {
+                    self.send_once(method, path, query, body, with_token).await
+                } else {
+                    Err(Error::AuthRejected(e))
+                }
+            }
+            (other, _) => other,
+        }
+    }
+
+    /// True when a newer token is in place: someone else's sign-in, or ours.
+    /// The same user only (a different account must never slip in), at most
+    /// once every 30 s so a revoked password can't turn into a login storm.
+    async fn relogin(&self, failed: &str) -> bool {
+        let Some(password) = self.password.lock().expect("lock").clone() else {
+            return false;
+        };
+        let mut last = self.relogin.lock().await;
+        let Some(current) = self.session() else {
+            return false;
+        };
+        if current.token != failed {
+            return true;
+        }
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) {
+            return false;
+        }
+        *last = Some(std::time::Instant::now());
+        let signed = match self.login_once(&password).await {
+            Err(Error::AuthRejected(_)) if password.trim() != password => {
+                self.login_once(password.trim()).await
+            }
+            other => other,
+        };
+        let ok = match signed {
+            Ok(s) if s.user_id == current.user_id => {
+                let mut session = self.session.lock().expect("lock");
+                // An explicit login or restore meanwhile wins.
+                if session.as_ref().is_some_and(|now| now.token == failed) {
+                    *session = Some(s);
+                }
+                true
+            }
+            _ => false,
+        };
+        crate::log::emit(
+            if ok {
+                crate::log::Level::Info
+            } else {
+                crate::log::Level::Warn
+            },
+            &format!(
+                "operation=signIn stage=relogin provider={} outcome={}",
+                self.provider(),
+                if ok { "ok" } else { "failed" }
+            ),
+        );
+        ok
+    }
+
+    async fn send_once(
         &self,
         method: reqwest::Method,
         path: &str,
@@ -206,10 +309,12 @@ impl EmbyClient {
             .await
     }
 
-    fn user_id(&self) -> Result<&str, Error> {
+    fn user_id(&self) -> Result<String, Error> {
         self.session
+            .lock()
+            .expect("lock")
             .as_ref()
-            .map(|s| s.user_id.as_str())
+            .map(|s| s.user_id.clone())
             .ok_or(Error::NotSignedIn(String::new()))
     }
 
@@ -246,21 +351,25 @@ impl EmbyClient {
 
     /// Password sign-in. TV on-screen keyboards sometimes add spaces around
     /// the password; a 401 with surrounding whitespace retries once trimmed.
-    pub async fn login(&mut self, password: &str) -> Result<&Session, Error> {
-        let result = match self.login_once(password).await {
+    pub async fn login(&mut self, password: &str) -> Result<Session, Error> {
+        let (result, used) = match self.login_once(password).await {
             Err(Error::AuthRejected(_)) if password.trim() != password => {
-                self.login_once(password.trim()).await
+                (self.login_once(password.trim()).await, password.trim())
             }
-            other => other,
+            other => (other, password),
         };
-        self.session = Some(result?);
-        Ok(self.session.as_ref().expect("just set"))
+        let session = result?;
+        *self.session.lock().expect("lock") = Some(session.clone());
+        self.remember_password(used);
+        Ok(session)
     }
 
     async fn login_once(&self, password: &str) -> Result<Session, Error> {
         let body = json!({ "Username": self.username, "Pw": password });
-        let raw: RawAuth = self
-            .call(
+        // Straight to send_once: a sign-in never signs in again itself.
+        let what = format!("{} POST /Users/AuthenticateByName", self.provider());
+        let response = self
+            .send_once(
                 reqwest::Method::POST,
                 "/Users/AuthenticateByName",
                 &[],
@@ -268,6 +377,8 @@ impl EmbyClient {
                 false,
             )
             .await?;
+        let raw: RawAuth = serde_json::from_value(net::json(&what, response).await?)
+            .map_err(|e| Error::InvalidResponse(format!("{what}: {e}")))?;
         match (raw.access_token, raw.user.and_then(|u| u.id)) {
             (Some(token), Some(user_id)) if !token.is_empty() && !user_id.is_empty() => {
                 Ok(Session {
@@ -290,7 +401,7 @@ impl EmbyClient {
 
     /// Video libraries only (music, books, live TV are left out).
     pub async fn libraries(&self) -> Result<Vec<MediaLibrary>, Error> {
-        let path = format!("/Users/{}/Views", encode(self.user_id()?));
+        let path = format!("/Users/{}/Views", encode(&self.user_id()?));
         let data: RawPage<RawView> = self
             .call(reqwest::Method::GET, &path, &[], None, true)
             .await?;
@@ -340,7 +451,7 @@ impl EmbyClient {
     /// Continue Watching (one bounded page). Empty with a positive total is
     /// an incomplete response, not "nothing to continue".
     pub async fn resume(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
-        let path = format!("/Users/{}/Items/Resume", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items/Resume", encode(&self.user_id()?));
         let mut query = vec![
             ("Limit", limit.clamp(1, 100).to_string()),
             ("MediaTypes", "Video".to_owned()),
@@ -356,7 +467,7 @@ impl EmbyClient {
 
     /// 「最近看过」: watched films and episodes, last played first (one page).
     pub async fn recently_played(&self, limit: i32) -> Result<Vec<MediaItem>, Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items", encode(&self.user_id()?));
         let mut query = vec![
             ("Recursive", "true".to_owned()),
             ("IncludeItemTypes", "Movie,Episode".to_owned()),
@@ -392,7 +503,7 @@ impl EmbyClient {
         value: &str,
         limit: i32,
     ) -> Result<Vec<MediaItem>, Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items", encode(&self.user_id()?));
         let mut query = vec![
             ("Recursive", "true".to_owned()),
             ("IncludeItemTypes", "Movie,Series".to_owned()),
@@ -424,7 +535,7 @@ impl EmbyClient {
         library_id: Option<&str>,
         limit: i32,
     ) -> Result<Vec<MediaItem>, Error> {
-        let path = format!("/Users/{}/Items/Latest", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items/Latest", encode(&self.user_id()?));
         let mut query = vec![
             ("Limit", limit.clamp(1, 100).to_string()),
             ("Fields", self.fields()),
@@ -442,7 +553,7 @@ impl EmbyClient {
     /// e.g. scanning extras on a network mount) while the list endpoint
     /// returns the same row, so a server-side failure retries by id.
     pub async fn item(&self, id: &str) -> Result<MediaItem, Error> {
-        let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
+        let path = format!("/Users/{}/Items/{}", encode(&self.user_id()?), encode(id));
         let query = [("Fields", self.fields())];
         let first = match self.get_json(&path, &query).await {
             Ok(v) => {
@@ -453,7 +564,7 @@ impl EmbyClient {
             Err(e @ (Error::ServerError(_) | Error::Timeout(_) | Error::Transport(_))) => e,
             Err(e) => return Err(e),
         };
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items", encode(&self.user_id()?));
         match self
             .item_list(&path, &[("Ids", id.to_owned()), ("Fields", self.fields())])
             .await
@@ -498,7 +609,7 @@ impl EmbyClient {
     }
 
     pub async fn chapters(&self, id: &str) -> Result<Vec<ServerChapter>, Error> {
-        let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
+        let path = format!("/Users/{}/Items/{}", encode(&self.user_id()?), encode(id));
         let item = self
             .get_json(&path, &[("Fields", "Chapters".to_owned())])
             .await?;
@@ -518,7 +629,7 @@ impl EmbyClient {
     /// Seek-bar pictures of one file; None when the server made none.
     pub async fn previews(&self, id: &str, source_id: &str) -> Result<Option<Previews>, Error> {
         if self.kind == ServerKind::Jellyfin {
-            let path = format!("/Users/{}/Items/{}", encode(self.user_id()?), encode(id));
+            let path = format!("/Users/{}/Items/{}", encode(&self.user_id()?), encode(id));
             let item = self
                 .get_json(&path, &[("Fields", "Trickplay".to_owned())])
                 .await?;
@@ -606,7 +717,7 @@ impl EmbyClient {
         &self,
         ids: &[String],
     ) -> Result<(Vec<MediaItem>, Vec<MediaSource>), Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items", encode(&self.user_id()?));
         let query = [
             ("Ids", ids.join(",")),
             ("Fields", "MediaSources,MediaStreams,OfficialRating".into()),
@@ -684,11 +795,7 @@ impl EmbyClient {
         max_bitrate: Option<i64>,
         start_ms: i64,
     ) -> Result<PlaybackRequest, Error> {
-        let token = &self
-            .session
-            .as_ref()
-            .ok_or(Error::NotSignedIn(String::new()))?
-            .token;
+        let token = &self.token().ok_or(Error::NotSignedIn(String::new()))?;
         let mut query = vec![
             ("MediaSourceId", source.id.clone()),
             ("DeviceId", self.device_id.clone()),
@@ -728,11 +835,7 @@ impl EmbyClient {
         source: &MediaSource,
         play_session_id: Option<&str>,
     ) -> Result<PlaybackRequest, Error> {
-        let token = &self
-            .session
-            .as_ref()
-            .ok_or(Error::NotSignedIn(String::new()))?
-            .token;
+        let token = &self.token().ok_or(Error::NotSignedIn(String::new()))?;
         let container = source
             .container
             .split(',')
@@ -793,7 +896,7 @@ impl EmbyClient {
     pub fn avatar_request(&self, max_width: u32) -> Option<PlaybackRequest> {
         let user = self.user_id().ok()?;
         let url = self.url(
-            &format!("/Users/{}/Images/Primary", encode(user)),
+            &format!("/Users/{}/Images/Primary", encode(&user)),
             &[
                 ("maxWidth", max_width.clamp(64, 1920).to_string()),
                 ("quality", "90".to_owned()),
@@ -865,7 +968,7 @@ impl EmbyClient {
             == self.base.host_str().map(str::to_ascii_lowercase)
             && url.port_or_known_default() == self.base.port_or_known_default()
             && url.scheme() == self.base.scheme();
-        if let (true, Some(session)) = (own, &self.session) {
+        if let (true, Some(session)) = (own, self.session()) {
             if !url
                 .query_pairs()
                 .any(|(k, _)| k.eq_ignore_ascii_case("api_key"))
@@ -944,7 +1047,7 @@ impl EmbyClient {
     pub async fn set_played(&self, item_id: &str, played: bool) -> Result<(), Error> {
         let path = format!(
             "/Users/{}/PlayedItems/{}",
-            encode(self.user_id()?),
+            encode(&self.user_id()?),
             encode(item_id)
         );
         let method = if played {
@@ -958,7 +1061,7 @@ impl EmbyClient {
     pub async fn set_favorite(&self, item_id: &str, favorite: bool) -> Result<(), Error> {
         let path = format!(
             "/Users/{}/FavoriteItems/{}",
-            encode(self.user_id()?),
+            encode(&self.user_id()?),
             encode(item_id)
         );
         let method = if favorite {
@@ -1025,7 +1128,7 @@ impl EmbyClient {
         start: i32,
         limit: i32,
     ) -> Result<(Vec<MediaItem>, i32), Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items", encode(&self.user_id()?));
         let (field, order) = sort.emby();
         let mut query = vec![
             ("ParentId", library.id.clone()),
@@ -1120,18 +1223,20 @@ impl EmbyClient {
     /// The index and favorites both replace complete snapshots. A short page is
     /// fine, a shifted, truncated or overfull result must never be published.
     /// Each page reaches `sink` only after it passed every check.
+    const INDEX_PAGE: i32 = 200;
+    const INDEX_PAGE_MIN: i32 = 50;
+
     async fn stream_items(
         &self,
         mut query: Vec<(&str, String)>,
         limit: i32,
         sink: &mut PageSink<'_>,
     ) -> Result<(), Error> {
-        let path = format!("/Users/{}/Items", encode(self.user_id()?));
+        let path = format!("/Users/{}/Items", encode(&self.user_id()?));
         query.extend([
             ("Recursive", "true".into()),
             ("IncludeItemTypes", "Movie,Series".into()),
             ("EnableTotalRecordCount", "true".into()),
-            ("Limit", limit.to_string()),
             ("Fields", self.fields()),
         ]);
         query.extend(Self::image_query());
@@ -1148,12 +1253,41 @@ impl EmbyClient {
         };
         let (mut offset, mut expected) = (0, -1);
         let (mut repeated, mut grown_by) = (0u32, 0i32);
+        // Index sync pages like the stable app: 200 rows, a pause between
+        // pages, and half as many rows (down to 50) when the server answers
+        // 5xx or times out, retried from the same place.
+        let indexing = crate::index_gate::is_syncing() && !favorites;
+        let mut limit = if indexing {
+            limit.min(Self::INDEX_PAGE)
+        } else {
+            limit
+        };
         loop {
+            if offset > 0 {
+                crate::index_gate::between_pages().await;
+            }
+            query.push(("Limit", limit.to_string()));
             query.push(("StartIndex", offset.to_string()));
             let page = self
                 .call::<RawPage<RawItem>>(reqwest::Method::GET, &path, &query, None, true)
                 .await;
             query.pop();
+            query.pop();
+            if indexing
+                && limit > Self::INDEX_PAGE_MIN
+                && matches!(page, Err(Error::ServerError(_) | Error::Timeout(_)))
+            {
+                limit = (limit / 2).max(Self::INDEX_PAGE_MIN);
+                crate::log::emit(
+                    crate::log::Level::Warn,
+                    &format!(
+                        "{} Items stage=page offset={offset} reason=overloaded nextLimit={limit}",
+                        self.provider()
+                    ),
+                );
+                tokio::time::sleep(crate::index_gate::PAGE_PAUSE * 3).await;
+                continue;
+            }
             let raw = page.as_ref().ok();
             let total = raw.and_then(|p| p.total_record_count);
             let count = raw.and_then(|p| p.items.as_ref()).map(Vec::len);

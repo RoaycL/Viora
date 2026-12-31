@@ -145,6 +145,8 @@ internal sealed partial class MpvPlayerPage : Grid
         _host = host;
         _engine = engine;
         _prefs = engine.Player;
+        // The stable app's IndexSyncGate: background index sync waits while a video plays.
+        VioraEngineMethods.HoldIndexSync();
         (_volume, _muted) = (_prefs.Volume, _prefs.Muted);
 
         _danmakuButton = new("", "弹幕设置（弹幕：关）", () => OpenDanmakuMenu(), draw: (_, hover) => PlayerUi.DanmakuGlyph(DanmakuOn, hover));
@@ -2033,6 +2035,7 @@ internal sealed partial class MpvPlayerPage : Grid
         StopReporting(ended: false);
         if (_volumeTimer.IsRunning) SaveVolume();
         _closed = true;
+        VioraEngineMethods.ReleaseIndexSync();
         _elsewhere?.Cancel();
         _episodeStop?.Cancel();
         _episodeStop?.Dispose();

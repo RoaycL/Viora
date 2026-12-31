@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import uniffi.viora_engine.EngineException
 import uniffi.viora_engine.LineProbe
@@ -20,6 +21,7 @@ import uniffi.viora_engine.ServerLine
 import uniffi.viora_engine.ServerRecord
 import uniffi.viora_engine.bestLine
 import uniffi.viora_engine.isLanHost
+import uniffi.viora_engine.lineAddress
 import uniffi.viora_engine.lineUrlValid
 import uniffi.viora_engine.parentalServerVisible
 import uniffi.viora_engine.probeLines
@@ -119,12 +121,55 @@ internal suspend fun EngineBrowser.probe(id: String): ServerRecord? {
     if (saved != null && lines.all { it.latencyMs == null }) lines = measure(null, null)
     if (lines.all { it.latencyMs == null }) offline += id else offline -= id
     if (id in offline) unreached(id, EngineException.Timeout("probe"), "probe") else reached(id, "probe")
+    val before = saved(record).address
     change(id) { r -> r.copy(lines = r.lines.map { l -> lines.firstOrNull { it.id == l.id }?.let { l.copy(latencyMs = it.latencyMs) } ?: l }) }
+    // The stable app picks the fastest line for every request: an open sign-in on a line that
+    // stopped answering moves to the one that answers now (the user's pick stays).
+    val after = store.server(id)
+    if (id !in offline && after != null && saved(after).address != before && accountOf(id) != null &&
+        lines.none { it.latencyMs != null && sameAddress(it, before) }
+    ) {
+        AppLog.write("operation=line stage=switch reason=probe")
+        try {
+            useLine(id, after.activeLineId)
+        } catch (failure: Exception) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            AppLog.write("operation=line stage=switch outcome=failed errorCode=${failure.javaClass.simpleName}")
+        }
+    }
     if (id !in offline && store.server(id)?.name?.isEmpty() == true) quietly {
         accountOf(id)?.publicInfo()?.serverName?.ifEmpty { null }?.let { name -> change(id) { r -> if (r.name.isEmpty()) r.copy(name = name) else r } }
     }
     count(id)
     return store.server(id)
+}
+
+private fun EngineBrowser.sameAddress(line: ServerLine, address: String): Boolean =
+    (runCatching { lineAddress(line, settings.proxyBase) }.getOrNull() ?: line.url) == address
+
+/**
+ * The stable app's start-up speed test (probeAllServers): a second after the start every server's
+ * lines are timed, four at once, so requests go to the fastest line that answers and servers that
+ * answer on no line are left out right away.
+ */
+internal fun EngineBrowser.probeAllAtStart() {
+    if (!probedAtStart.compareAndSet(false, true)) return
+    work.launch {
+        kotlinx.coroutines.delay(1_000)
+        val slots = kotlinx.coroutines.sync.Semaphore(4)
+        kotlinx.coroutines.coroutineScope {
+            visibleServers().forEach { s ->
+                launch {
+                    slots.acquire()
+                    try {
+                        quietly { probe(s.id) }
+                    } finally {
+                        slots.release()
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** 电影 / 剧集 on the card come from the server's index. */
@@ -269,6 +314,7 @@ internal suspend fun EngineBrowser.saveServer(draft: ServerDraft): ServerRecord 
             false
         }
         val (userId, token) = if (restored) checkNotNull(same) else account.login(draft.password).let { it.userId to it.token }
+        if (restored && draft.password.isNotEmpty()) account.rememberPassword(draft.password)
         if (record.name.isEmpty()) quietly { record = record.copy(name = account.publicInfo().serverName) }
         val context = currentCoroutineContext()
         synchronized(serverWrites) {

@@ -1281,3 +1281,62 @@ async fn id_lookup_only_follows_an_empty_search_and_rechecks_unfiltered_rows() {
         assert!(query(url, "Fields").unwrap().contains("ProviderIds"));
     }
 }
+
+/// The stable app's index paging: 200 rows a page; a page the server can't
+/// produce (5xx) is asked again from the same place with half the rows,
+/// down to 50, and the sync still completes.
+#[tokio::test]
+async fn sync_pages_by_200_and_halves_the_page_after_a_server_error() {
+    let (base, log) = serve(Box::new(|seen| {
+        let path = seen.target.split('?').next().unwrap();
+        match path {
+            "/emby/Users/u/Views" => (
+                200,
+                json!({"Items": [{"Id": "m", "Name": "电影", "CollectionType": "movies"}]})
+                    .to_string(),
+            ),
+            "/emby/Users/u/Items" => {
+                let limit: usize = query(&seen.target, "Limit").unwrap().parse().unwrap();
+                let start: usize = query(&seen.target, "StartIndex").unwrap().parse().unwrap();
+                if limit > 100 && start > 0 {
+                    return (500, "{}".into());
+                }
+                let rows: Vec<Value> = (start..(start + limit).min(260))
+                    .map(|i| json!({"Id": format!("m{i}"), "Name": format!("片{i}"), "Type": "Movie"}))
+                    .collect();
+                (
+                    200,
+                    json!({"Items": rows, "TotalRecordCount": 260}).to_string(),
+                )
+            }
+            _ => (404, "{}".into()),
+        }
+    }));
+    let account = ServerAccount::new(ServerKind::Emby, base, "me".into(), identity()).unwrap();
+    account.restore("u".into(), "tok".into()).await.unwrap();
+    let store = Store::in_memory().unwrap();
+    store
+        .bind_index_accounts(HashMap::from([("srv".into(), emby_scope("srv"))]))
+        .unwrap();
+    let done = sync_index(store, account, "srv".into(), emby_scope("srv"), false)
+        .await
+        .unwrap();
+    assert_eq!((done.full, done.titles, done.written), (true, 260, true));
+    let pages: Vec<(String, String)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.target.starts_with("/emby/Users/u/Items"))
+        .map(|s| {
+            (
+                query(&s.target, "StartIndex").unwrap(),
+                query(&s.target, "Limit").unwrap(),
+            )
+        })
+        .collect();
+    let pages: Vec<(&str, &str)> = pages
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    assert_eq!(&pages[..3], &[("0", "200"), ("200", "200"), ("200", "100")]);
+}

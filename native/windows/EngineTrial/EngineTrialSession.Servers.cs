@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using uniffi.viora_engine;
 
@@ -544,10 +545,53 @@ internal sealed partial class EngineTrialSession
             else _probes.Remove(id);
             if (down) Unreached(id, new TimeoutException(), "probe");
             else Reached(id, "probe");
+            var before = Saved(current).Address;
             Change(id, r => r with { Lines = lines, Name = r.Name.Length == 0 ? name ?? "" : r.Name });
             Count(id);
+            // The stable app picks the fastest line for every request: an open sign-in on a line
+            // that stopped answering moves to the one that answers now (the user's pick stays).
+            if (!down && Record(id) is { } after && Saved(after).Address != before && AccountOf(id) is not null
+                && !lines.Any(l => l.LatencyMs is not null && SameAddress(l, before)))
+            {
+                AppLog.Write("operation=line stage=switch reason=probe");
+                _ = SwitchLine(id, after.ActiveLineId);
+            }
             return Record(id);
         }
+    }
+
+    private bool SameAddress(ServerLine line, string address)
+    {
+        try { return VioraEngineMethods.LineAddress(line, Settings.ProxyBase) == address; }
+        catch (EngineException) { return line.Url == address; }
+    }
+
+    private async Task SwitchLine(string id, string? lineId)
+    {
+        try { await Reconnect(id, fresh: false, lineId); }
+        catch (Exception e) when (e is EngineException or FormException)
+        {
+            AppLog.Write($"operation=line stage=switch outcome=failed errorCode={e.GetType().Name}");
+        }
+    }
+
+    private int _probedAtStart;
+
+    /// <summary>The stable app's start-up speed test (probeAllServers): a second after the start every
+    /// server's lines are timed, at most 8 at once, so requests go to the fastest line that answers and
+    /// servers that answer on no line are left out right away.</summary>
+    public async Task ProbeAllAtStart()
+    {
+        if (Interlocked.Exchange(ref _probedAtStart, 1) == 1) return;
+        await Task.Delay(1000);
+        using var slots = new SemaphoreSlim(8);
+        await Task.WhenAll(VisibleServers().Select(async s =>
+        {
+            await slots.WaitAsync();
+            try { await Probe(s.Id); }
+            catch (Exception e) when (e is EngineException or FormException) { AppLog.Write($"operation=probe stage=start errorCode={e.GetType().Name}"); }
+            finally { slots.Release(); }
+        }));
     }
 
     /// <summary>电影 / 剧集 on the card come from the server's index.</summary>
@@ -801,6 +845,7 @@ internal sealed partial class EngineTrialSession
                 _secrets.Put(Pw + record.Id, draft.Password);
                 Take(record.Id, account, userId);
             }
+            if (draft.Password is { Length: > 0 } typed) await account.RememberPassword(typed);
         }
         catch
         {
