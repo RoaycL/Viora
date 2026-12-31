@@ -85,13 +85,13 @@ internal class CardMaker(private val app: EngineTvActivity) {
     }
 
     /** What a long press offers for a title on a server. */
-    fun menu(o: ServerItem, changed: (() -> Unit)? = null) {
+    fun menu(o: ServerItem, start: () -> Unit = { play(o) }, changed: (() -> Unit)? = null) {
         val item = o.item
         val playable = item.kind == ItemKind.MOVIE || item.kind == ItemKind.EPISODE
         val favorite = item.userData?.favorite == true
         val played = item.userData?.played == true
         app.stage.menu(name(o), listOfNotNull(
-            if (playable) MenuItem(if ((item.userData?.positionMs ?: 0L) > 0 && !played) "继续播放" else "播放", Icon.PLAY_ARROW) { play(o) } else null,
+            if (playable) MenuItem(if ((item.userData?.positionMs ?: 0L) > 0 && !played) "继续播放" else "播放", Icon.PLAY_ARROW) { start() } else null,
             MenuItem("查看详情", Icon.INFO_OUTLINED) { open(o) },
             if (item.kind == ItemKind.EPISODE && item.seriesId != null) MenuItem("选集", Icon.FORMAT_LIST_NUMBERED) { openSeries(o) } else null,
             if (item.userData == null) null else MenuItem(if (favorite) "取消收藏" else "收藏", if (favorite) Icon.FAVORITE else Icon.FAVORITE_BORDER) {
@@ -106,7 +106,7 @@ internal class CardMaker(private val app: EngineTvActivity) {
     fun poster(o: ServerItem, changed: (() -> Unit)? = null, onFocus: (() -> Unit)? = null): Card {
         val playable = o.item.kind == ItemKind.MOVIE || o.item.kind == ItemKind.EPISODE
         return Card(key(o), name(o), PlayerRules.posterLine(o.item), serverPic(o, Shape.POSTER.w), watched = o.item.userData?.played == true,
-            onMenu = { menu(o, changed) }, onPlay = if (playable) ({ play(o) }) else null, onFocus = onFocus) { open(o) }
+            onMenu = { menu(o, changed = changed) }, onPlay = if (playable) ({ play(o) }) else null, onFocus = onFocus) { open(o) }
     }
 
     /** One title that may be on several servers: says on how many. */
@@ -116,7 +116,7 @@ internal class CardMaker(private val app: EngineTvActivity) {
         val where = if (servers.size > 1) "${servers.size} 台服务器" else names?.get(o.serverId) ?: browser.serverName(o.serverId)
         val playable = o.item.kind == ItemKind.MOVIE || o.item.kind == ItemKind.EPISODE
         return Card(key(o), name(o), listOf(PlayerRules.posterLine(o.item), where).filter(String::isNotEmpty).joinToString(" · "), serverPic(o, Shape.POSTER.w),
-            watched = o.item.userData?.played == true, onMenu = { menu(o, changed) }, onPlay = if (playable) ({ play(o) }) else null) { open(o) }
+            watched = o.item.userData?.played == true, onMenu = { menu(o, changed = changed) }, onPlay = if (playable) ({ play(o) }) else null) { open(o) }
     }
 
     /** 观看记录 and 继续观看: how far on the picture, when and where below. */
@@ -136,7 +136,7 @@ internal class CardMaker(private val app: EngineTvActivity) {
             suffix = if (item.kind == ItemKind.EPISODE && item.seasonNumber != null && item.episodeNumber != null) "第 ${item.seasonNumber} 季 · ${item.episodeNumber} 集" else null,
             caption = if (played) "已看完" else if (at > 0) "看到 " + PlayerRules.clock(at) else null,
             progress = if (played) 1f else if (length > 0 && at > 0) at.toFloat() / length else null,
-            onMenu = { menu(o, changed) }, onPlay = { play(o) }, onFocus = onFocus,
+            onMenu = { menu(o, changed = changed) }, onPlay = { play(o) }, onFocus = onFocus,
         ) { if (played && continueWatching) openSeries(o, next = true) else play(o) }
     }
 

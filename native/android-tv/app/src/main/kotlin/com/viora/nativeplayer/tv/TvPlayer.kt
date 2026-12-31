@@ -113,6 +113,7 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
     private var speedFrom = 0L
     private var item: MediaItem? = null
     private var wanted: String? = null
+    private var sidecars = emptyList<EngineBrowser.Subtitle>()
     private var reported = false
     private var over = false
     private var isReady = false
@@ -189,7 +190,18 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         override fun shouldContinueLoading(parameters: LoadControl.Parameters) = super.shouldContinueLoading(parameters) || parameters.bufferedDurationUs < 1_000_000
     }
 
-    fun open(playback: EngineBrowser.Playback, startMs: Long, paused: Boolean = false) {
+    /** Values only. Reopening a route must not retain the old player, URI or its data source. */
+    class SavedTracks(
+        val selector: DefaultTrackSelector.Parameters, val second: TwoSubtitles.Second?,
+        val sidecars: List<EngineBrowser.Subtitle>, val wanted: String?, val delayMs: Long,
+        val manual: Boolean, val paused: Boolean,
+    )
+
+    fun saveTracks(manual: Boolean) = SavedTracks(selector.parameters, both.second, sidecars.map {
+        if (it.url.startsWith("file:", ignoreCase = true)) it else it.copy(url = "")
+    }, wanted, subtitleDelayMs, manual, paused)
+
+    fun open(playback: EngineBrowser.Playback, startMs: Long, paused: Boolean, saved: SavedTracks?) {
         val http = PlayCache.http(playback.headers).setTransferListener(object : TransferListener {
             override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
             override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
@@ -201,7 +213,14 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         // DefaultDataSource: the stream over HTTP, downloads and online subtitles from local files.
         val direct = DefaultDataSource.Factory(activity, http)
         source = if (key != null && !playback.transcoded && !playback.offline) PlayCache.reading(activity, playback.url, key, direct) else direct
-        item = MediaItem.Builder().setUri(playback.url).setSubtitleConfigurations(playback.subtitles.mapIndexed(::side)).build()
+        sidecars = if (saved == null) playback.subtitles else {
+            selector.parameters = saved.selector
+            both.second = saved.second
+            subtitleDelayMs = saved.delayMs
+            wanted = saved.wanted
+            reopenSubtitles(saved.sidecars, playback.subtitles)
+        }
+        item = MediaItem.Builder().setUri(playback.url).setSubtitleConfigurations(sidecars.mapIndexed(::side)).build()
         exo.setMediaItem(item!!, startMs.coerceAtLeast(0))
         exo.playWhenReady = !paused
         exo.prepare()
@@ -216,17 +235,9 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
         val now = item ?: return
         val before = now.localConfiguration?.subtitleConfigurations.orEmpty()
         val next = side(before.size, subtitle)
+        sidecars = sidecars + subtitle
         wanted = next.id
         item = now.buildUpon().setSubtitleConfigurations(before + next).build().also { exo.setMediaItem(it, positionMs) }
-        exo.prepare()
-    }
-
-    /** Goes on where [old] was, with its tracks and the subtitles added to it. */
-    fun likewise(old: TvPlayer, atMs: Long, paused: Boolean) {
-        selector.parameters = old.selector.parameters
-        both.second = old.both.second
-        item = old.item?.also { exo.setMediaItem(it, atMs) }
-        exo.playWhenReady = !paused
         exo.prepare()
     }
 
@@ -289,6 +300,10 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
 
     /** null turns the kind off. */
     fun select(type: Int, track: PlayerTrack?) {
+        if (type == C.TRACK_TYPE_TEXT && track == null) {
+            second = null
+            wanted = null
+        }
         val next = selector.buildUponParameters().setTrackTypeDisabled(type, track == null)
         if (track != null) next.setOverrideForType(TrackSelectionOverride(track.group.mediaTrackGroup, track.index))
         selector.parameters = next.build()

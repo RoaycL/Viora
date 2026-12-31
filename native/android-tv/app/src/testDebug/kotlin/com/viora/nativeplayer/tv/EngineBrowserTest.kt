@@ -1078,7 +1078,7 @@ class EngineBrowserTest {
             }
         }
         fun series(id: String) = """{"Id":"$id","Type":"Series","Name":"三体","ProviderIds":{"Tmdb":"12345"}}"""
-        fun episode(id: String, parent: String, n: Int) = """{"Id":"$id","Type":"Episode","Name":"第${n}集","SeriesId":"$parent","ParentIndexNumber":1,"IndexNumber":$n}"""
+        fun episode(id: String, parent: String, n: Int, season: Int = 1) = """{"Id":"$id","Type":"Episode","Name":"第${n}集","SeriesId":"$parent","ParentIndexNumber":$season,"IndexNumber":$n}"""
         try {
             server.reply("/Users/u1/Items/s1", series("s1"))
             server.reply("/Shows/s1/Episodes", """{"Items":[${episode("e1", "s1", 1)},${episode("e3", "s1", 3)}],"TotalRecordCount":2}""")
@@ -1099,6 +1099,16 @@ class EngineBrowserTest {
                 assertEquals(second, peer.server)
                 assertEquals(browser.scopeOf(second), peer.scope)
                 assertEquals("peer", peer.item.seriesId)
+                server.removeContext("/Shows/s1/Episodes")
+                server.createContext("/Shows/s1/Episodes") { it.sendResponseHeaders(503, -1); it.close() }
+                other.removeContext("/Shows/peer/Episodes")
+                val nextSeason = episode("next-season", "peer", 1, season = 2)
+                other.reply("/Shows/peer/Episodes", """{"Items":[$nextSeason],"TotalRecordCount":1}""")
+                val unverified = browser.episodeQueue(now).neighbour(now, 1)!!
+                assertEquals(2, unverified.item.seasonNumber)
+                assertFalse(unverified.follows(now.item))
+                server.removeContext("/Shows/s1/Episodes")
+                server.reply("/Shows/s1/Episodes", """{"Items":[${episode("e1", "s1", 1)},${episode("e3", "s1", 3)}],"TotalRecordCount":2}""")
                 browser.setAggregate(second, false)
                 val gap = browser.episodeQueue(now).neighbour(now, 1)!!
                 assertEquals(3, gap.item.episodeNumber)

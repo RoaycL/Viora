@@ -331,9 +331,9 @@ internal sealed partial class EngineTrialSession
     /// <summary>The versions of one movie or episode on its server.</summary>
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
     {
-        if (await CardAccount(server) is not { } account) return [];
+        if (await CardAccount(server) is not { } account) throw new FormException("无法连接片源服务器，请重试");
         var info = await _playbackInfo.Request(account, item.Id);
-        if (!ReferenceEquals(account, AccountOf(server))) return [];
+        if (!ReferenceEquals(account, AccountOf(server))) throw new FormException("片源账号已变更，请重新选择");
         var owner = ScopeOf(server);
         var name = ServerName(server);
         var kind = KindOf(server);

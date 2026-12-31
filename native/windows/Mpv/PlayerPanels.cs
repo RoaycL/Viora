@@ -431,6 +431,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
 internal sealed class PlayerEpisodesPanel : PlayerPanel
 {
     private QueueEpisode? _current;
+    private bool _incomplete;
     private readonly Action<QueueEpisode> _pick;
     private readonly Func<QueueEpisode, Task<string?>>? _picture;
     private QueueEpisode[] _episodes = [];
@@ -452,7 +453,7 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         try
         {
             var result = await episodes;
-            (_episodes, _current) = (result.Items, result.Current);
+            (_episodes, _current, _incomplete) = (result.Items, result.Current, result.Incomplete);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -469,7 +470,8 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         var current = _current;
         int? season = _season ?? (current is null ? seasons.Length > 0 ? seasons[0] : null : current.Season);
         var shown = _episodes.Where(e => (e.Season) == season).ToList();
-        Head(seasons.Length > 1 ? $"选集 · 共 {shown.Count} 集：" : $"选集{(season is { } s ? " · " + PlayerRules.SeasonLabel(s) : "")} · 共 {shown.Count} 集",
+        var count = _incomplete ? $"已找到 {shown.Count} 集 · 部分服务器未响应，重新打开可重试" : $"共 {shown.Count} 集";
+        Head(seasons.Length > 1 ? $"选集 · {count}" : $"选集{(season is { } s ? " · " + PlayerRules.SeasonLabel(s) : "")} · {count}",
             seasons.Length > 1 ? seasons.Select(n => (PlayerRules.SeasonLabel(n), n == season, (Action)(() => { _season = n; Show(); }))) : []);
         Cards(shown.Select(Card).ToList(), Math.Max(0, shown.FindIndex(e => e == _current)));
     }
@@ -521,7 +523,9 @@ internal sealed class PlayerEpisodesPanel : PlayerPanel
         var ring = new Border { CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(3), IsHitTestVisible = false };
         picture.Children.Add(ring);
         var label = PlayerUi.Text(22, color: current ? 0xFFFFFFFF : 0xCCFFFFFF);
-        label.Text = PlayerRules.EpisodeLabel(episode);
+        label.Text = (row.ServerId != _current?.ServerId && row.ServerName.Length > 0 ? row.ServerName + " · " : "") +
+            PlayerRules.EpisodeLabel(episode);
+        label.TextTrimming = TextTrimming.CharacterEllipsis;
         var card = new StackPanel { Width = 320, Spacing = 10, Background = PlayerUi.Brush(0), Children = { picture, label } };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card, label.Text);
         // Only cards near the screen fetch their picture: a season can have hundreds.

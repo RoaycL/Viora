@@ -577,6 +577,8 @@ internal sealed partial class MpvPlayerPage : Grid
         _audioPick = null;
         ClosePanel();
         _menu.CloseAll();
+        var previous = _episodes is { IsCompletedSuccessfully: true } ready &&
+            _context?.Playback.Offline == stream.Context?.Playback.Offline ? ready.Result : null;
         _context = stream.Context;
         _positionS = stream.StartMs / 1000.0;
         _durationS = _cacheS = 0;
@@ -623,7 +625,12 @@ internal sealed partial class MpvPlayerPage : Grid
             var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
             _ = LoadDanmaku(context, target, () => _engine.MatchDanmaku(target), announce: false);
         }
-        if (IsEpisode) _ = FindNeighbours(context);
+        if (IsEpisode)
+        {
+            _episodeStop = new();
+            _episodes = _engine.PlaybackQueue(context.Playback, _episodeStop.Token, previous);
+            _ = FindNeighbours(context);
+        }
     }
 
     // The panel, preloading and auto-advance share the same account-bound choice.
@@ -966,6 +973,11 @@ internal sealed partial class MpvPlayerPage : Grid
     private async Task Another(string message)
     {
         if (_stream is not { } stream || _context is not { } context) { Fail(message); return; }
+        if (context.Playback.Session is { ExplicitVersion: true })
+        {
+            Fail(message + " 已保留手选版本，可在片源面板改选。");
+            return;
+        }
         _tried.Add(context.VersionKey);
         var at = RecoveryPosition(stream);
         var deadline = Environment.TickCount64 + OthersSeconds * 1000;
@@ -1020,6 +1032,11 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_closed || _switching || !_finished || !ReferenceEquals(_context, context) || Sleeping()) return;
         if (_next is { } next) { _goingOn = true; await GoTo(next); }
         else if (_afterGap is not null) ConfirmGap();
+        else if (_episodes is { IsCompletedSuccessfully: true, Result.Incomplete: true })
+        {
+            ShowOsd();
+            Toast("分集列表未加载完整，请打开选集重试", 5);
+        }
         else Close();
     }
 
@@ -1053,7 +1070,11 @@ internal sealed partial class MpvPlayerPage : Grid
                 episodeFailed?.Invoke(new("noStream", "服务器没有返回这一集的播放地址"));
                 return false;
             }
-            if (_goingRound && candidate.Context?.Playback.Session is { } fallback) fallback.RememberChoice = false;
+            if (_goingRound && candidate.Context?.Playback.Session is { } fallback)
+            {
+                fallback.RememberChoice = false;
+                fallback.ExplicitVersion = _context?.Playback.Session?.ExplicitVersion == true;
+            }
             at = RecoveryPosition(old);
             var restart = false;
             if (sameTitle && _context is { } from && candidate.Context is { } to)

@@ -9,7 +9,7 @@ internal data class EpisodeRef(val server: String, val scope: String, val item: 
     fun matches(o: PlayerSource) = server == o.serverId && scope == o.accountScope && item.id == o.item.id
 }
 
-internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean) {
+internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean, private val canCrossSeason: Boolean) {
     val primary get() = copies.first()
     val item get() = primary.item
     fun contains(o: PlayerSource) = copies.any { it.matches(o) }
@@ -22,12 +22,14 @@ internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean)
         val previous = current.episodeNumber ?: return false
         if (ambiguous || number <= 0 || previous <= 0 || season < 0 || from < 0) return false
         return if (from == season) number.toLong() == previous + 1L
-            else from != 0 && season.toLong() == from + 1L && number == 1
+            else canCrossSeason && from != 0 && season.toLong() == from + 1L && number == 1
     }
 }
 
 /** Group after parent matching. No other server may override a conflicting file on the home server. */
-internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>): List<EpisodeSlot> {
+internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: Boolean = true): List<EpisodeSlot> {
+    // A synthetic current item cannot prove the end of a season after the primary server failed.
+    val canCrossSeason = complete && entries.any { it.matches(o) }
     val unique = (listOf(EpisodeRef(o.serverId, o.accountScope, o.item)) + entries)
         .filter { it.item.kind == ItemKind.EPISODE }
         .distinctBy { Triple(it.server, it.scope, it.item.id) }
@@ -40,9 +42,9 @@ internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>): List<Epis
         for (other in candidates.drop(1)) {
             if (same.all { samePlaybackItem(it.item, other.item, true) }) same += other
         }
-        EpisodeSlot(same, same.size != candidates.size)
+        EpisodeSlot(same, same.size != candidates.size, canCrossSeason)
     }
-    val unnamed = unique.filter { it.server == o.serverId && it.item.episodeNumber == null }.map { EpisodeSlot(listOf(it), true) }
+    val unnamed = unique.filter { it.server == o.serverId && it.item.episodeNumber == null }.map { EpisodeSlot(listOf(it), true, false) }
     return (slots + unnamed).sortedWith(compareBy(
         { if (it.item.seasonNumber == 0) Int.MAX_VALUE else it.item.seasonNumber ?: 1 },
         { it.item.episodeNumber ?: Int.MAX_VALUE },

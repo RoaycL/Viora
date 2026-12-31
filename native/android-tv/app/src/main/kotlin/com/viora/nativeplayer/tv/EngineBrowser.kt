@@ -149,7 +149,10 @@ internal class EngineBrowser(
     }
 
     /** An external subtitle file; embedded ones the player finds in the stream itself. */
-    data class Subtitle(val url: String, val mimeType: String, val language: String?, val label: String, val isDefault: Boolean)
+    data class Subtitle(
+        val url: String, val mimeType: String, val language: String?, val label: String, val isDefault: Boolean,
+        val streamIndex: Int? = null,
+    )
 
     // Opening the store creates it. Only a clean takeover can arm recovery,
     // never a later launch with an old preferences file beside a native DB.
@@ -918,7 +921,7 @@ internal class EngineBrowser(
         val subtitles = source.streams.filter { it.kind == StreamKind.SUBTITLE && it.isExternal }.mapNotNull { stream ->
             val mime = subtitleMime(stream.codec) ?: return@mapNotNull null
             account.subtitleRequest(source, stream)?.let {
-                Subtitle(it.url, mime, stream.language, stream.title ?: stream.language ?: "外挂字幕 ${stream.index}", stream.isDefault)
+                Subtitle(it.url, mime, stream.language, stream.title ?: stream.language ?: "外挂字幕 ${stream.index}", stream.isDefault, stream.index)
             }
         }
         requireOwner(chosen.serverId, chosen.accountScope)

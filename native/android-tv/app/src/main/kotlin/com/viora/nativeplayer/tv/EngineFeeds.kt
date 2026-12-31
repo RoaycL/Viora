@@ -634,7 +634,7 @@ internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSl
     val owners = visibleServers().filter { it.id == o.serverId || it.aggregate }.associate { it.id to scopeOf(it) }
     val candidates = found.flatten().filter { owners[it.server] == it.scope }
     if (candidates.isEmpty() && (!complete || missed.isNotEmpty())) throw FormException("获取分集失败，请重新打开选集")
-    episodeSlots(o, candidates)
+    episodeSlots(o, candidates, complete && missed.isEmpty())
 }
 
 private fun titleKey(item: MediaItem, scope: String): String? {

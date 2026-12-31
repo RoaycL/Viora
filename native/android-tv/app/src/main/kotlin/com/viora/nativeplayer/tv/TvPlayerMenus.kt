@@ -193,7 +193,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
         stage.toast("正在搜索${name}字幕…")
         work("搜索字幕失败：") {
             val found = browser.findSubtitles(playback, language)
-            if (app.item?.id != playback.item?.id) return@work
+            if (app.playback !== playback) return@work
             if (found.found.isEmpty()) return@work stage.toast(when {
                 found.errors.isNotEmpty() -> "搜索字幕失败：" + found.errors.joinToString("；")
                 found.denied -> "当前账号没有字幕管理权限：请在服务器的用户设置里允许管理字幕"
@@ -207,7 +207,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
                         stage.toast("正在下载字幕…")
                         work("下载字幕失败：") {
                             val file = one.fetch(File(app.cacheDir, "subtitles").apply { mkdirs() })
-                            if (app.item?.id != playback.item?.id) return@work
+                            if (app.playback !== playback) return@work
                             if (file == null) return@work stage.toast("字幕已下载到服务器，重新打开播放后可在字幕菜单里选择")
                             app.addSubtitle(file)
                             stage.toast("已加载字幕：${one.name}")

@@ -190,6 +190,34 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun onlyACompleteListCanEstablishTheEndOfASeason() {
+        val first = item(ItemKind.EPISODE, 1, 1).copy(seriesId = "parent")
+        val now = version("a", 1920, item = first)
+        val own = EpisodeRef("a", now.accountScope, first)
+        val peer = EpisodeRef("b", "scope-b", item(ItemKind.EPISODE, 2, 1).copy(seriesId = "translated"))
+        fun canAdvance(entries: List<EpisodeRef>, complete: Boolean) =
+            episodeSlots(now, entries, complete).neighbour(now, 1)!!.follows(first)
+        assertEquals(false, canAdvance(listOf(peer), complete = false))
+        assertEquals(false, canAdvance(listOf(peer), complete = true))
+        assertEquals(false, canAdvance(listOf(own, peer), complete = false))
+        assertEquals(true, canAdvance(listOf(own, peer), complete = true))
+        val consecutive = peer.copy(item = peer.item.copy(seasonNumber = 1, episodeNumber = 2))
+        assertEquals(true, canAdvance(listOf(consecutive), complete = false))
+    }
+
+    @Test
+    fun refreshedSubtitleListKeepsLocalFilesAndRebindsServerTracksToNewUrls() {
+        val primary = EngineBrowser.Subtitle("https://old/1", "text/vtt", "zh", "中文", true, 1)
+        val second = primary.copy(url = "https://old/2", streamIndex = 2)
+        val local = EngineBrowser.Subtitle("file:/cache/downloaded.srt", "application/x-subrip", "en", "English", false)
+        val vanished = primary.copy(url = "https://old/3", streamIndex = 3)
+        val fresh = listOf(second.copy(url = "https://new/2"), primary.copy(url = "https://new/1"))
+        val list = reopenSubtitles(listOf(primary, second, local, vanished), fresh)
+        assertEquals(listOf(fresh[1], fresh[0], local), list)
+        assertEquals(listOf(local), reopenSubtitles(list, emptyList()))
+    }
+
+    @Test
     fun explicitVersionPreferencesUseMetadataBeforeResolution() {
         val large = version("a", 3840, 10_000_000)
         val small = version("b", 1920, 20_000_000)

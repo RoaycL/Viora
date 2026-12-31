@@ -8,7 +8,7 @@ using uniffi.viora_engine;
 namespace Viora.WinUI.EngineTrial;
 
 // Item IDs (including episodes) are only unique within an account.
-internal sealed record QueueEpisode(string ServerId, string Owner, MediaItem Item)
+internal sealed record QueueEpisode(string ServerId, string Owner, MediaItem Item, string ServerName = "")
 {
     public bool Is(string server, string id) => ServerId == server && Item.Id == id;
     public int Season => Item.SeasonNumber ?? 1;
@@ -22,10 +22,31 @@ internal sealed class EpisodeQueue
     public QueueEpisode? Next { get; }
     public QueueEpisode? Previous { get; }
     public QueueEpisode? AfterGap { get; }
+    public bool Incomplete { get; }
+    private readonly HashSet<QueueEpisode> _ambiguous;
 
-    public EpisodeQueue(QueueEpisode current, IEnumerable<QueueEpisode> episodes, string? preferred)
+    // This is one playback queue. Advancing to the next row does not need
+    // another complete round of Episodes requests on every library.
+    private EpisodeQueue(EpisodeQueue previous, QueueEpisode current)
     {
         Current = current;
+        Items = previous.Items;
+        _ambiguous = previous._ambiguous;
+        (Previous, Next, AfterGap) = Neighbours();
+    }
+
+    internal EpisodeQueue? At(QueueEpisode episode)
+    {
+        if (Incomplete) return null;
+        var row = Items.FirstOrDefault(r => r.Is(episode.ServerId, episode.Item.Id) && r.Owner == episode.Owner &&
+            r.Item.SeriesId == episode.Item.SeriesId && r.Season == episode.Season && r.Number == episode.Number);
+        return row is null ? null : new EpisodeQueue(this, row);
+    }
+
+    public EpisodeQueue(QueueEpisode current, IEnumerable<QueueEpisode> episodes, string? preferred, bool incomplete = false)
+    {
+        Current = current;
+        Incomplete = incomplete;
         // Stable order independent of network completion. Keep unnumbered entries available
         // for manual selection on the originating server, never for unattended playback.
         var all = episodes.Prepend(current).DistinctBy(x => (x.ServerId, x.Item.Id))
@@ -35,38 +56,59 @@ internal sealed class EpisodeQueue
             .ThenByDescending(x => x.ServerId == current.ServerId)
             .ThenBy(x => x.ServerId, StringComparer.Ordinal).ThenBy(x => x.Item.Id, StringComparer.Ordinal).ToArray();
         var slots = all.Where(x => x.Season >= 0 && x.Number is > 0).GroupBy(x => (x.Season, x.Number));
-        var ambiguous = new HashSet<QueueEpisode>();
+        _ambiguous = [];
         var chosen = new List<QueueEpisode>();
         foreach (var group in slots)
         {
-            var entries = group.ToArray();
-            var first = entries[0];
-            if (entries.Where((left, i) => entries.Skip(i + 1).Any(right =>
-                !VioraEngineMethods.SamePlaybackItem(left.Item, right.Item, true))).Any())
+            var first = group.First();
+            // All members already have the same season and episode. An
+            // ID-less row must not bridge incompatible provider IDs.
+            if (ConflictingIds(group))
             {
-                ambiguous.UnionWith(entries);
+                _ambiguous.UnionWith(group);
                 chosen.AddRange(group);
             }
             else chosen.Add(first);
         }
         Items = chosen.Concat(all.Where(x => x.ServerId == current.ServerId && x.Number is null or <= 0))
             .OrderBy(x => x.Season == 0 ? int.MaxValue : x.Season).ThenBy(x => x.Number ?? int.MaxValue).ToArray();
-        if (current.Number is not > 0 || current.Season < 0) return;
-        var regular = Items.Where(x => (x.Season == 0) == (current.Season == 0) && x.Number > 0).ToArray();
-        var index = Array.IndexOf(regular, current);
-        if (index < 0) return;
-        if (index > 0 && !ambiguous.Contains(current) && !ambiguous.Contains(regular[index - 1]) && Adjacent(regular[index - 1], current)) Previous = regular[index - 1];
-        if (index + 1 >= regular.Length) return;
-        var next = regular[index + 1];
-        if (Adjacent(current, next) && !ambiguous.Contains(current) && !ambiguous.Contains(next)) Next = next;
-        else AfterGap = next;
+        (Previous, Next, AfterGap) = Neighbours();
     }
 
-    private static bool Adjacent(QueueEpisode a, QueueEpisode b) => a.Season == b.Season
-        ? (long?)a.Number + 1 == b.Number : a.Season > 0 && (long)a.Season + 1 == b.Season && b.Number == 1;
+    private static bool ConflictingIds(IEnumerable<QueueEpisode> group)
+    {
+        string? tmdb = null, imdb = null, tvdb = null;
+        foreach (var row in group)
+            if (Conflict(ref tmdb, row.Item.TmdbId) || Conflict(ref imdb, row.Item.ImdbId) ||
+                Conflict(ref tvdb, row.Item.TvdbId)) return true;
+        return false;
+
+        static bool Conflict(ref string? known, string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return false;
+            return (known ??= value.Trim()) != value.Trim();
+        }
+    }
+
+    private (QueueEpisode? Previous, QueueEpisode? Next, QueueEpisode? Gap) Neighbours()
+    {
+        if (Current.Number is not > 0 || Current.Season < 0) return default;
+        var index = Array.IndexOf(Items, Current);
+        if (index < 0) return default;
+        var previous = index > 0 ? Items[index - 1] : null;
+        if (previous is null || !Adjacent(previous, Current) || _ambiguous.Contains(Current) || _ambiguous.Contains(previous))
+            previous = null;
+        var next = Items.Skip(index + 1).FirstOrDefault(e => (e.Season == 0) == (Current.Season == 0) && e.Number > 0);
+        if (next is null) return (previous, null, null);
+        return Adjacent(Current, next) && !_ambiguous.Contains(Current) && !_ambiguous.Contains(next)
+            ? (previous, next, null) : (previous, null, next);
+    }
+
+    private bool Adjacent(QueueEpisode a, QueueEpisode b) => a.Season == b.Season
+        ? (long?)a.Number + 1 == b.Number : !Incomplete && a.Season > 0 && (long)a.Season + 1 == b.Season && b.Number == 1;
 }
 
-internal sealed record SourceBatch(PlayerSource[] Options, string[] Missed)
+internal sealed record SourceBatch(PlayerSource[] Options, string[] Missed, bool RetryAll = false)
 {
     public static readonly SourceBatch Empty = new([], []);
 }
@@ -96,7 +138,8 @@ internal sealed class SourceSearch
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 AppLog.Write($"operation=playback_sources stage=lookup outcome=failed errorCode={e.GetType().Name}");
-                Current = Current with { Missed = [playback.ServerId] };
+                // The origin title failed before any targets were selected.
+                Current = Current with { Missed = [playback.ServerId], RetryAll = true };
             }
             finally { Finished = true; _next.TrySetResult(); }
         }
@@ -119,7 +162,7 @@ internal sealed class SourceSearch
 internal sealed partial class EngineTrialSession
 {
     private sealed record LibraryReply(string Server, string Scope, ServerAccount Account,
-        QueueEpisode[] Episodes, PlayerSource[] Sources);
+        QueueEpisode[] Episodes, PlayerSource[] Sources, bool Incomplete);
 
     private async Task<ServerItem?> PlaybackTitle(TrialPlayback playback)
     {
@@ -142,6 +185,7 @@ internal sealed partial class EngineTrialSession
             throw new FormException("无法连接这台服务器");
         var owner = ScopeOf(id);
         var here = id == title.ServerId;
+        var name = NameOf(server);
         var copies = indexed.Where(c => c.ServerId == id).ToArray();
         if (copies.Length == 0 && !here)
         {
@@ -150,31 +194,40 @@ internal sealed partial class EngineTrialSession
         }
         var episodes = new List<QueueEpisode>();
         var sources = new List<PlayerSource>();
+        var incomplete = false;
         foreach (var copy in copies)
         {
-            stop.ThrowIfCancellationRequested();
             if (here && copy.Item.Id == title.Item.Id || !VioraEngineMethods.SamePlaybackItem(title.Item, copy.Item, false)) continue;
-            if (title.Item.Kind == ItemKind.Series)
+            // Two editions on one server can fail independently. Retain good
+            // versions even if a later request exhausts the server's deadline.
+            try
             {
+                stop.ThrowIfCancellationRequested();
+                if (title.Item.Kind != ItemKind.Series) { await Add(copy.Item); continue; }
                 var list = await account.Episodes(copy.Item.Id, null).WaitAsync(stop);
                 foreach (var row in list)
                 {
                     if (row.Kind != ItemKind.Episode || row.SeriesId is { Length: > 0 } parent && parent != copy.Item.Id) continue;
                     var episode = row.SeriesId == copy.Item.Id ? row : row with { SeriesId = copy.Item.Id };
-                    if (queue) episodes.Add(new(id, owner, episode));
+                    if (queue) episodes.Add(new(id, owner, episode, name));
                     else if (episode.EpisodeNumber == current.EpisodeNumber &&
                         VioraEngineMethods.SamePlaybackItem(current, episode, true)) await Add(episode);
                 }
             }
-            else await Add(copy.Item);
+            catch (Exception ex) when (ex is EngineException or OperationCanceledException or TimeoutException)
+            {
+                incomplete = true;
+                AppLog.Write($"operation=playback_sources stage=copy serverId={id} outcome=partial errorCode={ex.GetType().Name}");
+                if (stop.IsCancellationRequested) break;
+            }
         }
-        return new(id, owner, account, [.. episodes], [.. sources]);
+        return new(id, owner, account, [.. episodes], [.. sources], incomplete);
 
         async Task Add(MediaItem item)
         {
             var info = await _playbackInfo.Request(account, item.Id).WaitAsync(stop);
             foreach (var source in info.Sources)
-                sources.Add(new PlayerSource(id, NameOf(server), server.Kind, item, source) { Owner = owner });
+                sources.Add(new PlayerSource(id, name, server.Kind, item, source) { Owner = owner });
         }
     }
 
@@ -221,7 +274,11 @@ internal sealed partial class EngineTrialSession
             if (result is null) { missed(id); continue; }
             if (ReferenceEquals(AccountOf(id), result.Account) && ScopeOf(id) == result.Scope &&
                 Record(id) is { } latest && (id == title.ServerId || latest.Aggregate) &&
-                VioraEngineMethods.ParentalServerVisible(latest)) accept(result);
+                VioraEngineMethods.ParentalServerVisible(latest))
+            {
+                accept(result);
+                if (result.Incomplete) missed(id);
+            }
         }
     }
 
@@ -236,7 +293,7 @@ internal sealed partial class EngineTrialSession
             if (reply.Sources.Length == 0) return;
             options.AddRange(reply.Sources);
             update?.Invoke(Snapshot());
-        }, id => { failed.Add(id); update?.Invoke(Snapshot()); }, stop, retry?.Missed);
+        }, id => { failed.Add(id); update?.Invoke(Snapshot()); }, stop, retry?.RetryAll == true ? null : retry?.Missed);
         stop.ThrowIfCancellationRequested();
         options.RemoveAll(o => !SourceAllowed(o, playback.ServerId));
         if (failed.Count > 0) AppLog.Write($"operation=playback_sources outcome=partial received={options.Count} missed={failed.Count}");
@@ -251,17 +308,23 @@ internal sealed partial class EngineTrialSession
         Record(episode.ServerId) is { } r && (episode.ServerId == current || r.Aggregate)
         && VioraEngineMethods.ParentalServerVisible(r) && ScopeOf(r.Id) == episode.Owner;
 
-    public async Task<EpisodeQueue> PlaybackQueue(TrialPlayback playback, CancellationToken stop = default)
+    public async Task<EpisodeQueue> PlaybackQueue(TrialPlayback playback, CancellationToken stop = default, EpisodeQueue? previous = null)
     {
         var here = playback.ServerId;
-        var current = new QueueEpisode(here, ScopeOf(here), playback.Item);
+        stop.ThrowIfCancellationRequested();
+        var current = new QueueEpisode(here, ScopeOf(here), playback.Item, ServerName(here));
+        if (previous?.At(current) is { } continued &&
+            continued.Items.DistinctBy(e => (e.ServerId, e.Owner)).All(e => EpisodeAllowed(e, here)))
+            return continued;
         var others = new List<QueueEpisode>();
+        var incomplete = false;
         var own = Local();
         async Task<MediaItem[]> Local()
         {
             try { return await OwnEpisodes(playback).WaitAsync(SideTimeout, stop); }
             catch (Exception e) when (e is EngineException or TimeoutException)
             {
+                incomplete = true;
                 AppLog.Write($"operation=playback_queue stage=current errorCode={e.GetType().Name}");
                 return [];
             }
@@ -269,19 +332,22 @@ internal sealed partial class EngineTrialSession
         try
         {
             if (!playback.Offline && VisibleServers().Any(s => s.Id != here && s.Aggregate))
-                await ReadPlaybackLibraries(playback, true, x => others.AddRange(x.Episodes), _ => { }, stop);
+                await ReadPlaybackLibraries(playback, true, x => others.AddRange(x.Episodes), _ => incomplete = true, stop);
         }
         catch (Exception e) when (e is EngineException or TimeoutException or FormException)
         {
+            incomplete = true;
             AppLog.Write($"operation=playback_queue stage=series errorCode={e.GetType().Name}");
         }
         var list = await own;
         stop.ThrowIfCancellationRequested();
         if (!EpisodeAllowed(current, here)) throw new FormException("播放账号已变更，请重新打开剧集");
+        if (!list.Any(e => e.Id == current.Item.Id && (string.IsNullOrEmpty(e.SeriesId) || e.SeriesId == current.Item.SeriesId)))
+            incomplete = true;
         var selected = Options;
         var local = list.Where(i => string.IsNullOrEmpty(i.SeriesId) || i.SeriesId == current.Item.SeriesId)
-            .Select(i => new QueueEpisode(here, current.Owner, i));
+            .Select(i => new QueueEpisode(here, current.Owner, i, current.ServerName));
         var pinned = selected.Order == SourceOrder.Server ? selected.PinnedServer : null;
-        return await Task.Run(() => new EpisodeQueue(current, local.Concat(others), pinned), stop);
+        return await Task.Run(() => new EpisodeQueue(current, local.Concat(others), pinned, incomplete), stop);
     }
 }

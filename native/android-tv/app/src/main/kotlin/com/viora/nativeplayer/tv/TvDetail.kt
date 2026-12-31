@@ -364,9 +364,9 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         }
     }
 
-    private fun play(o: PlayerSource, fromStart: Boolean = false) {
+    private fun play(o: PlayerSource, fromStart: Boolean = false, manual: Boolean = chosen == o.version) {
         val at = if (fromStart) 0L else quietly { browser.resumeAcross(options, o) }
-        if (at == null) stage.toast("读取续播位置失败，请重试或选择从头播放") else app.play(o, at, manual = chosen == o.version)
+        if (at == null) stage.toast("读取续播位置失败，请重试或选择从头播放") else app.play(o, at, manual)
     }
 
     // ---- drawing ----
@@ -678,13 +678,21 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             val on = one.number == e
             val data = o?.item?.userData
             val length = o?.item?.runtimeMs ?: 0L
+            fun activate(menu: Boolean) {
+                val manual = target == "S${s}E${one.number}" && chosen != null
+                val selected = if (manual) picked(ordered) else null
+                if (manual && selected == null) return stage.toast("所选版本不可用，请重新选择")
+                val copy = selected?.let { ServerItem(it.serverId, it.item) } ?: o ?: return
+                val start = { if (selected == null) app.cards.play(copy) else play(selected, manual = true) }
+                if (menu) app.cards.menu(copy, start) { returned() } else start()
+            }
             Card(
                 "$s/${one.number}", "${one.number}. ${one.name}",
                 listOfNotNull(if (aired != null) (if (upcoming) "预计播出 " else "") + aired else "播出日期待定".takeIf { o == null || tmdb != null }, one.runtimeMinutes?.takeIf { it > 0 }?.let { "$it 分钟" }).joinToString(" · "),
                 o?.let { app.cards.serverPic(it, Shape.LANDSCAPE.w) } ?: app.cards.tmdbPic(one.stillPath, "w500"),
                 tag = status.ifEmpty { "已选择".takeIf { on } }, tagIcon = Icon.CHECK_CIRCLE.takeIf { on },
                 progress = if (data?.played == true) 1f else if (length > 0 && (data?.positionMs ?: 0) > 0) data!!.positionMs.toFloat() / length else null,
-                chosen = on, onMenu = o?.let { { app.cards.menu(it) { returned() } } }, onPlay = o?.let { { app.cards.play(it) } },
+                chosen = on, onMenu = o?.let { { activate(true) } }, onPlay = o?.let { { activate(false) } },
             ) {
                 val ready = picked(ordered)
                 if (e == one.number && target == "S${s}E$e" && ready != null) play(ready) else { season = s; episode = one.number; showBelow() }
@@ -774,10 +782,11 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             }, linear(FILL, top = 12))
         }, FILL, FILL)
         paint = { focused -> background = Tv.round(if (focused) 0x40FFFFFF else 0x12FFFFFF, 16f, if (on) 2 else 1, if (on) 0xB3FFFFFF.toInt() else 0x1FFFFFFF) }
-        onOpen = { if (on) play(o) else { chosen = o.version; showSources(); showButtons() } }
-        onPlay = { play(o) }
+        onOpen = { if (on) play(o, manual = true) else { chosen = o.version; showSources(); showButtons() } }
+        onPlay = { play(o, manual = true) }
         onMenu = {
-            stage.menu(o.serverName, listOf(MenuItem("播放这个版本", Icon.PLAY_ARROW) { play(o) }, MenuItem("从头播放", Icon.REPLAY) { play(o, fromStart = true) }),
+            stage.menu(o.serverName, listOf(MenuItem("播放这个版本", Icon.PLAY_ARROW) { play(o, manual = true) },
+                MenuItem("从头播放", Icon.REPLAY) { play(o, fromStart = true, manual = true) }),
                 "${PlayerRules.resolution(s)} · ${PlayerRules.range(s)}")
         }
     }

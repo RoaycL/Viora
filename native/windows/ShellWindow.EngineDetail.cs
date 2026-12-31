@@ -511,7 +511,7 @@ internal sealed partial class ShellWindow
 
         private bool Loading => _asked.Values.Any(request => request is not null) || !EpisodesKnown || _series && !_nextKnown;
 
-        private async void Play(PlayerSource choice, bool fromStart = false)
+        private async void Play(PlayerSource choice, bool fromStart = false, bool manual = false)
         {
             if (_busy || !_open || _options.FirstOrDefault(s => s.VersionKey == choice.VersionKey) is not { } o) return;
             _busy = true;
@@ -519,7 +519,7 @@ internal sealed partial class ShellWindow
             try
             {
                 var at = fromStart ? 0 : Engine.ResumeAt(_options, o);
-                await _shell.PlayOnEngine(new ServerItem(o.ServerId, o.Item), o.Source.Id, at, ask: false);
+                await _shell.PlayOnEngine(new ServerItem(o.ServerId, o.Item), o.Source.Id, at, ask: false, manual: manual || _chosen == o.VersionKey);
             }
             catch (Exception e) { _shell.SayOnHome("播放失败：" + EngineTrialSession.Describe(e)); }
             finally { _busy = false; }
@@ -806,7 +806,7 @@ internal sealed partial class ShellWindow
             {
                 _chosen = o.VersionKey;
                 ShowSelection();
-            }, o => Play(o), missed, RetryMissing);
+            }, o => Play(o, manual: true), missed, RetryMissing);
 
             string EmptyMessage()
             {

@@ -19,6 +19,26 @@ import androidx.media3.exoplayer.trackselection.TrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelectorResult
 import androidx.media3.exoplayer.upstream.BandwidthMeter
 
+/** Keep side-loaded IDs stable when the same file is reopened on a different line.
+ * Only local files can retain their URLs. Server tracks must come from the new playback request. */
+internal fun reopenSubtitles(
+    previous: List<EngineBrowser.Subtitle>, fresh: List<EngineBrowser.Subtitle>,
+): List<EngineBrowser.Subtitle> {
+    val remaining = fresh.toMutableList()
+    return buildList {
+        for (old in previous) {
+            if (old.url.startsWith("file:", ignoreCase = true)) {
+                add(old)
+                continue
+            }
+            val index = remaining.indexOfFirst { it.streamIndex == old.streamIndex &&
+                it.language == old.language && it.mimeType == old.mimeType && (it.streamIndex != null || it.label == old.label) }
+            if (index >= 0) add(remaining.removeAt(index))
+        }
+        addAll(remaining)
+    }
+}
+
 /** Kinds Media3 draws as plain lines; ASS goes to libass, which has one place, and PGS and the like are pictures. */
 @OptIn(UnstableApi::class)
 internal fun isPlainText(format: Format): Boolean {

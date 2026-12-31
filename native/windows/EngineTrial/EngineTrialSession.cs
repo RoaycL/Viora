@@ -69,6 +69,7 @@ internal sealed class PlaybackSession(string server, ServerAccount account, Medi
     public ServerAccount Account => account;
     public MediaItem Item => item;
     public PlaybackInfo Info => info;
+    public bool ExplicitVersion { get; set; }
     public bool RememberChoice { get; set; } = true;
     public string? LineId { get; init; }
     // A temporary route belongs to this viewing only. Never replace the shell's

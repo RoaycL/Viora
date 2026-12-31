@@ -111,7 +111,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private var route: String? = null
     private var manualVersion: PlayerSource.Version? = null
     private var rollback: Previous? = null
-    private data class Previous(val source: PlayerSource, val at: Long, val route: String?, val manual: Boolean)
+    private data class Previous(
+        val source: PlayerSource, val at: Long, val route: String?, val manual: Boolean, val tracks: TvPlayer.SavedTracks,
+    )
     private var preloaded: EpisodeSlot? = null
     private var prepared: Prepared? = null
     private var found: List<SkipSegment> = emptyList()
@@ -284,7 +286,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     /** Plays [o]: a new title, or another version of the same one ([same]). */
     fun open(o: PlayerSource, atMs: Long?, same: Boolean = false, downloadId: String? = null,
-             resolvedEpisode: EngineBrowser.Playback? = null, lineId: String? = null) {
+             resolvedEpisode: EngineBrowser.Playback? = null, lineId: String? = null, restore: TvPlayer.SavedTracks? = null) {
+        val tracks = restore ?: if (same && source?.sameVersion(o) == true) player?.saveTracks(subtitleChosen) else null
+        val paused = same && (tracks?.paused ?: (player?.paused == true))
         if (!same) manualVersion = o.version.takeIf { source == null && intent.getBooleanExtra(MANUAL, false) }
         route = lineId
         openingAt = now
@@ -322,7 +326,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                 try {
                     val intro = startupIntro(next, marks, session)
                     browser.playbackAccount(next)
-                    run(if (intro == null) next else next.copy(startMs = intro.endMs), intro)
+                    run(if (intro == null) next else next.copy(startMs = intro.endMs), intro, tracks, paused)
                 } finally {
                     if (playback?.restored !== next.restored) next.restored?.close()
                 }
@@ -403,13 +407,17 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         return options.skips.session(item).also { segmentSession = it }
     }
 
-    private fun run(what: EngineBrowser.Playback, intro: SkipSegment? = null) {
+    private fun run(
+        what: EngineBrowser.Playback, intro: SkipSegment? = null, tracks: TvPlayer.SavedTracks? = null,
+        paused: Boolean = tracks?.paused == true,
+    ) {
         segmentSession?.start(what.startMs, intro)
         playback = what
         if (neighboursPending) source?.let(::findNeighbours)
         startAt = what.startMs
         ready = false
         defaultSubtitle = null
+        subtitleChosen = tracks?.manual == true
         val key = source?.takeUnless { what.offline }?.let { PlayCache.key(it.accountScope, what.source) }
         val one = TvPlayer(this, options, key, this)
         player = one
@@ -421,7 +429,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         danmaku.clock = { player?.takeIf { ready }?.positionMs }
         // A slow server may finish opening after Home was pressed.
         checkSleep()
-        one.open(what, what.startMs, paused = backgrounded || sleepTimer.stopped)
+        one.open(what, what.startMs, paused || backgrounded || sleepTimer.stopped, tracks)
         if (danmakuTrack == null && !danmakuLoading && browser.settings.danmaku.enabled) loadDanmaku(announce = false) { browser.danmaku(what) }
         holdDownloads(!what.offline)
     }
@@ -500,7 +508,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         rollback = null
         stage.toast("切换失败，正在恢复原播放")
         manualVersion = previous.source.version.takeIf { previous.manual }
-        open(previous.source, previous.at, same = true, lineId = previous.route)
+        open(previous.source, previous.at, same = true, lineId = previous.route, restore = previous.tracks)
         return true
     }
 
@@ -534,12 +542,13 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             }
         }
         if (decoding && !what.transcoded) {
+            val tracks = player?.saveTracks(subtitleChosen)
             stopPlayer(changingDecoder = true)
             startAt = at
             stage.toast("这个片源放不了，正在改用服务器转码…")
             opening = scope.launch {
                 try {
-                    run(browser.transcoded(what, at))
+                    run(browser.transcoded(what, at), tracks = tracks)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -617,13 +626,14 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             browser.sampleLine(what.serverId, it, now - openingAt)
         }
         ready = true
-        rollback = null
         if (progress == null) {
             val run = try {
                 browser.openPlayback(what)
             } catch (failure: Exception) {
+                if (restorePrevious()) return
                 return fail(EngineBrowser.describe(failure))
             }
+            rollback = null
             progress = run
             flushes = SupervisorJob(browser.work.coroutineContext[Job])
             flushes.invokeOnCompletion { run.close() }
@@ -767,6 +777,9 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         subtitleChosen = true
         player?.select(C.TRACK_TYPE_TEXT, player?.subtitles?.firstOrNull())
         player?.add(subtitle)
+        if (!subtitle.url.startsWith("file:", ignoreCase = true)) {
+            playback = playback?.let { it.copy(subtitles = it.subtitles + subtitle) }
+        }
     }
 
     fun styleSubtitles() {
@@ -790,15 +803,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val what = playback ?: return
         val old = player ?: return
         val at = positionMs
-        val still = old.paused
+        val tracks = old.saveTracks(subtitleChosen)
         touch?.cancel()
         cancelPreview()
         screen.removeAllViews()
         old.release()
-        val chosen = defaultSubtitle
-        run(what.copy(startMs = at))
-        defaultSubtitle = chosen
-        player?.likewise(old, at, still || sleepTimer.stopped)
+        run(what.copy(startMs = at), tracks = tracks)
         stage.toast(if (on) "已改为硬解" else "已改为软解（CPU 占用会变高，4K 片源可能卡顿）")
     }
 
@@ -1017,7 +1027,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             browser.playbackAccount(local)
             val listed = remote?.takeIf { all -> all.any { it.id == o.item.id } }
                 ?: withContext(Dispatchers.IO) { browser.store.downloadedEpisodes(o.serverId, o.accountScope, seriesId) }
-            episodeSlots(o, listed.map { EpisodeRef(o.serverId, o.accountScope, it) })
+            episodeSlots(o, listed.map { EpisodeRef(o.serverId, o.accountScope, it) }, complete = listed === remote)
         }.also { episodes = it }
     }
 
@@ -1215,12 +1225,14 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
                     else browser.playback(other, if (resume) positionMs else 0L)
                 if (source !== o || old !== player) return@launch
                 val at = positionMs
-                rollback = Previous(o, at, route, manualVersion == o.version)
-                manualVersion = other.version
+                val tracks = old.saveTracks(subtitleChosen)
+                rollback = Previous(o, at, route, manualVersion == o.version, tracks)
+                if (line == null) manualVersion = other.version
                 tried.clear()
                 refreshed.clear()
                 attemptedRoutes.clear()
-                open(other, if (resume) at else 0L, same = true, resolvedEpisode = selected, lineId = line)
+                open(other, if (resume) at else 0L, same = true, resolvedEpisode = selected, lineId = line,
+                    restore = tracks.takeIf { other.sameVersion(o) })
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

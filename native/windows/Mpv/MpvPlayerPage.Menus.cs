@@ -805,6 +805,11 @@ internal sealed partial class MpvPlayerPage
     private void OpenEpisodes()
     {
         if (_context is not { } context || !IsEpisode) return;
+        if (_episodes is { IsCompletedSuccessfully: true, Result.Incomplete: true })
+        {
+            _episodes = null;
+            _ = FindNeighbours(context);
+        }
         OpenPanel(new PlayerEpisodesPanel(Episodes(context), context.Picture, episode =>
         {
             ClosePanel();

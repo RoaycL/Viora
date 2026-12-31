@@ -15,6 +15,7 @@ internal static class AggregationTest
         public int ProviderSearchesB;
         public int FailuresC;
         public volatile bool RejectC = true;
+        public volatile bool RejectSeries, MissingSeason, ExtraCopy, SameEpisode;
 
         public async Task Respond(string name, HttpListenerContext context)
         {
@@ -30,6 +31,8 @@ internal static class AggregationTest
                 reply = new { Items = new[] { new { Id = "lib", Name = "Library", CollectionType = "mixed" } }, TotalRecordCount = 1 };
             else if (path.EndsWith("/Items"))
             {
+                // Emby retries /Items/{id} with /Items?Ids= on server failure.
+                if (RejectSeries && request.QueryString["Ids"] == "sA") { context.Response.StatusCode = 503; return; }
                 var term = request.QueryString["SearchTerm"];
                 if (name == "B" && term != null) Interlocked.Increment(ref SearchesB);
                 if (name == "B" && request.QueryString["AnyProviderIdEquals"] == "tmdb.999")
@@ -41,6 +44,8 @@ internal static class AggregationTest
                     new { Id = "f" + name, Type = "Movie", Name = "FailureFixture", ProductionYear = 2001, ProviderIds = new { Tmdb = "382" } },
                     new { Id = "z" + name, Type = "Movie", Name = "Conflict", ProductionYear = 2010, ProviderIds = conflict },
                 ];
+                if (name == "B" && ExtraCopy)
+                    items = [.. items, new { Id = "brokenB", Type = "Movie", Name = "FailureFixture", ProductionYear = 2001, ProviderIds = new { Tmdb = "382" } }];
                 var found = term == null ? items : items.Where(x => JsonSerializer.SerializeToElement(x)
                     .GetProperty("Name").GetString()!.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
                 reply = new { Items = found, TotalRecordCount = found.Length };
@@ -53,18 +58,25 @@ internal static class AggregationTest
                     UserData = new { PlaybackPositionTicks = name == "B" ? 6_000_000_000L : 3_000_000_000L, Played = false,
                         LastPlayedDate = name == "B" ? "2026-01-02T13:00:00Z" : "2026-01-01T13:00:00Z" }
                 };
+            else if (path.EndsWith("/Items/sA"))
+            {
+                if (RejectSeries) { context.Response.StatusCode = 503; return; }
+                reply = new { Id = "sA", Type = "Series", Name = "ExampleSeries", ProductionYear = 2025, ProviderIds = new { Tmdb = "301" } };
+            }
             else if (path == $"/Shows/{show}/Episodes")
             {
-                int[] numbers = name == "A" ? [1, 3] : name == "B" ? [2] : [];
+                if (name == "A" && MissingSeason) { context.Response.StatusCode = 503; return; }
+                int[] numbers = name == "A" ? [1, 3] : name == "B" ? [MissingSeason || SameEpisode ? 1 : 2] : [];
                 reply = new
                 {
                     Items = numbers.Select(n => new { Id = "ep" + name + n, Name = "Episode " + n, Type = "Episode",
-                        IndexNumber = n, ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = show }),
+                        IndexNumber = n, ParentIndexNumber = MissingSeason ? 2 : 1, SeriesName = "ExampleSeries", SeriesId = show }),
                     TotalRecordCount = numbers.Length
                 };
             }
             else if (path.EndsWith("/PlaybackInfo"))
             {
+                if (path.EndsWith("/brokenB/PlaybackInfo")) { context.Response.StatusCode = 503; return; }
                 if (path.EndsWith("/mC/PlaybackInfo"))
                 {
                     WaitingC.TrySetResult();
@@ -133,6 +145,17 @@ internal static class AggregationTest
             var queue = await trial.PlaybackQueue(stream);
             check(queue.Items.Select(e => e.Item.Id).SequenceEqual(["epA1", "epB2", "epA3"]) && queue.Next?.Is(b, "epB2") == true,
                 "player queues B's missing episode before A's third episode");
+            var middle = queue.At(queue.Next!);
+            check(middle?.Previous?.Is(a, ep.Id) == true && middle.Next?.Is(a, "epA3") == true &&
+                queue.At(queue.Next! with { Owner = "changed" }) is null, "queue navigation keeps item and owner on a server handoff");
+            var missingId = queue.Next! with { Item = queue.Next.Item with { TmdbId = null } };
+            QueueEpisode Copy(string name) => missingId with
+            {
+                ServerId = name, Item = missingId.Item with { TmdbId = name },
+            };
+            var conflictQueue = new EpisodeQueue(queue.Current, [missingId, Copy("100"), Copy("101")], b);
+            check(conflictQueue.Next is null && conflictQueue.AfterGap is not null && conflictQueue.Items.Length == 4,
+                "an ID-less preferred episode cannot hide conflict between two explicit IDs");
             trial.SetAggregate(b, false);
             var gap = await trial.PlaybackQueue(stream);
             check(gap.Next == null && gap.AfterGap?.Is(a, "epA3") == true, "an excluded library leaves a gap and cannot trigger an automatic jump");
@@ -141,6 +164,13 @@ internal static class AggregationTest
             check(empty.Options.Length == 0 && empty.Missed.Length == 0, "an absent alternate episode is a successful empty result");
             check(PlayerRules.OncePerTitle(new ServerItem[] { new(a, ep), new(b, ep with { SeriesId = "remake", Year = 2001, Id = "remake1" }) }).Count == 2,
                 "homonymous series stay separate in continue watching");
+
+            fixture.MissingSeason = true;
+            var incomplete = await trial.PlaybackQueue(stream);
+            check(incomplete.Incomplete && incomplete.AfterGap?.Season == 2 && incomplete.Next is null,
+                "a failed first-season request cannot turn the next season into the next episode");
+            fixture.MissingSeason = false;
+            check((await trial.PlaybackQueue(stream)).Next?.Is(b, "epB2") == true, "the missing season is recoverable");
 
             var groups = await trial.SearchEverywhere("Conflict");
             check(groups.Count == 2 && groups.Any(g => g.Copies.Length == 2 && g.Copies.All(x => x.Item.TmdbId == "100")),
@@ -223,6 +253,23 @@ internal static class AggregationTest
             var retry = await trial.DiscoverSources(recovery, retry: partial);
             check(retry.Missed.Length == 0 && retry.Options.Select(o => o.ServerId).ToHashSet().SetEquals([b, c])
                 && Volatile.Read(ref fixture.SearchesB) == before, "retry polls only failed servers and keeps earlier versions");
+
+            fixture.ExtraCopy = true;
+            var mixed = await trial.DiscoverSources(recovery);
+            check(mixed.Missed.SequenceEqual([b]) && mixed.Options.Any(o => o.Item.Id == "fB"),
+                "a broken second copy on B cannot discard its working first version");
+            fixture.ExtraCopy = false;
+            await trial.SetIndexed(a, false);
+            fixture.RejectSeries = true;
+            var lookup = new SourceSearch(trial, stream);
+            await lookup.Completion;
+            check(lookup.Current.RetryAll, "an unavailable parent series requires retrying discovery, not just one server");
+            fixture.RejectSeries = false;
+            fixture.SameEpisode = true;
+            var restored = new SourceSearch(trial, stream, lookup.Current);
+            await restored.Completion;
+            check(!restored.Current.RetryAll && restored.Current.Options.Any(o => o.ServerId == b && o.Item.Id == "epB1"),
+                "retry after a parent metadata failure reaches previously unqueried libraries");
 
             using var store = Store.Open(file);
             var record = store.Server(a)!;
