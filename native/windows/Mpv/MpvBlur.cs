@@ -106,10 +106,12 @@ internal sealed unsafe class MpvBlur : IDisposable
                 int y0 = Math.Clamp((int)Math.Round(a.Y * sy), 0, fboH), y1 = Math.Clamp((int)Math.Round((a.Y + a.Height) * sy), 0, fboH);
                 int w = x1 - x0, h = y1 - y0;
                 if (w < 16 || h < 16) continue;
-                // GL counts rows from the bottom; mpv's unflipped output is upright on screen.
-                int gy = flipY ? y0 : fboH - y1;
+                // ANGLE's surface on the D3D11 back buffer keeps D3D's top-down rows, so mpv's unflipped
+                // output has GL row 0 at the top of the screen (checked on the CI frame read-back).
+                bool topDown = !flipY;
+                int gy = topDown ? y0 : fboH - y1;
                 int radius = Math.Min((int)Math.Round(a.Radius * Math.Min(sx, sy)), Math.Min(w, h) / 2);
-                ok = Blur(i, x0, gy, w, h, radius, flipY);
+                ok = Blur(i, x0, gy, w, h, radius, topDown);
             }
         }
         finally
@@ -122,7 +124,7 @@ internal sealed unsafe class MpvBlur : IDisposable
         return ok;
     }
 
-    private bool Blur(int index, int x, int y, int w, int h, int radius, bool flipY)
+    private bool Blur(int index, int x, int y, int w, int h, int radius, bool topDown)
     {
         if (Prepare(index, w, h) is not { } slot) return false;
         // The sharp copy, only needed to give the corners back.
@@ -172,7 +174,7 @@ internal sealed unsafe class MpvBlur : IDisposable
             int n = (int)Math.Ceiling(radius - Math.Sqrt(Math.Max(0, radius * (double)radius - d * d)));
             if (n <= 0) continue;
             // Screen row i from the top and from the bottom, as GL rows inside the area.
-            foreach (var row in new[] { flipY ? i : h - 1 - i, flipY ? h - 1 - i : i })
+            foreach (var row in new[] { topDown ? i : h - 1 - i, topDown ? h - 1 - i : i })
             {
                 _blit(0, row, n, row + 1, x, y + row, x + n, y + row + 1, ColorBufferBit, Nearest);
                 _blit(w - n, row, w, row + 1, x + w - n, y + row, x + w, y + row + 1, ColorBufferBit, Nearest);
