@@ -15,7 +15,7 @@ internal static class AggregationTest
         public int ProviderSearchesB;
         public int FailuresC;
         public int CalendarRequests, Marked, Schedules;
-        public volatile bool ChangedEpisode, HistoryOnly, DelayEpisode, InvalidSchedule;
+        public volatile bool ChangedEpisode, ChangedParent, MatureEpisode, HistoryOnly, DelayEpisode, InvalidSchedule;
         public volatile bool RejectC = true;
         public volatile bool RejectSeries, MissingSeason, ExtraCopy, SameEpisode;
         public volatile TaskCompletionSource? HoldEpisodesB;
@@ -64,7 +64,8 @@ internal static class AggregationTest
                 reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
             else if (path.EndsWith("/Items/epB2"))
                 reply = new { Id = "epB2", Name = "Episode 2", Type = "Episode", IndexNumber = ChangedEpisode ? 3 : 2,
-                    ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = "sB" };
+                    ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = "sB",
+                    OfficialRating = MatureEpisode ? "TV-MA" : "TV-PG" };
             else if (path.EndsWith("/Items/epA1"))
                 reply = new { Id = "epA1", Name = "Episode 1", Type = "Episode", IndexNumber = 1,
                     ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = "sA" };
@@ -103,10 +104,11 @@ internal static class AggregationTest
                     UserData = new { PlaybackPositionTicks = name == "B" ? 6_000_000_000L : 3_000_000_000L, Played = false,
                         LastPlayedDate = name == "B" ? "2026-01-02T13:00:00Z" : "2026-01-01T13:00:00Z" }
                 };
-            else if (path.EndsWith("/Items/sA"))
+            else if (path.EndsWith("/Items/" + show))
             {
-                if (RejectSeries) { context.Response.StatusCode = 503; return; }
-                reply = new { Id = "sA", Type = "Series", Name = "ExampleSeries", ProductionYear = 2025, ProviderIds = new { Tmdb = "301" } };
+                if (RejectSeries && name == "A") { context.Response.StatusCode = 503; return; }
+                reply = new { Id = show, Type = "Series", Name = "ExampleSeries", ProductionYear = 2025,
+                    ProviderIds = new { Tmdb = ChangedParent ? "999" : "301" } };
             }
             else if (path == $"/Shows/{show}/Episodes")
             {
@@ -205,6 +207,10 @@ internal static class AggregationTest
             check(await trial.MarkCalendar([episode], default) == 0 && fixture.Marked == 0,
                 "calendar refuses to mark a reused episode ID after confirmation");
             fixture.ChangedEpisode = false;
+            fixture.ChangedParent = true;
+            check(await trial.MarkCalendar([episode], default) == 0 && fixture.Marked == 0,
+                "rebuilding the library cannot redirect confirmed marks to a different show with identical item IDs");
+            fixture.ChangedParent = false;
             var stale = episode with { Show = episode.Show with { Owner = "changed" } };
             var failedCopy = rejected.Rows.Single(r => r.Number == 1).Copies.Single();
             var marked = await trial.MarkCalendar([stale, failedCopy, episode], default);
@@ -279,7 +285,8 @@ internal static class AggregationTest
             try
             {
                 var request = new PlaybackRequest(servers.Last().Prefixes.Single() + "video.mp4", []);
-                MediaItem[] selected = [ep, ep with { Id = "epA2", EpisodeNumber = 2 }, ep with { Id = "epA21", SeasonNumber = 2 }];
+                MediaItem[] selected = [ep, ep with { Id = "epA2", EpisodeNumber = 2, OfficialRating = "TV-MA" },
+                    ep with { Id = "epA21", SeasonNumber = 2 }];
                 foreach (var item in selected)
                     await downloads.Add(a, queue.Current.Owner, item, stream.Source with { ItemId = item.Id }, request);
                 await downloads.Add(b, queue.Next!.Owner, otherEpisode, stream.Source with { ItemId = otherEpisode.Id }, request);
@@ -307,6 +314,24 @@ internal static class AggregationTest
                 var refreshed = await trial.PlaybackQueue(Local("epA1"), previous: firstLocal);
                 check(!refreshed.Incomplete && refreshed.AfterGap?.Number == 3,
                     "a local file uses the complete episode list again when the server recovers");
+                downloads.RecordProgress(b, "epB2", queue.Next!.Owner, 30_000, false);
+                var resume = (await trial.TrackingCalendar(false)).Rows.Single(r => r.Number == 2).Copies.Single(c => c.Show.Server == b);
+                check(resume.Item.UserData?.PositionMs == 30_000 && await trial.MarkCalendar([resume], default) == 1 &&
+                    (await trial.TrackingCalendar(false)).Rows.SelectMany(r => r.Copies)
+                        .Single(c => c.Item.Id == "epB2").Item.UserData?.Played == true &&
+                    downloads.Entries().Single(e => e.Item.Id == "epB2").Played,
+                    "marking seen supersedes earlier download progress in both the calendar and the local player");
+                trial.Settings.EnableParental(12, "1234", false);
+                try
+                {
+                    var kids = await trial.TrackingCalendar(true);
+                    var safe = kids.Rows.SelectMany(r => r.Copies).Single(c => c.Item.Id == "epB2");
+                    fixture.MatureEpisode = true;
+                    check(!(await trial.TrackingCalendar(false)).Rows.SelectMany(r => r.Copies).Any(c => c.Item.Id == "epA2") &&
+                        await trial.MarkCalendar([safe], default) == 0 && fixture.Marked == 2,
+                        "a restricted download stays hidden and refreshing an episode's rating prevents a stale mark");
+                }
+                finally { fixture.MatureEpisode = false; trial.Settings.DisableParental("1234"); }
             }
             finally { trial.CloseDownloads(); }
             check((await trial.PlaybackQueue(stream)).Next?.Is(b, "epB2") == true, "the missing season is recoverable");

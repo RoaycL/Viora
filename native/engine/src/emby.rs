@@ -584,7 +584,51 @@ impl EmbyClient {
             query.push(("SeasonId", id.to_owned()));
         }
         query.extend(Self::image_query());
-        Ok(self.item_list(&path, &query).await?.0)
+        // Keep the original unbounded request for servers that return every
+        // episode (including >1000) and omit TotalRecordCount. If a server
+        // caps that response, never publish a partial list as a full season.
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut expected = -1;
+        let mut offset = 0;
+        loop {
+            let page: RawPage<RawItem> = self
+                .call(reqwest::Method::GET, &path, &query, None, true)
+                .await?;
+            let total = page.total_record_count;
+            let count = page.items.as_ref().map_or(-1, |rows| rows.len() as i32);
+            let invalid = |reason: &str| {
+                Error::InvalidResponse(format!(
+                    "{} Episodes offset={offset} count={count} total={total:?} expected={expected} reason={reason}",
+                    self.provider()
+                ))
+            };
+            if page.start_index.is_some_and(|start| start != offset) {
+                return Err(invalid("wrong_offset"));
+            }
+            let rows = page.items.ok_or_else(|| invalid("missing_items"))?;
+            if offset == 0 && total.is_none_or(|n| n == count) {
+                return parse_items(rows);
+            }
+            let total = total.ok_or_else(|| invalid("missing_total"))?;
+            let next = catalog::next_page_sized(200, offset, expected, total, count, PAGE_LIMIT)
+                .map_err(|_| invalid("incomplete_page"))?;
+            for item in parse_items(rows)? {
+                if !seen.insert(item.id.clone()) {
+                    return Err(invalid("duplicate_id"));
+                }
+                out.push(item);
+            }
+            let Some(start) = next else { return Ok(out) };
+            if offset == 0 {
+                query.push(("Limit", PAGE_LIMIT.to_string()));
+            } else {
+                query.pop();
+            }
+            expected = total;
+            offset = start;
+            query.push(("StartIndex", start.to_string()));
+        }
     }
 
     /// The episode to continue a series with, if any.

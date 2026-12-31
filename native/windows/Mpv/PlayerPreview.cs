@@ -23,12 +23,18 @@ internal sealed class PlayerPreview(IPreviews source) : IDisposable
     internal const ulong MaxPixels = 24UL * 1024 * 1024;
 #if DEBUG
     internal ulong Budget { get; set; } = MaxPixels;
+    internal Func<uint, Task>? BeforeDecode { get; set; }
+    internal bool WaitingForPixels(uint sheet) => _waiting.ContainsKey(sheet);
+    internal bool Idle => _reading.Count == 0 && _waiting.Count == 0;
 #else
     private const ulong Budget = MaxPixels;
 #endif
     private sealed record Sheet(SoftwareBitmapSource Image, uint Width, uint Height);
     private readonly Dictionary<uint, Sheet> _ready = [];
     private readonly HashSet<uint> _reading = [];
+    // Keep only the cost of a visible sheet waiting for a stale decode or
+    // another thumb to release pixels. Do not pin the decoder or encoded bytes.
+    private readonly Dictionary<uint, ulong> _waiting = [];
     private readonly Dictionary<PreviewThumb, PreviewCell> _wanted = [];
     private uint? _ahead;
     private bool _gone;
@@ -91,6 +97,7 @@ internal sealed class PlayerPreview(IPreviews source) : IDisposable
         view.Blank();
         if (_wanted.Count == 0) _ahead = null;
         Trim();
+        Pump();
     }
 
     private bool Visible(uint id)
@@ -101,6 +108,8 @@ internal sealed class PlayerPreview(IPreviews source) : IDisposable
 
     private void Trim()
     {
+        foreach (var id in _waiting.Keys) if (!Visible(id)) _waiting.Remove(id);
+        if (_waiting.Count != 0) _ahead = null;
         foreach (var (id, sheet) in _ready)
         {
             if (id == _ahead || Visible(id)) continue;
@@ -123,13 +132,19 @@ internal sealed class PlayerPreview(IPreviews source) : IDisposable
     private void Pump()
     {
         if (_gone || _reading.Count >= 2) return;
+        bool missing = false;
         foreach (var cell in _wanted.Values)
         {
             if (_ready.ContainsKey(cell.Sheet)) continue;
-            if (_reading.Add(cell.Sheet)) _ = Decode(cell.Sheet);
+            missing = true;
+            if (_reading.Contains(cell.Sheet)) continue;
+            if (_waiting.TryGetValue(cell.Sheet, out var cost) && cost + Pixels > Budget) continue;
+            _waiting.Remove(cell.Sheet);
+            _reading.Add(cell.Sheet);
+            _ = Decode(cell.Sheet);
             return;
         }
-        if (_ahead is { } id && !_ready.ContainsKey(id) && _reading.Add(id)) _ = Decode(id);
+        if (!missing && _ahead is { } id && !_ready.ContainsKey(id) && _reading.Add(id)) _ = Decode(id);
     }
 
     private async Task Decode(uint id)
@@ -148,12 +163,19 @@ internal sealed class PlayerPreview(IPreviews source) : IDisposable
             var decoder = await BitmapDecoder.CreateAsync(stream);
             var (width, height) = (decoder.PixelWidth, decoder.PixelHeight);
             var cost = (ulong)width * height;
-            if (!Current() || cost is 0 or > MaxPixels || width > 16384 || height > 16384) return;
+            if (!Current() || cost is 0 or > MaxPixels || cost > Budget || width > 16384 || height > 16384) return;
             if (UnderPressure()) { Clear(); return; }
             if (cost + Pixels > Budget && Visible(id)) { _ahead = null; Trim(); }
-            if (cost + Pixels > Budget) return;
+            if (cost + Pixels > Budget)
+            {
+                if (Visible(id)) _waiting[id] = cost;
+                return;
+            }
             reserved = cost;
             Account((long)cost);
+#if DEBUG
+            if (BeforeDecode is { } wait) await wait(id);
+#endif
             bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
             if (!Current()) return;
             image = new SoftwareBitmapSource();
@@ -181,7 +203,7 @@ internal sealed class PlayerPreview(IPreviews source) : IDisposable
             bitmap?.Dispose();
             Account(-(long)reserved);
             _reading.Remove(id);
-            if (!_ready.ContainsKey(id))
+            if (!_ready.ContainsKey(id) && !_waiting.ContainsKey(id))
             {
                 if (id == _ahead) _ahead = null;
                 // A failure must not turn into a hot retry loop. Retry only on a new gesture.

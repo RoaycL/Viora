@@ -452,6 +452,53 @@ fn offline_episode_list_is_scoped_deduplicated_and_skips_incomplete_files() {
     assert_eq!(found[0].id, "1");
 }
 
+#[tokio::test]
+async fn confirmed_seen_replaces_only_older_offline_stops_for_that_episode() {
+    use viora_engine::models::ReportKind::Stopped;
+    let app = Install::new();
+    let mut row = app.offline("1");
+    row["item"]["k"] = json!(3);
+    row["item"]["si"] = json!("show");
+    app.write(json!([row]));
+    app.import().unwrap();
+    let db = &app.store;
+    let local = || {
+        db.playable_download("s".into(), "1".into(), app.scope.clone(), None)
+            .unwrap()
+    };
+    let entry = local();
+    let run = db
+        .clone()
+        .open_playback(
+            "s".into(),
+            app.scope.clone(),
+            None,
+            entry.source,
+            None,
+            Some(entry.id),
+        )
+        .unwrap();
+    run.record(Stopped, 23_000, false, false).unwrap();
+    let at = local().progress_ms.unwrap();
+    let mark = |scope: &str, start| {
+        db.confirm_episode_played("s".into(), scope.into(), entry.item.clone(), start)
+            .unwrap()
+    };
+    mark("other", at);
+    mark(&app.scope, at - 1);
+    assert_eq!(local().position_ms, 23_000);
+    assert_eq!(db.pending_reports().unwrap().len(), 1);
+    mark(&app.scope, at);
+    assert!(local().played);
+    assert_eq!(local().position_ms, 0);
+    assert!(db.pending_reports().unwrap().is_empty());
+    let episode = db
+        .downloaded_episodes("s".into(), app.scope.clone(), "show".into())
+        .unwrap()
+        .remove(0);
+    assert!(episode.user_data.unwrap().played);
+}
+
 #[test]
 fn conflicting_secondary_ids_and_switched_accounts_cannot_reuse_or_clear_marks() {
     use viora_engine::SegmentMark;

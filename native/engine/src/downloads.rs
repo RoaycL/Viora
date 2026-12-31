@@ -201,7 +201,10 @@ impl Store {
         Ok(rows
             .into_iter()
             .filter(|e| {
-                e.item.kind == ItemKind::Episode && e.playable() && seen.insert(e.item.id.clone())
+                e.item.kind == ItemKind::Episode
+                    && crate::parental::keep(&account, &e.item)
+                    && e.playable()
+                    && seen.insert(e.item.id.clone())
             })
             .map(|mut e| {
                 if let Some(at) = e.progress_ms {
@@ -220,6 +223,53 @@ impl Store {
                 e.item
             })
             .collect())
+    }
+
+    /// Only after a confirmed server mark. Don't let an old offline stop
+    /// undo it on the next read or reconnect, or erase a newer viewing.
+    pub fn confirm_episode_played(
+        &self,
+        server_id: String,
+        account: String,
+        item: MediaItem,
+        started_ms: i64,
+    ) -> Result<(), Error> {
+        if item.kind != ItemKind::Episode
+            || item.id.is_empty()
+            || item.series_id.is_none()
+            || account.is_empty()
+            || server_id.is_empty()
+            || started_ms <= 0
+        {
+            return Err(Error::InvalidArgument(
+                "expected an account and a confirmed episode".into(),
+            ));
+        }
+        let at = started_ms.min(now_ms());
+        let mut db = self.conn();
+        let tx = db.transaction().map_err(storage)?;
+        for entry in Downloads::copies_in(&tx, &server_id, &account, &item.id)? {
+            if entry.state == DownloadState::Done
+                && entry.progress_ms.is_none_or(|t| t <= at)
+                && entry.item.series_id == item.series_id
+                && crate::index::matches_download_item(item.clone(), entry.item)
+            {
+                tx.execute(
+                    "UPDATE downloads SET position_ms=0, played=1, progress_ms=?1 WHERE id=?2",
+                    rusqlite::params![at, entry.id],
+                )
+                .map_err(storage)?;
+            }
+        }
+        tx.execute(
+            "UPDATE play_history SET resume_ms=0, played=1, played_at_ms=?3
+             WHERE account=?1 AND item_id=?2 AND played_at_ms<=?3",
+            rusqlite::params![account, item.id, at],
+        )
+        .map_err(storage)?;
+        tx.execute("DELETE FROM pending_reports WHERE account=?1 AND item_id=?2 AND at_ms<=?3 AND server_id=?4",
+            rusqlite::params![account, item.id, at, server_id]).map_err(storage)?;
+        tx.commit().map_err(storage)
     }
 }
 
@@ -567,7 +617,15 @@ impl Downloads {
         account: &str,
         item: &str,
     ) -> Result<Vec<DownloadEntry>, Error> {
-        let db = store.conn();
+        Self::copies_in(&store.conn(), server, account, item)
+    }
+
+    fn copies_in(
+        db: &rusqlite::Connection,
+        server: &str,
+        account: &str,
+        item: &str,
+    ) -> Result<Vec<DownloadEntry>, Error> {
         let mut stmt = db.prepare(
             "SELECT * FROM downloads WHERE id >= ?1 AND id < ?2 AND server_id = ?3 AND account = ?4
              AND json_extract(item, '$.id') = ?5 ORDER BY added_ms, id",

@@ -477,6 +477,106 @@ async fn seasons_episodes_and_next_up_use_show_endpoints() {
         .all(|s| query(&s.target, "UserId").as_deref() == Some("user1")));
 }
 
+#[tokio::test]
+async fn capped_episode_lists_follow_the_actual_offset_and_keep_the_season_filter() {
+    for kind in [ServerKind::Emby, ServerKind::Jellyfin] {
+        let (base, log) = serve(Box::new(|s| {
+            let offset = query(&s.target, "StartIndex")
+                .map(|n| n.parse::<i32>().unwrap())
+                .unwrap_or(0);
+            let rows = match offset {
+                0 => vec![1, 2],
+                2 => vec![3],
+                3 => vec![4],
+                _ => return (400, "{}".into()),
+            };
+            let items: Vec<_> = rows.into_iter().map(|n| json!({
+                "Id": format!("e{n}"), "Type": "Episode", "SeriesId": "show", "IndexNumber": n
+            })).collect();
+            (
+                200,
+                json!({"Items": items, "StartIndex": offset, "TotalRecordCount": 4}).to_string(),
+            )
+        }));
+        let episodes = signed_in(kind, &base)
+            .episodes("show", Some("s1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            episodes.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["e1", "e2", "e3", "e4"]
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log
+            .iter()
+            .all(|s| query(&s.target, "SeasonId").as_deref() == Some("s1")
+                && query(&s.target, "UserId").as_deref() == Some("user1")));
+        assert!(query(&log[0].target, "Limit").is_none());
+        assert_eq!(query(&log[2].target, "StartIndex").as_deref(), Some("3"));
+    }
+}
+
+#[tokio::test]
+async fn complete_episode_lists_larger_than_a_page_keep_the_original_request() {
+    for kind in [ServerKind::Emby, ServerKind::Jellyfin] {
+        let (base, log) = serve(Box::new(|s| {
+            let rows = (1..=1001)
+                .map(|n| json!({"Id": format!("e{n}"), "Type": "Episode"}))
+                .collect::<Vec<_>>();
+            let mut reply = json!({"Items": rows});
+            if s.target.starts_with("/emby/") {
+                reply["TotalRecordCount"] = json!(1001);
+            }
+            (200, reply.to_string())
+        }));
+        let rows = signed_in(kind, &base).episodes("show", None).await.unwrap();
+        assert_eq!(rows.len(), 1001);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(query(&log[0].target, "StartIndex").is_none());
+        assert!(query(&log[0].target, "Limit").is_none());
+    }
+}
+
+#[tokio::test]
+async fn incomplete_episode_pages_cannot_replace_a_calendar_snapshot() {
+    for kind in [ServerKind::Emby, ServerKind::Jellyfin] {
+        for bad in [
+            json!({"Items": [], "TotalRecordCount": 2}),
+            json!({"Items": [{"Id": "a"}], "TotalRecordCount": 2}),
+            json!({"Items": [{"Id": "b"}], "StartIndex": 0, "TotalRecordCount": 2}),
+            json!({"Items": [{"Id": "b"}], "TotalRecordCount": 3}),
+            json!({"Items": [{"Id": "b"}]}),
+        ] {
+            let (base, log) = serve(Box::new(move |s| {
+                if query(&s.target, "StartIndex").is_none() {
+                    (
+                        200,
+                        json!({"Items": [{"Id": "a"}], "TotalRecordCount": 2}).to_string(),
+                    )
+                } else {
+                    (200, bad.to_string())
+                }
+            }));
+            let error = signed_in(kind, &base)
+                .episodes("show", None)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidResponse(_)), "{error}");
+            assert_eq!(log.lock().unwrap().len(), 2);
+        }
+        let (base, log) = serve(Box::new(|_| {
+            (200, json!({"Items":[],"TotalRecordCount":2}).to_string())
+        }));
+        assert!(matches!(
+            signed_in(kind, &base).episodes("show", None).await,
+            Err(Error::InvalidResponse(_))
+        ));
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+}
+
 fn playback_body() -> String {
     json!({
         "PlaySessionId": "ps1",

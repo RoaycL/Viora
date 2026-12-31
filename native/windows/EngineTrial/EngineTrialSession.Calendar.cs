@@ -108,6 +108,11 @@ internal sealed partial class EngineTrialSession
         ItemKind.Series => i.Id, ItemKind.Episode => i.SeriesId, _ => null,
     };
 
+    private static bool CalendarParentMatches(TrackedSeries show, MediaItem parent, ParentalConfig config) =>
+        parent.Kind == ItemKind.Series && parent.Id == show.Id &&
+        (!config.Enabled || VioraEngineMethods.ParentalAllowsItem(config, parent, null)) &&
+        (show.Parent is { } previous ? VioraEngineMethods.SameTitle(previous, parent) : show.Name == parent.Name);
+
     // Local first. The collection pages own the favorites/history snapshots.
     // An explicit refresh replaces complete episode lists, preserving failed peers.
     public Task<CalendarResult> TrackingCalendar(bool refresh, CancellationToken token = default) => Task.Run(async () =>
@@ -135,7 +140,8 @@ internal sealed partial class EngineTrialSession
         Current();
         var indexes = BoundVisibleIndexes();
         var all = new List<TrackedSeries>();
-        using var tmdb = Settings.Parental().Enabled ? null : Tmdb();
+        var config = Settings.Parental();
+        using var tmdb = config.Enabled ? null : Tmdb();
         var records = VisibleServers();
         var sources = new Dictionary<string, (string Owner, string Scope, List<MediaItem> Items)>();
         foreach (var record in records)
@@ -200,8 +206,8 @@ internal sealed partial class EngineTrialSession
                     try
                     {
                         var account = AccountOf(id) ?? throw new FormException("服务器未登录");
-                        var parent = s.Parent ?? await account.Item(s.Id).WaitAsync(SideTimeout, stop);
-                        if (parent.Kind != ItemKind.Series || parent.Id != s.Id) throw new FormException("剧集信息已变化");
+                        var parent = await account.Item(s.Id).WaitAsync(SideTimeout, stop);
+                        if (!CalendarParentMatches(s, parent, config)) throw new FormException("剧集信息已变化");
                         var items = await account.Episodes(s.Id, null).WaitAsync(SideTimeout, stop);
                         if (!ReferenceEquals(account, AccountOf(id))) throw new FormException("剧集账号已变化");
                         if (items.Any(item => item.Kind != ItemKind.Episode || (!string.IsNullOrEmpty(item.SeriesId) && item.SeriesId != s.Id)))
@@ -257,22 +263,32 @@ internal sealed partial class EngineTrialSession
     // The caller confirms exactly this list. Never rediscover copies after confirmation.
     public Task<int> MarkCalendar(CalendarCopy[] confirmed, CancellationToken stop) => Task.Run(async () =>
     {
-        var done = new List<CalendarCopy>();
+        var done = new List<(CalendarCopy Copy, long At)>();
+        var parents = new Dictionary<(ServerAccount Account, string Series), MediaItem>();
         foreach (var c in confirmed)
         {
             if (stop.IsCancellationRequested) break;
             var server = c.Show.Server;
             try
             {
-                if (FeedOwner(server) != c.Show.Owner || await CardAccount(server) is not { } account ||
-                    FeedOwner(server) != c.Show.Owner) continue;
+                if (FeedIdentity(Record(server)) is not { } identity || identity.Owner != c.Show.Owner ||
+                    await CardAccount(server) is not { } account || FeedOwner(server) != c.Show.Owner) continue;
+                var config = Settings.Parental();
+                var key = (account, c.Show.Id);
+                if (!parents.TryGetValue(key, out var parent))
+                    parents[key] = parent = await account.Item(c.Show.Id).WaitAsync(SideTimeout, stop);
+                if (!CalendarParentMatches(c.Show, parent, config)) continue;
                 var current = await account.Item(c.Item.Id).WaitAsync(SideTimeout, stop);
                 if (!ReferenceEquals(account, AccountOf(server)) || FeedOwner(server) != c.Show.Owner ||
+                    config.Enabled && !VioraEngineMethods.ParentalAllowsItem(config, current, parent.OfficialRating) ||
                     current.Id != c.Item.Id || current.SeriesId != c.Show.Id || current.SeasonNumber != c.Item.SeasonNumber ||
                     current.EpisodeNumber != c.Item.EpisodeNumber || !VioraEngineMethods.SamePlaybackItem(current, c.Item, true)) continue;
                 stop.ThrowIfCancellationRequested();
+                var at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 if (current.UserData?.Played != true) await account.SetPlayed(current.Id, true);
-                if (FeedOwner(server) == c.Show.Owner) done.Add(c);
+                if (FeedOwner(server) != c.Show.Owner) continue;
+                _store.ConfirmEpisodePlayed(server, identity.Scope, current, at);
+                done.Add((c, at));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
             catch (Exception e) when (e is EngineException or TimeoutException or FormException or InvalidOperationException)
@@ -281,10 +297,10 @@ internal sealed partial class EngineTrialSession
             }
         }
         // One read/modify/write per snapshot, including partial success on cancellation.
-        foreach (var group in done.GroupBy(c => (c.Show.Server, c.Show.Owner)))
+        foreach (var group in done.GroupBy(c => (c.Copy.Show.Server, c.Copy.Show.Owner)))
         {
             var (server, owner) = group.Key;
-            var keys = group.Select(c => (c.Show.Id, c.Item.Id, c.Item.SeasonNumber, c.Item.EpisodeNumber)).ToHashSet();
+            var keys = group.ToLookup(c => (c.Copy.Show.Id, c.Copy.Item.Id, c.Copy.Item.SeasonNumber, c.Copy.Item.EpisodeNumber));
             foreach (var kind in new[] { FeedKind.Calendar, FeedKind.History, FeedKind.Favorites })
             {
                 var request = BeginFeed(server, kind, Interlocked.Increment(ref _feedTurn));
@@ -295,10 +311,12 @@ internal sealed partial class EngineTrialSession
                     for (var i = 0; i < before.Items.Length; i++)
                     {
                         var item = before.Items[i];
-                        if (item.Kind != ItemKind.Episode || item.SeriesId is null ||
-                            !keys.Contains((item.SeriesId, item.Id, item.SeasonNumber, item.EpisodeNumber))) continue;
+                        if (item.Kind != ItemKind.Episode || item.SeriesId is null) continue;
+                        var at = keys[(item.SeriesId, item.Id, item.SeasonNumber, item.EpisodeNumber)]
+                            .LastOrDefault(c => VioraEngineMethods.MatchesDownloadItem(item, c.Copy.Item)).At;
+                        if (at == 0 || item.UserData?.LastPlayedMs > at) continue;
                         var data = item.UserData ?? new UserData(0, false, false);
-                        before.Items[i] = item with { UserData = data with { Played = true, PositionMs = 0 } };
+                        before.Items[i] = item with { UserData = data with { Played = true, PositionMs = 0, LastPlayedMs = at } };
                         changed = true;
                     }
                     return changed ? before : null;

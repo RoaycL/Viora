@@ -209,25 +209,62 @@ internal sealed partial class ShellWindow
                     if (i % 64 == 0) await Task.Delay(15);
                     if (source.Pixels > Mpv.PlayerPreview.MaxPixels) throw new InvalidOperationException("Seek surface budget exceeded");
                 }
-                await Wait(() => thumb.Visibility == Visibility.Visible && fixture.Busy == 0);
+                await Wait(() => thumb.Visibility == Visibility.Visible && source.Idle);
                 Sample($"round={round + 1}");
             }
             if (fixture.Peak > 2 || fixture.Reads >= 1000) throw new InvalidOperationException("Excessive requests during rapid drag");
             thumb.Show(300);
-            await Wait(() => fixture.Last == 31 && source.Pixels == single * 2 && thumb.Visibility == Visibility.Visible);
+            await Wait(() => source.Idle && fixture.Last == 31 && source.Pixels == single * 2 && thumb.Visibility == Visibility.Visible);
             thumb.Show(280);
-            await Wait(() => fixture.Last == 27 && source.Pixels == single * 2 && thumb.Visibility == Visibility.Visible);
+            await Wait(() => source.Idle && fixture.Last == 27 && source.Pixels == single * 2 && thumb.Visibility == Visibility.Visible);
             // Force contention with a current frame and cancel while the neighbour is still loading.
             source.Budget = single;
             thumb.Show(500);
-            await Wait(() => fixture.Last == 51 && fixture.Busy == 0 && thumb.Visibility == Visibility.Visible);
+            await Wait(() => source.Idle && fixture.Last == 51 && thumb.Visibility == Visibility.Visible);
             if (source.Pixels > single) throw new InvalidOperationException("Neighbour displaced current frame");
             thumb.Show(640);
             var start = Environment.TickCount64;
             source.Clear();
-            await Wait(() => fixture.Busy == 0 && source.Pixels == 0);
+            await Wait(() => source.Idle && source.Pixels == 0);
             if (thumb.Visibility == Visibility.Visible) throw new InvalidOperationException("Stale seek image appeared after release");
             Sample($"releasedMs={Environment.TickCount64 - start}");
+
+            // Hold A after it has reserved the entire budget. The pointer stops
+            // on B before A finishes, so there will be no new Show to retry B.
+            var decode = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            source.BeforeDecode = id => id == 72 ? decode.Task : Task.CompletedTask;
+            int reads;
+            try
+            {
+                thumb.Show(720);
+                await Wait(() => source.Pixels == single);
+                thumb.Show(730);
+                await Wait(() => source.WaitingForPixels(73));
+                reads = fixture.Reads;
+                for (var i = 0; i < 100; i++) thumb.Show(730);
+                await Task.Delay(100);
+                if (fixture.Reads != reads || source.Pixels != single || thumb.Visibility == Visibility.Visible)
+                    throw new InvalidOperationException("Blocked target exceeded the budget or retried before release");
+            }
+            finally { source.BeforeDecode = null; decode.TrySetResult(); }
+            await Wait(() => source.Idle && fixture.Last == 73 && thumb.Visibility == Visibility.Visible);
+            if (fixture.Reads != reads + 1 || source.Pixels != single)
+                throw new InvalidOperationException("A stale decode must wake the latest target exactly once");
+
+            // A visible keyboard thumb may also be waiting on the pointer's sheet.
+            keys.Show(740);
+            await Wait(() => source.WaitingForPixels(74));
+            thumb.Hide();
+            await Wait(() => source.Idle && keys.Visibility == Visibility.Visible && source.Pixels == single);
+            keys.Hide();
+            if (source.Pixels != 0) throw new InvalidOperationException("Deferred sheet retained after last owner hid");
+            source.Budget = single - 1;
+            reads = fixture.Reads;
+            thumb.Show(750);
+            await Wait(() => source.Idle);
+            if (fixture.Reads != reads + 1 || source.Pixels != 0 || thumb.Visibility == Visibility.Visible)
+                throw new InvalidOperationException("A permanently oversized sheet must stop after one read");
+            Sample("contention released");
         }
         finally
         {
