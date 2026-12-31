@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::emby::EmbyClient;
 use crate::fnos::FnosClient;
+use crate::index::PageSink;
 use crate::library::{LibraryPage, LibrarySort};
 use crate::log::{self, Level};
 use crate::models::{
@@ -279,19 +280,35 @@ impl Client {
         traced(self.name(), "library_items", result)
     }
 
-    /// Index sync: items saved since `since_ms` across the account, or None
-    /// when the provider can't filter by date (then sync reads every library).
-    pub(crate) async fn changed_since(
+    /// Index sync: one library, page by page into `sink`.
+    pub(crate) async fn stream_library(
+        &self,
+        library: &MediaLibrary,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
+        let result = match self {
+            Client::Emby(c) => c.stream_library(&library.id, sink).await,
+            Client::Plex(c) => c.stream_section(library, sink).await,
+            Client::Fnos(c) => c.stream_library(&library.id, sink).await,
+        };
+        traced(self.name(), "library_items", result)
+    }
+
+    /// Index sync: items saved since `since_ms` across the account into
+    /// `sink`. False when the provider can't filter by date (then sync reads
+    /// every library).
+    pub(crate) async fn stream_changed_since(
         &self,
         since_ms: i64,
-    ) -> Result<Option<Vec<MediaItem>>, Error> {
+        sink: &mut PageSink<'_>,
+    ) -> Result<bool, Error> {
         match self {
             Client::Emby(c) => traced(
                 c.provider(),
                 "changed_since",
-                c.changed_since(since_ms).await.map(Some),
+                c.stream_changed_since(since_ms, sink).await.map(|()| true),
             ),
-            Client::Plex(_) | Client::Fnos(_) => Ok(None),
+            Client::Plex(_) | Client::Fnos(_) => Ok(false),
         }
     }
 }

@@ -1431,9 +1431,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         EngineException.InvalidResponse e when e.Message.Contains("reason=body_too_large", StringComparison.Ordinal) && e.Message.Contains("danmaku", StringComparison.OrdinalIgnoreCase) =>
             "弹幕源返回的数据超过 64 MiB，请换一个弹幕源或减少服务端合并的平台",
         EngineException.InvalidResponse e when e.Message.Contains("reason=catalog_too_large", StringComparison.Ordinal) =>
-            "媒体库数据量或单条标题过大，已停止读取并保留原索引。请检查异常条目或关闭此服务器的本地索引",
-        EngineException.Storage e when e.Message.Contains("reason=wal_limit", StringComparison.Ordinal) =>
-            "索引写入量过大，已回滚并保留原索引。请检查磁盘空间及媒体库数据，暂勿反复同步",
+            "媒体库数据量过大或有异常条目，已停止读取。请检查服务器上的异常条目",
         EngineException.InvalidResponse e when e.Message.Contains("stage=page", StringComparison.Ordinal) =>
             e.Message switch
             {

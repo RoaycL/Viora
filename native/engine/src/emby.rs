@@ -14,6 +14,7 @@ use sha1::{Digest, Sha1};
 use url::Url;
 use viora_core::catalog;
 
+use crate::index::{Collected, PageSink};
 use crate::models::{
     Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
     PlaybackRequest, PublicInfo, ReportKind, ServerKind, Session, StreamKind, UserData, VideoRange,
@@ -1057,34 +1058,74 @@ impl EmbyClient {
     pub(crate) const MAX_GROWTH: i32 = 1000;
 
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
-        self.catalog(vec![("ParentId", library_id.to_owned())])
+        let mut out = Collected::default();
+        self.stream_library(library_id, &mut |page| out.push(page))
+            .await?;
+        Ok(out.items)
+    }
+
+    /// The index sync: one library, page by page.
+    pub(crate) async fn stream_library(
+        &self,
+        library_id: &str,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
+        self.catalog(vec![("ParentId", library_id.to_owned())], sink)
             .await
     }
 
     /// Films and series saved since `since_ms`, across the account.
     pub async fn changed_since(&self, since_ms: i64) -> Result<Vec<MediaItem>, Error> {
-        self.catalog(vec![(
-            "MinDateLastSaved",
-            crate::time::format_iso_ms(since_ms),
-        )])
+        let mut out = Collected::default();
+        self.stream_changed_since(since_ms, &mut |page| out.push(page))
+            .await?;
+        Ok(out.items)
+    }
+
+    pub(crate) async fn stream_changed_since(
+        &self,
+        since_ms: i64,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
+        self.catalog(
+            vec![("MinDateLastSaved", crate::time::format_iso_ms(since_ms))],
+            sink,
+        )
         .await
     }
 
-    async fn catalog(&self, mut query: Vec<(&str, String)>) -> Result<Vec<MediaItem>, Error> {
+    async fn catalog(
+        &self,
+        mut query: Vec<(&str, String)>,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
         query.extend([
             ("SortBy", "DateCreated,SortName".into()),
             ("SortOrder", "Descending".into()),
         ]);
-        self.all_items(query, PAGE_LIMIT).await
+        self.stream_items(query, PAGE_LIMIT, sink).await
+    }
+
+    async fn all_items(
+        &self,
+        query: Vec<(&str, String)>,
+        limit: i32,
+    ) -> Result<Vec<MediaItem>, Error> {
+        let mut out = Collected::default();
+        self.stream_items(query, limit, &mut |page| out.push(page))
+            .await?;
+        Ok(out.items)
     }
 
     /// The index and favorites both replace complete snapshots. A short page is
     /// fine, a shifted, truncated or overfull result must never be published.
-    async fn all_items(
+    /// Each page reaches `sink` only after it passed every check.
+    async fn stream_items(
         &self,
         mut query: Vec<(&str, String)>,
         limit: i32,
-    ) -> Result<Vec<MediaItem>, Error> {
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
         let path = format!("/Users/{}/Items", encode(self.user_id()?));
         query.extend([
             ("Recursive", "true".into()),
@@ -1094,8 +1135,7 @@ impl EmbyClient {
             ("Fields", self.fields()),
         ]);
         query.extend(Self::image_query());
-        let mut items = Vec::new();
-        let mut bytes = 0;
+        let mut delivered = 0usize;
         let mut seen = HashSet::new();
         let favorites = query
             .iter()
@@ -1177,6 +1217,7 @@ impl EmbyClient {
                 None => return Err(invalid("missing_total")),
             };
             let repeated_before = repeated;
+            let mut fresh = Vec::with_capacity(rows.len());
             for row in rows {
                 match row.kind.as_deref() {
                     Some("Movie" | "Series") => {}
@@ -1190,8 +1231,8 @@ impl EmbyClient {
                     repeated += 1;
                     continue;
                 }
-                item.charge_catalog(&mut bytes)?;
-                items.push(item);
+                item.check_bounds()?;
+                fresh.push(item);
             }
             if expected >= 0 {
                 grown_by += total.unwrap_or(expected).saturating_sub(expected).max(0);
@@ -1210,6 +1251,10 @@ impl EmbyClient {
             if !incremental && i64::from(repeated) > i64::from(grown_by) {
                 return Err(invalid("duplicate_id"));
             }
+            delivered += fresh.len();
+            if !fresh.is_empty() {
+                sink(fresh)?;
+            }
             let Some(start) = next else {
                 if repeated > 0 || grown_by > 0 {
                     crate::log::emit(
@@ -1217,11 +1262,11 @@ impl EmbyClient {
                         &format!(
                             "{} Items stage=done rows={} repeated={repeated} grownBy={grown_by}",
                             self.provider(),
-                            items.len()
+                            delivered
                         ),
                     );
                 }
-                return Ok(items);
+                return Ok(());
             };
             expected = total.unwrap_or(expected);
             offset = start;

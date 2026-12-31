@@ -11,6 +11,7 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use url::Url;
 
+use crate::index::{Collected, PageSink};
 use crate::log::{self, Level};
 use crate::models::{
     Header, ItemKind, MediaItem, MediaLibrary, MediaSource, MediaStream, PlaybackInfo,
@@ -418,10 +419,20 @@ impl PlexClient {
         &self,
         library: &MediaLibrary,
     ) -> Result<Vec<MediaItem>, Error> {
+        let mut out = Collected::default();
+        self.stream_section(library, &mut |page| out.push(page))
+            .await?;
+        Ok(out.items)
+    }
+
+    /// The index sync: one section, page by page.
+    pub(crate) async fn stream_section(
+        &self,
+        library: &MediaLibrary,
+        sink: &mut PageSink<'_>,
+    ) -> Result<(), Error> {
         let path = format!("/library/sections/{}/all", encode(&library.id));
         let kind = Self::section_kind(library)?;
-        let mut staged = Vec::new();
-        let mut bytes = 0;
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total) = (0, -1);
         loop {
@@ -447,6 +458,7 @@ impl PlexClient {
             let count = i32::try_from(rows.len()).map_err(|_| fail("page_too_large"))?;
             let next = viora_core::catalog::next_page(200, offset, expected_total, total, count)
                 .map_err(|_| fail("inconsistent_page"))?;
+            let mut staged = Vec::with_capacity(rows.len());
             for row in rows {
                 let item = parse_item(row).ok_or_else(|| fail("missing_key"))?;
                 if !matches!(item.kind, ItemKind::Movie | ItemKind::Series) {
@@ -455,13 +467,16 @@ impl PlexClient {
                 if !seen.insert(item.id.clone()) {
                     return Err(fail("duplicate_key"));
                 }
-                item.charge_catalog(&mut bytes)?;
+                item.check_bounds()?;
                 staged.push(item);
+            }
+            if !staged.is_empty() {
+                sink(staged)?;
             }
             expected_total = total;
             match next {
                 Some(n) => offset = n,
-                None => return Ok(staged),
+                None => return Ok(()),
             }
         }
     }

@@ -160,7 +160,8 @@ fn held_reader_defers_wal_trim_without_losing_a_committed_index() {
     assert!(std::fs::metadata(&wal).unwrap().len() > 8 * 1024 * 1024);
     reader.execute_batch("ROLLBACK").unwrap();
     assert!(replace_for_test(&store, "s", "a", &rows));
-    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    // Trimmed after the page; only the closing timestamp update remains.
+    assert!(std::fs::metadata(&wal).unwrap().len() < 64 * 1024);
     drop(reader);
     drop(store);
     let store = Store::open(path.to_string_lossy().into()).unwrap();
