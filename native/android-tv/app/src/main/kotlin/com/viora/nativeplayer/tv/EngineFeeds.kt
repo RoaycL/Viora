@@ -607,6 +607,22 @@ internal suspend fun EngineBrowser.fallbackSource(
     try { ready.await() } finally { lookup.cancel() }
 }
 
+/**
+ * This server's own episodes only, as the stable app used them: enough to know the next
+ * episode in the same season without waiting for every other library. Never complete, so
+ * it cannot bridge seasons on its own.
+ */
+internal suspend fun EngineBrowser.ownEpisodeSlots(o: PlayerSource): List<EpisodeSlot> = withContext(Dispatchers.IO) {
+    val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+    val account = on(o.serverId)
+    requireOwner(o.serverId, o.accountScope, account)
+    val refs = account.episodes(seriesId, null).also { requireOwner(o.serverId, o.accountScope, account) }.mapNotNull {
+        if (it.kind != ItemKind.EPISODE || !it.seriesId.isNullOrBlank() && it.seriesId != seriesId) null
+        else EpisodeRef(o.serverId, o.accountScope, it.copy(seriesId = seriesId))
+    }
+    episodeSlots(o, refs, complete = false)
+}
+
 /** Include the current server even when the parent metadata is unavailable or aggregation is off. */
 internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSlot> = withContext(Dispatchers.IO) {
     val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
