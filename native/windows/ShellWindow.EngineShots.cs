@@ -321,6 +321,30 @@ internal sealed partial class ShellWindow
         if (player.Editing) throw new InvalidOperationException("Cannot leave shortcut settings by keyboard");
     }
 
+    private sealed partial class CalendarPage
+    {
+        // An empty demo account must still exercise the cards and confirmation UI.
+        // The two sources are local fixtures and the dialog is always dismissed.
+        internal void ShotEpisodes()
+        {
+            var today = DateOnly.FromDateTime(DateTime.Today);
+            TrackedSeries Show(string id, string label) => new(id, label, "fixture", "show", "日历测试剧", null, [], true);
+            var a = Show("fixture-A", "媒体库 A");
+            var b = Show("fixture-B", "媒体库 B");
+            var rows = Enumerable.Range(1, 4).Select(i =>
+            {
+                var item = new MediaItem($"episode-{i}", $"第 {i} 集", null, ItemKind.Episode, null, [], null,
+                    null, null, null, null, null, null, null, null, null, null, a.Id, a.Name, null, 1, i, null);
+                CalendarCopy first = new(a, item, today);
+                CalendarCopy[] copies = i == 1 ? [first, new(b, item, today)] : [first];
+                return new CalendarEpisode(a, 1, i, item.Name, today.AddDays(i - 4), copies, true, false);
+            }).ToArray();
+            _calendar = new(rows, 1, 0);
+            _note.Text = "1 部剧集 · 模拟数据";
+            Draw();
+        }
+    }
+
     private void StartEngineShots()
     {
         if (Environment.GetEnvironmentVariable("VIORA_SHOTS_DIR") is not { Length: > 0 } dir) return;
@@ -872,14 +896,18 @@ internal sealed partial class ShellWindow
                 if (ActionButton("本周入库") is null || ActionButton("批量已看") is null ||
                     ActionButton("更新剧集")?.IsEnabled != true) throw new InvalidOperationException("Calendar did not load local records");
                 if (collection is FavoritesPage)
+                {
                     Invoke(ActionButton("全部待看") ?? throw new InvalidOperationException("Missing pending episodes filter"));
+                    calendar.ShotEpisodes();
+                    if (ActionButton("批量已看")?.IsEnabled != true) throw new InvalidOperationException("No pending calendar marks");
+                }
                 await Shot(name, 1);
                 if (collection is FavoritesPage && ActionButton("批量已看") is { IsEnabled: true } mark)
                 {
                     Invoke(mark);
                     for (var i = 0; i < 40 && !calendar.HasDialog; i++) await Task.Delay(50);
                     if (!calendar.HasDialog) throw new InvalidOperationException("Calendar batch has no confirmation");
-                    await Shot("7c-calendar-confirm", 1);
+                    await Shot("7c-calendar-confirm", 1, includePopup: true);
                     calendar.Dismiss();
                 }
                 NavigateBack(false);

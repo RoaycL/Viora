@@ -318,6 +318,14 @@ internal sealed class PlayerMenu : Grid
         if (item.Items is { } items)
         {
             var row = level.Rows[index];
+            // A keyboard shortcut may activate a freshly rebuilt row before layout.
+            // A zero-sized row transforms to the window origin, not the menu.
+            if (row.ActualWidth == 0 || row.ActualHeight == 0)
+            {
+                UpdateLayout();
+                if (_levels.Count == 0 || !ReferenceEquals(_levels[^1], level) ||
+                    row.ActualWidth == 0 || row.ActualHeight == 0 || !level.Rows.Contains(row)) return;
+            }
             var at = row.TransformToVisual(this).TransformBounds(new Rect(0, 0, row.ActualWidth, row.ActualHeight));
             // Right of the row, or left of the whole menu when that doesn't fit.
             Push(item.Title ?? item.Label, items,

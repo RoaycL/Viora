@@ -2380,6 +2380,7 @@ internal sealed partial class MpvPlayerPage : Grid
         {
             // 「更多」 then a tap on each named row in turn, through the same path as the pointer.
             OpenMoreMenu(RectOf(_moreButton.View), keyboard: false);
+            if (_adjuster is not null) throw new InvalidOperationException("Adjuster still covers playback settings");
             foreach (var label in what.Split('>')[1..])
                 if (!_menu.ShotPick(label)) throw new InvalidOperationException($"更多 menu has no row 「{label}」");
             return;

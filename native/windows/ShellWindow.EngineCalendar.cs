@@ -12,7 +12,7 @@ namespace Viora.WinUI;
 
 internal sealed partial class ShellWindow
 {
-    private sealed class CalendarPage(ShellWindow shell) : EngineListPage
+    private sealed partial class CalendarPage(ShellWindow shell) : EngineListPage
     {
         private readonly CancellationTokenSource _stop = new();
         private DateOnly _week = CalendarEpisode.Monday(DateOnly.FromDateTime(DateTime.Today));
@@ -101,7 +101,10 @@ internal sealed partial class ShellWindow
             {
                 _wall = null;
                 RemoveRow("wall", _body);
-                _body.Children.Add(Hint(PlayerIcons.History, "暂无符合条件的剧集", "可切换到全部待看，或点击更新剧集补充本机没有的记录", 72));
+                var hint = _view == CalendarFilter.Pending
+                    ? "点击「更新剧集」查看最近入库的分集"
+                    : "可切换到「全部待看」，或点击「更新剧集」补充本机没有的记录";
+                _body.Children.Add(Hint(PlayerIcons.History, "暂无符合条件的剧集", hint, 72));
                 return;
             }
             _wall ??= NewWall(_body, "wall", MediaCardShape.Landscape);

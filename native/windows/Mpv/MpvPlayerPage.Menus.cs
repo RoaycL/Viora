@@ -18,12 +18,20 @@ internal sealed partial class MpvPlayerPage
     private static PlayerMenuItem Sub(string name, string icon, string value, string title, Func<IReadOnlyList<PlayerMenuItem>> items) =>
         PlayerMenuItem.Sub(name, icon, title, items) with { Value = value };
 
-    private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
+    // Keyboard shortcuts can open a menu while a slider still owns the overlay.
+    private bool PrepareMenu()
     {
-        if (_closed || _mini || !IsLoaded) return;
+        if (_closed || _mini || !IsLoaded) return false;
         CancelGestures();
+        _adjuster?.Finish();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
+        return true;
+    }
+
+    private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
+    {
+        if (!PrepareMenu()) return;
         _menuKeyboard = keyboard;
         // Leave space for the current HDR brightness, track label and submenu arrow.
         _menu.Open(title, items, at, keyboard, width: 400);
@@ -235,10 +243,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenAudioMenu(bool keyboard = false)
     {
         if (_mpv?.Tracks().Any(t => t.Type == "audio") != true) { Toast("没有可选的音轨"); return; }
-        if (_closed || _mini || !IsLoaded) return;
-        CancelGestures();
-        if (_panel is PlayerSourcesPanel) ClosePanel();
-        ShowOsd();
+        if (!PrepareMenu()) return;
         _menu.OpenPanel(new PlayerControlPanel(AudioPanel), RectOf(_audioButton.View), keyboard, width: 480);
     }
 
@@ -334,10 +339,7 @@ internal sealed partial class MpvPlayerPage
     /// <summary>The 字幕 panel: tracks as cards on top, then every setting inline, below the 字幕 button.</summary>
     private void OpenSubtitleMenu(bool keyboard = false)
     {
-        if (_closed || _mini || !IsLoaded) return;
-        CancelGestures();
-        if (_panel is PlayerSourcesPanel) ClosePanel();
-        ShowOsd();
+        if (!PrepareMenu()) return;
         _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), RectOf(_subtitleButton.View), keyboard, width: 500);
     }
 
@@ -619,10 +621,7 @@ internal sealed partial class MpvPlayerPage
     {
         if (_context is null) return;
         if (!_engine.DanmakuReady && _danmakuTrack is null && !CanLoadSavedComments) { Toast("还没有配置弹幕服务器：设置 → 弹幕"); return; }
-        if (_closed || _mini || !IsLoaded) return;
-        CancelGestures();
-        if (_panel is PlayerSourcesPanel) ClosePanel();
-        ShowOsd();
+        if (!PrepareMenu()) return;
         _menu.OpenPanel(new PlayerControlPanel(DanmakuPanel), RectOf(_danmakuButton.View), keyboard, width: 500);
     }
 
@@ -826,6 +825,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenPanel(PlayerPanel panel)
     {
         CancelGestures();
+        _adjuster?.Finish();
         ClosePanel();
         _panel = panel;
         if (panel is PlayerSourcesPanel)
