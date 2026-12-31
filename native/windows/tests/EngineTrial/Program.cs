@@ -62,6 +62,7 @@ await SubtitleTranslationTest.Run(Check);
 SubtitleSessionTest.Run(Check);
 await DetailMarksTest.Run(Check);
 PlaybackControlTest.Run(Check);
+PlayerDiagnosticsTest.Run(Check);
 await PreloadTest.Offline(Check);
 if (args is ["--preload-offline"]) return;
 
@@ -362,13 +363,19 @@ try
         await home.SearchEverywhere("e\u0301");
         lock (seen) Check(seen.Count == 0, "one text element never probes a session, refreshes an index or calls TMDB");
         var coldId = home.Servers().Single().Id;
+        home.ShowHomeRow("recent", false);
+        Check(!home.HomeRowVisible("recent") && home.HomeRowVisible("resume"), "hiding the index row keeps resume enabled");
+        home.ShowHomeRow("recent", true);
         Volatile.Write(ref offlineFirst, true);
         await home.Probe(coldId);
         lock (seen) seen.Clear();
         var localMovie = await home.SearchEverywhere("movi");
         var none = await home.SearchEverywhere("unknown");
         var homeReady = home.HomeReady();
-        Check((await home.RecentlyAdded(homeReady: homeReady)) is [{ Item.Id: "m1" }] &&
+        string[] stale = [];
+        long? previous = null;
+        Check((await home.RecentlyAdded(homeReady: homeReady, status: (ids, at) => (stale, previous) = (ids, at))) is [{ Item.Id: "m1" }] &&
+            stale.SequenceEqual([coldId]) && previous is > 0 &&
             (await home.ContinueWatching(homeReady: homeReady)).Count == 0, "offline home uses its local index without waking the server");
         lock (seen) Check(home.ServerId is null && localMovie is [{ Copies: [{ Item.Id: "m1" }] }] && none.Count == 0 &&
             home.SearchMissed.Count == 1 && !seen.Any(r => r.Contains("/emby/")),
@@ -444,7 +451,19 @@ try
         finally { Volatile.Write(ref failViews, false); }
         var key = "session." + home.Servers().Single().Id;
         var scope = home.HomeScope;
+        home.RememberSearch("before-switch");
+        var owner = home.Servers().Single().Id;
+        var wall = home.WallKey(owner, "movies");
+        var bookmark = new WallPlace(3, "film", 50_000, 12.5);
+        home.SaveWall(wall, bookmark);
+        Check(home.ReadWall(wall) == bookmark && home.ReadWall(home.WallKey(owner, "other")) == new WallPlace(),
+            "read the original sort and anchor only in the same library");
+        var invalid = home.WallKey(owner, "bad");
+        home.SetLocalText(invalid, """{"Sort":1,"Item":"bad","Start":-1}""");
+        Check(home.ReadWall(invalid) == new WallPlace(1), "an invalid page offset cannot be sent to a library");
         homeVault.Put(key, JsonSerializer.Serialize(new { userId = "different", token = "another-session" }));
+        Check(home.RecentSearches().Count == 0, "search history never appears after a saved account is replaced");
+        Check(home.ReadWall(home.WallKey(owner, "movies")) == new WallPlace(), "switching users does not restore another account's library anchor");
         lock (seen) seen.Clear();
         try { await home.RetryFailedSearch(home.SearchRetryTurn!.Value); Check(false, "an old search cannot run as a new account"); }
         catch (FormException e) { Check(e.Message.Contains("账号"), "retry rejects a changed saved account before any network request"); }
@@ -1074,12 +1093,26 @@ try
             resume is [{ Item.Id: "m1" }, { Item.Id: "b1" }] && played.Count == 0 && missed is ["第二台"],
             "history publishes its snapshot once, retains the failed server's row and names it");
         using (var prefs = Store.Open(Path.Combine(dir.FullName, "servers.sqlite")))
-            prefs.SetSetting("search.recent", """[null,"  ","one"]""");
+        {
+            prefs.SetSetting("search.recent", """["legacy"]""");
+            Check(trial.RecentSearches().Count == 0, "do not expose unowned legacy history in the current search scope");
+            prefs.SetSetting(trial.RecentKey, """[null,"  ","one"]""");
+        }
         Check(trial.RecentSearches().SequenceEqual(["one"]), "ignore null and blank search chips while preserving valid searches");
         Check(PlayerRules.Ago(long.MaxValue, DateTimeOffset.Now) == "" && PlayerRules.TimeOf(long.MinValue) is null,
             "invalid server timestamps do not prevent opening library, history or details");
         trial.RememberSearch("two"); trial.RememberSearch("ONE");
         Check(trial.RecentSearches().SequenceEqual(["ONE", "two"]), "recent searches, each once");
+        trial.ForgetSearches("two");
+        trial.SetSearchEnabled(b.Id, false);
+        Check(trial.RecentSearches().Count == 0, "search history does not follow a hidden library");
+        trial.RememberSearch("other scope");
+        trial.ForgetSearches();
+        trial.SetSearchEnabled(b.Id, true);
+        Check(trial.RecentSearches().SequenceEqual(["ONE"]), "delete one recent entry and clear only the other scope");
+        trial.Settings.EnableParental(12, "1234", false);
+        try { Check(trial.RecentSearches().Count == 0, "kids mode has separate search history"); }
+        finally { trial.Settings.DisableParental("1234"); }
         var found = await trial.SearchEverywhere("planet");
         Check(found is [{ Copies: [var copy] }] && copy.ServerId == b.Id, "search names the server of each copy");
         Check(trial.ServerId == a.Id && await trial.CopiesOf(found[0].Copies[0], false, null, null) is [var homeCopy]
@@ -1124,6 +1157,14 @@ try
         await trial.SetIndexed(b.Id, false);
         Check(indexedScope != trial.HomeScope && (await trial.SearchEverywhere("p")).Count == 0,
             "disabled indexes leave both home and single-letter results");
+        Check(trial.SearchCoverage.Contains("关闭索引") && trial.SearchSupplementTurn.HasValue && trial.SearchRetryTurn is null,
+            "single-letter search distinguishes an omitted index from a failed live search");
+        lock (seen) seen.Clear();
+        beforeSecond = Volatile.Read(ref secondRequests);
+        var extra = await trial.RetryFailedSearch(trial.SearchSupplementTurn!.Value);
+        lock (seen) Check(extra.Any(t => t.Copies.Any(c => c.ServerId == b.Id)) && seen.Count == 0 &&
+            beforeSecond + 1 == Volatile.Read(ref secondRequests) && trial.SearchRetryTurn is null,
+            "explicit one-letter completion queries only the unindexed server, without TMDB or a refresh");
         // A display name is not an identity. B has no index, so its match must
         // survive repeated failures of A without another successful request.
         using (var names = Store.Open(Path.Combine(dir.FullName, "servers.sqlite")))
@@ -1298,8 +1339,24 @@ try
         await trial.SetIndexed(b.Id, true);
         var arrivals = await trial.RecentlyAdded();
         Check(arrivals.Select(o => o.ServerId).ToHashSet().SetEquals([a.Id, b.Id]), "最近入库 comes from every server");
-        Check(await trial.ContinueWatching() is [{ Item.Id: "m1" } going, { Item.Id: "b1", Item.Name: "Planet Earth III" } cached]
-            && going.ServerId == a.Id && cached.ServerId == b.Id, "继续观看 retains the latest history snapshot when the side server fails");
+        IReadOnlyList<string> staleHistory = [];
+        Check(await trial.ContinueWatching(missed: ids => staleHistory = ids) is [{ Item.Id: "m1" } going, { Item.Id: "b1", Item.Name: "Planet Earth III" } cached]
+            && staleHistory.SequenceEqual([b.Id]) && going.ServerId == a.Id && cached.ServerId == b.Id,
+            "继续观看 retains the latest history snapshot and identifies the failed side server");
+        lock (seen) seen.Clear();
+        Volatile.Write(ref holdResume, true);
+        try
+        {
+            var resumedRows = await trial.ContinueWatching(missed: ids => staleHistory = ids, retry: staleHistory.ToHashSet());
+            Check(staleHistory.Count == 0 && resumedRows.Select(i => i.ServerId).ToHashSet().SetEquals([a.Id, b.Id]),
+                "retry merges successful and recovered history without dropping the healthy account");
+            string[] staleIndex = [b.Id];
+            var refreshed = await trial.RecentlyAdded(status: (ids, _) => staleIndex = ids, retry: staleIndex.ToHashSet());
+            Check(staleIndex.Length == 0 && refreshed.Select(i => i.ServerId).ToHashSet().SetEquals([a.Id, b.Id]),
+                "retry clears the index warning independently of history");
+            lock (seen) Check(!seen.Any(r => r.Contains("/emby/Users/u1/")), "retrying the failed side never wakes the healthy primary");
+        }
+        finally { Volatile.Write(ref holdResume, false); }
         var scope = trial.HomeScope;
         await trial.SwitchTo(b.Id);
         trial.SignOut();

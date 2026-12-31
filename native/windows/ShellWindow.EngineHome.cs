@@ -70,6 +70,9 @@ internal sealed partial class ShellWindow
         public required Dictionary<string, string> Names { get; init; }
         public IReadOnlyList<ServerItem> Resume { get; set; } = [];
         public IReadOnlyList<ServerItem> Recent { get; set; } = [];
+        public DateTimeOffset? ResumeAt, RecentAt;
+        public (string Row, double Offset)? Anchor;
+        public required HashSet<string> Visible { get; init; }
         // Keep only display text, scoped to this set of signed-in accounts.
         public Dictionary<string, string> Quality { get; } = [];
         public HashSet<string> QualityAsked { get; } = [];
@@ -87,9 +90,24 @@ internal sealed partial class ShellWindow
     private static readonly (TmdbRow Row, string Title)[] TmdbHomeRows =
         [(TmdbRow.NowPlaying, "正在热映"), (TmdbRow.OnTheAir, "正在播出"), (TmdbRow.TrendingWeek, "本周趋势"), (TmdbRow.AnimeToday, "今日动漫"), (TmdbRow.TopRatedTv, "高分剧集")];
 
+    private static string HomeTitle(string id) => id switch
+    {
+        ResumeRow => "继续观看", RecentRow => "最近入库", PeopleRow => "热门人物", NetworkRow => "播出平台",
+        _ => TmdbHomeRows.First(r => r.Row.ToString() == id).Title,
+    };
+
+    private static string HomeHeading(string title, bool syncing, int missed, DateTimeOffset? at)
+    {
+        if (syncing) return title + " · 同步中";
+        if (missed == 0) return title;
+        var prior = at?.ToLocalTime();
+        return title + $" · {missed} 台未更新" + (prior is null ? "" : $" · 上次更新 {prior:MM-dd HH:mm}");
+    }
+
     /// <summary>首页: every row has its place at once and fills when its own source answers.</summary>
     private void ShowEngineHome()
     {
+        var rows = HomeOrder.Where(Engine.HomeRowVisible).ToHashSet();
         var home = new EngineHomeSurface(HomeOrder, ResumeRow);
         if (Engine.HomeTrailersEnabled) home.TrailerRequest = ResolveTrailer;
         Task<PlaybackRequest?> ResolveTrailer(string server, string item) =>
@@ -106,9 +124,10 @@ internal sealed partial class ShellWindow
 
         var scope = Engine.HomeScope;
         var visible = Engine.VisibleServers();
-        if (_homeKept is not { } kept || kept.Scope != scope) _homeKept = kept = new HomeKept
+        if (_homeKept is not { } kept || kept.Scope != scope || !kept.Visible.SetEquals(rows)) _homeKept = kept = new HomeKept
         {
             Scope = scope,
+            Visible = rows,
             Names = visible.ToDictionary(r => r.Id, r => r.Name.Length > 0 ? r.Name : r.Username),
         };
         home.Quality = kept.Quality;
@@ -146,20 +165,42 @@ internal sealed partial class ShellWindow
             if (Alive()) ShowTop();
         }
 
-        async Task FillRecent(Task<bool> ready)
+        async Task FillRecent(Task<bool>? ready, IReadOnlySet<string>? retry = null)
         {
-            IReadOnlyList<ServerItem>? shown = null;
-            void Show(IReadOnlyList<ServerItem> items)
+            string[] missed = [];
+            void Retry() { if (Alive()) _ = ThenBadges(FillRecent(null, missed.ToHashSet())); }
+            void Show(IReadOnlyList<ServerItem> items, bool syncing = true)
             {
-                if (!Alive() || shown is not null && EngineTrialSession.SameItems(shown, items)) return;
-                shown = kept.Recent = items;
-                home.Row(RecentRow, new MediaRow("最近入库", MediaCardShape.Poster, items.Select(o => PosterCard(o) with
-                    { Feature = ServerFeature(o, "最近入库", kept.Names.GetValueOrDefault(o.ServerId, "")) }).ToList()));
-                if (kept.Titles.GetValueOrDefault(TmdbRow.TrendingDay)?.Any(c => !string.IsNullOrEmpty(c.BackdropPath)) != true) ShowTop();
+                if (!Alive()) return;
+                if (items.Count == 0 && missed.Length > 0)
+                {
+                    home.Missing(RecentRow, "最近入库", MediaCardShape.Poster, $"{missed.Length} 台服务器的索引暂时不可用", "重试", Retry);
+                    return;
+                }
+                var changed = !EngineTrialSession.SameItems(kept.Recent, items);
+                kept.Recent = items;
+                home.Row(RecentRow, new MediaRow(HomeHeading("最近入库", syncing, missed.Length, kept.RecentAt), MediaCardShape.Poster, items.Select(o => PosterCard(o) with
+                    { Feature = ServerFeature(o, "最近入库", kept.Names.GetValueOrDefault(o.ServerId, "")) }).ToList()), missed.Length > 0 ? Retry : null);
+                if (changed && kept.Titles.GetValueOrDefault(TmdbRow.TrendingDay)?.Any(c => !string.IsNullOrEmpty(c.BackdropPath)) != true) ShowTop();
             }
             if (kept.Recent.Count > 0) Show(kept.Recent);
-            try { Show(await Engine.RecentlyAdded(p => { if (p.Count > 0) Show(p); }, ready)); }
-            catch (Exception e) when (Expected(e)) { } // the row keeps what it had; 继续观看 says when no server answers
+            else home.Waiting(RecentRow, "最近入库", MediaCardShape.Poster);
+            try
+            {
+                var items = await Engine.RecentlyAdded(p => { if (p.Count > 0) Show(p); }, ready, (failed, at) =>
+                {
+                    missed = failed;
+                    if (Alive()) kept.RecentAt = PlayerRules.TimeOf(at);
+                }, retry);
+                Show(items, false);
+            }
+            catch (Exception e) when (Expected(e))
+            {
+                if (!Alive()) return;
+                AppLog.Fault("Home.Recent", e);
+                missed = visible.Where(r => r.IndexEnabled && (retry is null || retry.Contains(r.Id))).Select(r => r.Id).ToArray();
+                Show(kept.Recent, false);
+            }
         }
 
         async Task FillTitles(TmdbRow row, string title)
@@ -202,14 +243,14 @@ internal sealed partial class ShellWindow
             else home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, failed ? "人物加载失败" : "暂无人物推荐", "重试", () => _ = FillPeople());
         }
 
-        if (servers)
+        if (servers && (rows.Contains(ResumeRow) || rows.Contains(RecentRow)))
         {
             // Both rows start immediately, but only one may restore the account.
             // A later visit or post-playback refresh checks its own session.
             // Each row asks for its badges as soon as it is final, not after the slower one.
             var ready = Engine.HomeReady();
-            _ = ThenBadges(FillResume(home, kept, ready));
-            _ = ThenBadges(FillRecent(ready));
+            if (rows.Contains(ResumeRow)) _ = ThenBadges(FillResume(home, kept, ready));
+            if (rows.Contains(RecentRow)) _ = ThenBadges(FillRecent(ready));
         }
         async Task ThenBadges(Task row)
         {
@@ -219,45 +260,66 @@ internal sealed partial class ShellWindow
         if (tmdb)
         {
             _ = FillTrending();
-            foreach (var (row, title) in TmdbHomeRows) _ = FillTitles(row, title);
-            _ = FillPeople();
-            home.Row(NetworkRow, new MediaRow("播出平台", MediaCardShape.Brand, VioraEngineMethods.TmdbNetworks().Select(n => new MediaCard($"network-{n.Id}", n.Name,
+            foreach (var (row, title) in TmdbHomeRows)
+            {
+                var id = row.ToString();
+                if (!rows.Contains(id)) continue;
+                home.Waiting(id, title, MediaCardShape.Poster);
+                home.WhenNear(id, () => { if (Alive()) _ = FillTitles(row, title); });
+            }
+            if (rows.Contains(PeopleRow))
+            {
+                home.Waiting(PeopleRow, "热门人物", MediaCardShape.Person);
+                home.WhenNear(PeopleRow, () => { if (Alive()) _ = FillPeople(); });
+            }
+            if (rows.Contains(NetworkRow)) home.Row(NetworkRow, new MediaRow("播出平台", MediaCardShape.Brand, VioraEngineMethods.TmdbNetworks().Select(n => new MediaCard($"network-{n.Id}", n.Name,
                 () => ShowEngineCards(n.Name, "正在播出的剧", () => Engine.NetworkTitles(n.Id))) { Picture = () => TmdbArt(n.LogoPath, "w300", 300) }).ToList()));
         }
         else
         {
             ShowTop();
             const string note = "配置 TMDB 后显示（设置 → 接口与网络）";
-            foreach (var (row, title) in TmdbHomeRows) home.Missing(row.ToString(), title, MediaCardShape.Poster, note, "设置 TMDB", ToSettings);
-            home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, note, "设置 TMDB", ToSettings);
+            foreach (var (row, title) in TmdbHomeRows)
+                if (rows.Contains(row.ToString())) home.Missing(row.ToString(), title, MediaCardShape.Poster, note, "设置 TMDB", ToSettings);
+            if (rows.Contains(PeopleRow)) home.Missing(PeopleRow, "热门人物", MediaCardShape.Person, note, "设置 TMDB", ToSettings);
         }
 
         WhenLoaded(home, () =>
         {
-            if (Alive() && _layers.Count == 0 && _enginePage is null) home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            if (!Alive() || _layers.Count != 0 || _enginePage is not null) return;
+            home.FocusFirst(_keyboard ? FocusState.Keyboard : FocusState.Programmatic);
+            if (kept.Anchor is { } anchor) home.RestoreAnchor(anchor);
         });
     }
 
     private static bool Expected(Exception e) => e is EngineException or InvalidOperationException or ObjectDisposedException;
 
-    private async Task FillResume(EngineHomeSurface home, HomeKept kept, Task<bool>? ready = null)
+    private async Task FillResume(EngineHomeSurface home, HomeKept kept, Task<bool>? ready = null, IReadOnlySet<string>? retry = null)
     {
         var turn = ++_resumeTurn;
-        var missed = 0;
+        IReadOnlyList<string> missed = [];
         bool Alive() => turn == _resumeTurn && ReferenceEquals(_engineHome, home) && !_exiting;
+        void Retry() { if (Alive()) _ = FillResume(home, kept, retry: missed.ToHashSet()); }
         void Show(IReadOnlyList<ServerItem> items, bool syncing)
         {
             if (!Alive()) return;
             kept.Resume = items;
-            home.Row(ResumeRow, new MediaRow(syncing ? "继续观看 · 同步中" : missed > 0 ? "继续观看 · 部分未更新" : "继续观看", MediaCardShape.Landscape,
-                items.Select(o => ResumeCard(o, kept.Names.GetValueOrDefault(o.ServerId, ""))).ToList()));
+            if (!syncing && missed.Count == 0) kept.ResumeAt = DateTimeOffset.Now;
+            if (items.Count == 0 && missed.Count > 0)
+            {
+                home.Missing(ResumeRow, "继续观看", MediaCardShape.Landscape, $"{missed.Count} 台服务器的观看记录暂时不可用", "重试", Retry);
+                return;
+            }
+            home.Row(ResumeRow, new MediaRow(HomeHeading("继续观看", syncing, missed.Count, kept.ResumeAt), MediaCardShape.Landscape,
+                items.Select(o => ResumeCard(o, kept.Names.GetValueOrDefault(o.ServerId, ""))).ToList()), missed.Count > 0 ? Retry : null);
         }
         if (kept.Resume.Count > 0) Show(kept.Resume, true);
         else home.Waiting(ResumeRow, "继续观看", MediaCardShape.Landscape);
-        try { Show(await Engine.ContinueWatching(p => Show(p, true), ready, count => missed = count), false); }
+        try { Show(await Engine.ContinueWatching(p => Show(p, true), ready, ids => missed = ids, retry), false); }
         catch (Exception e) when (Expected(e))
         {
-            missed = 1;
+            if (!Alive()) return;
+            missed = Engine.VisibleServers().Where(r => retry is null || retry.Contains(r.Id)).Select(r => r.Id).ToArray();
             Show(kept.Resume, false);
             if (Alive()) SayOnHome("服务器暂时连不上：" + EngineTrialSession.Describe(e));
         }
@@ -266,7 +328,7 @@ internal sealed partial class ShellWindow
     /// <summary>After playing: the title moves to the front of 继续观看, once the server has heard where it stopped.</summary>
     private async void RefreshResume()
     {
-        if (_engineHome is not { } home || _homeKept is not { } kept) return;
+        if (_engineHome is not { } home || _homeKept is not { } kept || !kept.Visible.Contains(ResumeRow)) return;
         var turn = ++_resumeTurn;
         await Task.Delay(TimeSpan.FromSeconds(1.5));
         if (turn != _resumeTurn || !ReferenceEquals(_engineHome, home) || _exiting) return;
@@ -533,6 +595,15 @@ internal sealed partial class ShellWindow
             }
             if (nextEpisode && sourceId is null && session.Sources.Length > 1)
                 sourceId = PlayerRules.EpisodeSourceId(previous, engine.SourcesHere(session), engine.Options.Order);
+            if (refresh && !manual && previous is not null && sourceId is not null && !session.Sources.Any(s => s.Id == sourceId))
+            {
+                var fresh = await session.Transport.Item(selected.Item.Id);
+                if (Cancelled()) return null;
+                engine.CheckCurrent(session);
+                sourceId = PlayerRules.Replacement(selected.Item, previous, fresh, engine.SourcesHere(session), engine.Options.Order)
+                    ?? throw new VersionUnavailable();
+                session.RememberChoice = false;
+            }
             session.ExplicitVersion = manual;
             var playback = await engine.Open(session, sourceId, atMs);
             if (Cancelled()) return null;
@@ -588,7 +659,9 @@ internal sealed partial class ShellWindow
                 Playback = playback,
                 Sources = sources,
                 Listed = ListedSources,
-                Reopen = session is null ? null : line => PrepareStream(new ServerItem(server, item), source.Id, 0, refresh: true, lineId: line, manual: session.ExplicitVersion),
+                Reopen = session is null ? null : line => ReferenceEquals(engine.AccountOf(server), session.Account)
+                    ? PrepareStream(new ServerItem(server, item), source.Id, 0, previous: source, refresh: true, lineId: line, manual: session.ExplicitVersion)
+                    : Task.FromException<ServerStream?>(new FormException("播放账号已切换，请重新打开影片")),
                 PrepareSource = option => engine.SourceAllowed(option, server)
                     ? PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0, manual: true)
                     : Task.FromException<ServerStream?>(new FormException("片源账号或可见性已变更，请重新选择")),

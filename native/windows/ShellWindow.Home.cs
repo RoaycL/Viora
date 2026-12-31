@@ -81,6 +81,7 @@ internal sealed partial class ShellWindow
 #if VIORA_ENGINE
         if (_engineHome is { } engineHome)
         {
+            if (_homeKept is { } kept) kept.Anchor = engineHome.ReadAnchor();
             _root.Children.Remove(engineHome);
             _engineHome = null;
             _view.Visibility = Visibility.Visible;

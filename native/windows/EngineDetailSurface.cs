@@ -63,7 +63,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         };
         Column.Children.Add(_head);
         Column.Children.Add(new Border { Height = 48 });
-        foreach (var id in new[] { "seasons", "episodes" }) Slot(id);
+        foreach (var id in new[] { "seasons", "jump", "episodes" }) Slot(id);
         _episodeNote.Margin = new Thickness(Side, 12, Side, 0);
         Column.Children.Add(_episodeNote);
         _episodeNote.Visibility = _sourceHead.Visibility = Visibility.Collapsed;
@@ -72,7 +72,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         Column.Children.Add(_info);
         foreach (var id in new[] { "cast", "similar" }) Slot(id, 24);
         Column.Children.Add(End());
-        Order("buttons", "seasons", "episodes", "groups", "sources", "more", "cast", "similar");
+        Order("buttons", "seasons", "jump", "episodes", "groups", "sources", "more", "cast", "similar");
     }
 
     private void Slot(string id, double top = 0)
@@ -85,7 +85,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
     {
         if (line is null) RemoveRow(id, _slots[id]);
         else Put(line, _slots[id]);
-        Order("buttons", "seasons", "episodes", "groups", "sources", "more", "cast", "similar");
+        Order("buttons", "seasons", "jump", "episodes", "groups", "sources", "more", "cast", "similar");
     }
 
     public override bool HasOverlay => _panel is not null || base.HasOverlay;
@@ -213,7 +213,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
     public void Actions(IEnumerable<DetailButton> buttons)
     {
         Put(Buttons("buttons", buttons.Select(b => (b.Key, (Control)(b.Round && b.Run is { } run ? Round(b.Name, b.Icon!, run) : Pill(b.Name, b.Icon, b.Run, b.Large)))), toTop: true), _buttons);
-        Order("buttons", "seasons", "episodes", "groups", "sources", "more", "cast", "similar");
+        Order("buttons", "seasons", "jump", "episodes", "groups", "sources", "more", "cast", "similar");
     }
 
     // ---- seasons and episodes ----
@@ -250,12 +250,13 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         Set("seasons", Buttons("seasons", [("all", open)]));
     }
 
-    public void Episodes(MediaRow? row, string? note = null, string? show = null)
+    public void Episodes(MediaRow? row, string? note = null, string? show = null, int? latest = null)
     {
         _episodeNote.Text = note ?? "";
         _episodeNote.Visibility = note is null ? Visibility.Collapsed : Visibility.Visible;
+        if (row is null || row.Cards.Count <= 6) Set("jump", null);
         if (row is null || row.Cards.Count == 0) { Set("episodes", null); return; }
-        var line = Cards("episodes", row);
+        var line = Cards("episodes", row, longSeason: row.Cards.Count > 20);
         line.Remembered = show;
         Set("episodes", line);
         // The row opens at the episode to go on with.
@@ -264,9 +265,42 @@ internal sealed class EngineDetailSurface : EngineRowsPage
             SetInitialOffset(scroll, at * line.Pitch);
         _shownEpisodes = row.Title + row.Cards[0].Key;
         line.Remembered = show;
+        if (row.Cards.Count <= 6) return;
+        var prefix = row.Cards[0].Key.Split('/')[0] + "/";
+        var number = new TextBox { Width = 154, PlaceholderText = "输入集号", IsSpellCheckEnabled = false, MaxLength = 9,
+            Text = _jumpSeason == prefix ? _jumpNumber?.Text ?? "" : "" };
+        (_jumpSeason, _jumpNumber) = (prefix, number);
+        EngineForm.Bare(number, 20);
+        var error = Note("");
+        void Locate(string? key, string message)
+        {
+            var index = key is null ? -1 : row.Cards.ToList().FindIndex(c => c.Key == key);
+            if (index < 0 || line.Scroll is not { } viewer)
+            {
+                error.Text = message;
+                return;
+            }
+            error.Text = "";
+            viewer.ChangeView(Math.Max(0, index * line.Pitch - (viewer.ViewportWidth - line.Pitch) / 2), null, null, true);
+            line.AtKey(key!)?.Focus(FocusState.Programmatic);
+        }
+        void Jump() => Locate(int.TryParse(number.Text.Trim(), out var value) ? prefix + value : null, "本季没有这一集");
+        number.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter) { e.Handled = true; Jump(); }
+        };
+        var tools = Buttons("jump", [("number", number), ("go", Chip("定位", false, Jump)),
+            ("current", Chip("当前集", false, () => Locate(show, "当前集不在本季"))),
+            ("latest", Chip("最新可播", false, () => Locate(latest is null ? null : prefix + latest, "本季暂无可播资源")))]);
+        error.VerticalAlignment = VerticalAlignment.Center;
+        if (tools.Scroll?.Content is StackPanel buttons) buttons.Children.Add(error);
+        tools.View.Margin = new Thickness(0, 4, 0, 16);
+        Set("jump", tools);
     }
 
     private string? _shownEpisodes;
+    private string? _jumpSeason;
+    private TextBox? _jumpNumber;
 
     // ---- 播放资源 ----
 

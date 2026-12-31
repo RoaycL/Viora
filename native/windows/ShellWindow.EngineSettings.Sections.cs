@@ -488,6 +488,9 @@ internal sealed partial class ShellWindow
             });
             var tray = shell.ToTray;
             Toggle("关闭窗口时最小化到托盘", tray, v => shell.ToTray = v, tray ? "点关闭只隐藏窗口；单击右下角托盘图标恢复，右键托盘图标可以退出" : "关闭：点关闭直接退出应用");
+            Subtitle("首页栏目", "关闭后不加载该栏目的内容。再次进入首页生效。");
+            foreach (var id in HomeOrder)
+                Toggle(HomeTitle(id), e.HomeRowVisible(id), show => e.ShowHomeRow(id, show));
         }
 
         // ---- 家长控制 ----

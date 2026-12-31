@@ -59,6 +59,7 @@ internal sealed partial class ShellWindow
             if (e.WindowActivationState == WindowActivationState.Deactivated)
             {
                 _engineHome?.StopTrailer();
+                _mpvPage?.CancelSingleClick();
                 _mpvPage?.Report();
             }
         };

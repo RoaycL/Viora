@@ -21,20 +21,34 @@ internal sealed partial class MpvPlayerPage
 
     private Point? _lastPointer;
     private bool _dialog;
+    private readonly PauseClick _pauseClick = new();
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _pauseTimer;
+
+    public void CancelSingleClick()
+    {
+        _pauseClick.Cancel();
+        _pauseTimer?.Stop();
+    }
 
     private void WireInput()
     {
         // A first click waits a moment: a double click must not pause.
-        var click = DispatcherQueue.CreateTimer();
-        click.Interval = TimeSpan.FromMilliseconds(250);
+        var click = _pauseTimer = DispatcherQueue.CreateTimer();
         click.IsRepeating = false;
-        click.Tick += (_, _) => { if (!_closed) TogglePause(); };
+        click.Tick += (_, _) =>
+        {
+            if (_pauseClick.Take(Environment.TickCount64) && !_closed && !_mini && !_dialog && !_switching &&
+                _panel is null && _still is null && !_menu.IsOpen) TogglePause();
+        };
         _hit.Tapped += (_, _) =>
         {
             if (_panel is not null) { ClosePanel(); return; }
+            var delay = GetDoubleClickTime();
+            _pauseClick.Schedule(Environment.TickCount64, delay);
+            click.Interval = TimeSpan.FromMilliseconds(delay);
             click.Start();
         };
-        _hit.DoubleTapped += (_, _) => { click.Stop(); ToggleFullscreen(); };
+        _hit.DoubleTapped += (_, _) => { CancelSingleClick(); ToggleFullscreen(); };
         _hit.RightTapped += (_, e) =>
         {
             var at = e.GetPosition(_design);
@@ -56,7 +70,7 @@ internal sealed partial class MpvPlayerPage
             _lastPointer = at;
             if (!first) ShowOsd();
         }), true);
-        AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => SomebodyThere()), true);
+        AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => { CancelSingleClick(); SomebodyThere(); }), true);
         PointerExited += (_, _) => { _lastPointer = null; ShowPointer(true); };
     }
 
@@ -64,6 +78,7 @@ internal sealed partial class MpvPlayerPage
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll", EntryPoint = "SendMessageW")] private static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] private static extern uint GetDoubleClickTime();
 
     private bool _pointerHidden;
 
@@ -202,12 +217,13 @@ internal sealed partial class MpvPlayerPage
 
     private void SetFullscreen(bool on)
     {
+        CancelSingleClick();
         _host.Window.SetPresenter(on ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
         _fullButton.Set(on ? PlayerIcons.FullscreenExit : PlayerIcons.Fullscreen, on ? "退出全屏" : "全屏");
     }
 
     private bool _mini;
-    private (Windows.Graphics.RectInt32 Bounds, bool Maximized, bool Fullscreen) _before;
+    private (PlayerBounds Bounds, uint Dpi, bool Maximized, bool Fullscreen) _before;
     private readonly Grid _miniOverlay = new() { Visibility = Visibility.Collapsed, Background = PlayerUi.Brush(0) };
     private readonly Grid _miniShade = new() { Background = PlayerUi.Brush(0x73000000), Opacity = 0, OpacityTransition = new ScalarTransition() };
     private readonly TextBlock _miniTitle = PlayerUi.Text(64, bold: true);
@@ -297,6 +313,7 @@ internal sealed partial class MpvPlayerPage
 
     private void ToggleMini()
     {
+        CancelSingleClick();
         if (_mini) { LeaveMini(); return; }
         if (_error.Visibility == Visibility.Visible || _still is not null) return;
         _menu.CloseAll();
@@ -308,16 +325,35 @@ internal sealed partial class MpvPlayerPage
         if (window.Presenter is not OverlappedPresenter presenter) return;
         var maximized = presenter.State == OverlappedPresenterState.Maximized;
         if (maximized) presenter.Restore();
-        _before = (new(window.Position.X, window.Position.Y, window.Size.Width, window.Size.Height), maximized, wasFull);
+        _before = (new(window.Position.X, window.Position.Y, window.Size.Width, window.Size.Height), Math.Max(96u, GetDpiForWindow(_host.Handle)), maximized, wasFull);
         _info.Visibility = Visibility.Collapsed;
         _mini = true;
         presenter.SetBorderAndTitleBar(true, false);
         presenter.IsAlwaysOnTop = true;
-        var k = Math.Max(1, GetDpiForWindow(_host.Handle) / 96.0);
-        var screen = DisplayArea.GetFromWindowId(window.Id, DisplayAreaFallback.Nearest).OuterBounds;
-        int width = (int)(512 * k), height = (int)(288 * k);
-        window.MoveAndResize(new(screen.X + screen.Width - width - (int)(24 * k), screen.Y + screen.Height - height - (int)(72 * k), width, height));
+        FitWindow(mini: true);
         ShowMini(true);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DesktopRect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { public uint Size; public DesktopRect Screen, Work; public uint Flags; }
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromRect(ref DesktopRect rect, uint flags);
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+
+    private void FitWindow(bool mini)
+    {
+        var bounds = _before.Bounds;
+        var rect = new DesktopRect { Left = bounds.X, Top = bounds.Y, Right = bounds.X + bounds.Width, Bottom = bounds.Y + bounds.Height };
+        // The original monitor may be gone, or have a different taskbar or DPI.
+        var monitor = MonitorFromRect(ref rect, 2 /* MONITOR_DEFAULTTONEAREST */);
+        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(monitor, ref info)) return;
+        var work = info.Work;
+        if (GetDpiForMonitor(monitor, 0, out var dpi, out _) != 0) dpi = GetDpiForWindow(_host.Handle);
+        var r = bounds.Fit(new(work.Left, work.Top, work.Right - work.Left, work.Bottom - work.Top), dpi, mini ? 0 : _before.Dpi);
+        _host.Window.MoveAndResize(new(r.X, r.Y, r.Width, r.Height));
     }
 
     private void LeaveMini()
@@ -328,7 +364,7 @@ internal sealed partial class MpvPlayerPage
         {
             presenter.IsAlwaysOnTop = false;
             presenter.SetBorderAndTitleBar(true, true);
-            _host.Window.MoveAndResize(_before.Bounds);
+            FitWindow(mini: false);
             if (_before.Maximized) presenter.Maximize();
         }
         if (_before.Fullscreen) SetFullscreen(true);

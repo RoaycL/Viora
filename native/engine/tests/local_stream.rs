@@ -397,7 +397,12 @@ async fn head_and_validated_suffix_reconstitute_full_and_ranged_responses() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_player_never_gets_stale_bytes_when_the_origin_changes() {
-    for (tag, range) in [("v2", "4-9/10"), ("v1", "4-9/12"), ("v1", "3-8/10")] {
+    for (tag, range) in [
+        ("v2", "4-9/10"),
+        ("v1\"\r\nETag: \"v2", "4-9/10"),
+        ("v1", "4-9/12"),
+        ("v1", "3-8/10"),
+    ] {
         let (base, log) = common::serve_raw(Box::new(move |seen| {
             if seen.header("Range") == Some("bytes=4-") {
                 return format!("HTTP/1.1 206 Partial Content\r\nETag: \"{tag}\"\r\nContent-Range: bytes {range}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nAABBCC").into_bytes();
@@ -421,4 +426,134 @@ async fn the_player_never_gets_stale_bytes_when_the_origin_changes() {
         assert_eq!(requests[1].header("Range"), Some("bytes=0-"));
         assert_eq!(requests[1].header("If-Range"), None);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bounded_probes_and_tail_reads_do_not_consume_the_single_validated_handoff() {
+    use viora_engine::local_stream::preloaded_stream;
+    for fresh in [true, false] {
+        let (base, seen) = common::serve_raw(Box::new(|s| {
+            let (start, end) = match s.header("Range") {
+                Some("bytes=8-") => (8, 9),
+                Some("bytes=4-") => (4, 9),
+                Some("bytes=1-2") => (1, 2),
+                Some("bytes=0-") => (0, 9),
+                other => panic!("unexpected {other:?}"),
+            };
+            format!("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/10\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",end+1-start,&"0123456789"[start..=end]).into_bytes()
+        }));
+        let mut prefix = head();
+        if !fresh {
+            prefix.fresh_ms = 0;
+        }
+        let stream = preloaded_stream(
+            PlaybackRequest {
+                url: format!("{base}/media"),
+                headers: vec![],
+            },
+            common::identity(),
+            prefix,
+        )
+        .await
+        .unwrap();
+        let url = stream.url();
+        let probe = get(&url, "Range: bytes=1-2\r\n");
+        assert!(probe.contains("1-2/10") && probe.ends_with("\r\n\r\n12"));
+        assert_eq!(seen.lock().unwrap().len(), usize::from(!fresh));
+        assert!(get(&url, "Range: bytes=8-\r\n").ends_with("\r\n\r\n89"));
+        let other = tokio::task::spawn_blocking(move || get(&url, "Range: bytes=0-\r\n"));
+        for resp in [
+            get(&stream.url(), "Range: bytes=0-\r\n"),
+            other.await.unwrap(),
+        ] {
+            assert!(resp.ends_with("\r\n\r\n0123456789"), "{resp}");
+        }
+        let seen = seen.lock().unwrap();
+        let mut ranges: Vec<_> = seen
+            .iter()
+            .rev()
+            .take(2)
+            .map(|s| s.header("Range").unwrap())
+            .collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, ["bytes=0-", "bytes=4-"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_after_survives_reopening_a_relay_without_blocking_other_versions() {
+    use viora_engine::local_stream::{preloaded_stream, stream_retry_seconds};
+    let (base, seen) = common::serve_raw(Box::new(|s| {
+        if s.target.ends_with("other") {
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec();
+        }
+        let delay = match s.target.as_str() {
+            "/empty" => "",
+            "/capped" => "Retry-After: 9999999\r\n",
+            _ => "Retry-After: 17\r\n",
+        };
+        format!("HTTP/1.1 429 Too Many Requests\r\n{delay}Content-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }));
+    let request = |path: &str| PlaybackRequest {
+        url: format!("{base}/{path}"),
+        headers: vec![Header {
+            name: "Accept".into(),
+            value: "*/*".into(),
+        }],
+    };
+    for (path, expected) in [("file?version=1", 17), ("empty", 5), ("capped", 120)] {
+        let first = preloaded_stream(request(path), common::identity(), head())
+            .await
+            .unwrap();
+        let reply = get(&first.url(), "");
+        assert!(
+            reply.starts_with("HTTP/1.1 429")
+                && reply.contains(&format!("retry-after: {expected}\r\n")),
+            "{reply}"
+        );
+        first.stop();
+        let again = local_stream(request(path), common::identity())
+            .await
+            .unwrap();
+        assert!((1..=expected).contains(&stream_retry_seconds(request(path).url)));
+        assert!(get(&again.url(), "").starts_with("HTTP/1.1 429"));
+        again.stop();
+    }
+    let other = local_stream(request("file?version=other"), common::identity())
+        .await
+        .unwrap();
+    assert!(get(&other.url(), "").ends_with("\r\n\r\nok"));
+    assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_cooldown_expires_without_holding_any_pending_transfers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let first = AtomicBool::new(true);
+    let (base, seen) = common::serve_raw(Box::new(move |_| {
+        if first.swap(false, Ordering::Relaxed) {
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec()
+        }
+    }));
+    let remote = format!("{base}/file.mp4");
+    let relay = local_stream(
+        PlaybackRequest {
+            url: remote.clone(),
+            headers: vec![Header {
+                name: "Accept".into(),
+                value: "*/*".into(),
+            }],
+        },
+        common::identity(),
+    )
+    .await
+    .unwrap();
+    assert!(get(&relay.url(), "").contains("retry-after: 1"));
+    assert!(get(&relay.url(), "").starts_with("HTTP/1.1 429"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_millis(1050)).await;
+    assert!(get(&relay.url(), "").ends_with("\r\n\r\nok"));
+    assert_eq!(viora_engine::local_stream::stream_retry_seconds(remote), 0);
 }

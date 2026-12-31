@@ -133,6 +133,7 @@ async fn downloads_plays_offline_and_never_stores_the_address() {
     // re-enter the engine and must see committed data, including completion.
     struct Observer(std::sync::Weak<Downloads>, Mutex<Vec<(i64, bool)>>);
     impl viora_engine::downloads::DownloadListener for Observer {
+        fn progress(&self, _: String, _: i64, _: Option<i64>) {}
         fn changed(&self) {
             let entries = self.0.upgrade().unwrap().entries().unwrap();
             self.1
@@ -429,12 +430,27 @@ async fn unknown_size_rejects_error_documents_but_accepts_binary_media() {
 #[tokio::test]
 async fn bad_responses_never_extend_or_publish_a_prefix() {
     for (case, response) in [
-        ("offset", "206 Partial\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\ncdef"),
+        (
+            "offset",
+            "206 Partial\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\ncdef",
+        ),
         ("missing", "206 Partial\r\nContent-Length: 3\r\n\r\ndef"),
-        ("conflict", "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Range: bytes 2-4/6\r\nContent-Length: 3\r\n\r\ndef"),
-        ("changed", "206 Partial\r\nContent-Range: bytes 3-6/7\r\nContent-Length: 4\r\n\r\ndefg"),
-        ("overflow", "206 Partial\r\nContent-Range: bytes 3-9223372036854775807/6\r\nContent-Length: 3\r\n\r\ndef"),
-        ("short", "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 2\r\n\r\nde"),
+        (
+            "conflict",
+            "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Range: bytes 2-4/6\r\nContent-Length: 3\r\n\r\ndef",
+        ),
+        (
+            "changed",
+            "206 Partial\r\nContent-Range: bytes 3-6/7\r\nContent-Length: 4\r\n\r\ndefg",
+        ),
+        (
+            "overflow",
+            "206 Partial\r\nContent-Range: bytes 3-9223372036854775807/6\r\nContent-Length: 3\r\n\r\ndef",
+        ),
+        (
+            "short",
+            "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 2\r\n\r\nde",
+        ),
         ("empty", "204 Empty\r\n\r\n"),
         ("truncated", "200 OK\r\nContent-Length: 2\r\n\r\nde"),
         ("login", "200 OK\r\nContent-Length: 6\r\n\r\n<html>"),
@@ -446,12 +462,18 @@ async fn bad_responses_never_extend_or_publish_a_prefix() {
         let dir = temp_dir(case);
         let (d, e) = interrupted_download(&dir, &base).await;
         let part = format!("{}.part", e.path);
-        d.clone().resume(e.id.clone(), request(&base)).await.unwrap();
+        d.clone()
+            .resume(e.id.clone(), request(&base))
+            .await
+            .unwrap();
         wait_for(&d, &e.id, DownloadState::Failed).await;
         assert_eq!(std::fs::read(part).unwrap(), b"abc", "{case}");
         assert!(!std::path::Path::new(&e.path).exists(), "{case}");
         let error = d.entries().unwrap().remove(0).error.unwrap();
-        assert!(error.contains("HTTP") && !error.contains("hidden"), "{error}");
+        assert!(
+            error.contains("HTTP") && !error.contains("hidden"),
+            "{error}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -773,5 +795,46 @@ async fn download_lookup_isolates_unrelated_bad_rows_and_slash_delimited_ids() {
     drop(db);
     drop(d);
     drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn live_progress_needs_no_queue_reload_and_can_reenter_the_listener() {
+    struct Progress(
+        std::sync::Weak<Downloads>,
+        Mutex<Vec<(String, i64, Option<i64>)>>,
+    );
+    impl viora_engine::downloads::DownloadListener for Progress {
+        fn changed(&self) {}
+        fn progress(&self, id: String, received: i64, total: Option<i64>) {
+            let queue = self.0.upgrade().unwrap();
+            assert_eq!(queue.entries().unwrap()[0].received, received);
+            queue.set_listener(None);
+            self.1.lock().unwrap().push((id, received, total));
+        }
+    }
+    let (base, _) = file_server();
+    let dir = temp_dir("deltas");
+    let queue = Downloads::new(Store::in_memory().unwrap(), dir.clone()).unwrap();
+    let events = Arc::new(Progress(Arc::downgrade(&queue), Mutex::default()));
+    queue.set_listener(Some(events.clone()));
+    queue.set_speed_limit(3);
+    let row = queue
+        .clone()
+        .add(
+            "srv".into(),
+            "acc".into(),
+            item("a"),
+            source("a"),
+            request(&base),
+        )
+        .await
+        .unwrap();
+    wait_for(&queue, &row.id, DownloadState::Done).await;
+    let events = events.1.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, row.id);
+    assert!(events[0].1 > 0 && events[0].1 <= SIZE as i64);
+    assert_eq!(events[0].2, Some(SIZE as i64));
     std::fs::remove_dir_all(dir).unwrap();
 }

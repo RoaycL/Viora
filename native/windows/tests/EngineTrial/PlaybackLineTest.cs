@@ -159,6 +159,16 @@ internal static class PlaybackLineTest
         }
 
         var peer = active with { ServerId = "peer" };
+        var oldMovie = active.Item with { TmdbId = "731", RuntimeMs = 1_800_000 };
+        var gone = active.Source with { Id = "gone", RuntimeMs = 1_800_000 };
+        var cut = active with { Source = active.Source with { Id = "long", RuntimeMs = 2_600_000 } };
+        var same = active with { Source = active.Source with { Id = "similar", RuntimeMs = 1_810_000 } };
+        string? Replace(MediaItem fresh, params PlayerSource[] available) =>
+            PlayerRules.Replacement(oldMovie, gone, fresh, available, SourceOrder.Quality);
+        check(Replace(oldMovie, cut, same) == "similar" && Replace(oldMovie, cut) is null &&
+            Replace(oldMovie with { TmdbId = "123" }, same) is null &&
+            Replace(oldMovie with { Id = "other" }, same) is null,
+            "a vanished automatic version can only be replaced by a fresh matching item with compatible runtime");
         store.SaveServer(record with { Id = peer.ServerId, Lines = [record.Lines.Single() with { LatencyMs = 180 }] });
         engine.Options.Order = SourceOrder.Speed;
         string Winner() => engine.Ranked([peer, active], null)[0].ServerId;

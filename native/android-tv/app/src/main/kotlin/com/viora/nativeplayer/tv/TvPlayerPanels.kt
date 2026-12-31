@@ -300,11 +300,12 @@ internal fun rangeBadge(context: Context, range: String): View = when (range) {
 /** 「选集」: the season that plays, the other ones as tabs. */
 @SuppressLint("ViewConstructor")
 internal class EpisodesPanel(
-    context: Context, private val current: PlayerSource, scope: CoroutineScope, all: Deferred<List<EpisodeSlot>>,
-    private val images: PosterLoader, private val picture: (EpisodeRef) -> Pic?, private val pick: (EpisodeSlot) -> Unit,
+    context: Context, private val current: PlayerSource, scope: CoroutineScope, all: Deferred<EpisodeBatch>,
+    private val images: PosterLoader, private val picture: (EpisodeRef) -> Pic?, private val retry: (EpisodeBatch?) -> Unit,
+    private val pick: (EpisodeSlot) -> Unit,
 ) : PlayPanel(context, 320, 24) {
     private var season = current.item.seasonNumber ?: 1
-    private var episodes = emptyList<EpisodeSlot>()
+    private lateinit var episodes: EpisodeBatch
     private val waiting: Job
 
     init {
@@ -325,6 +326,7 @@ internal class EpisodesPanel(
                 throw cancelled
             } catch (_: Exception) {
                 heading.text = "获取集列表失败"
+                tabs.addView(OsdText(context, "重试", false, touch) { retry(null) })
                 cards(emptyList<MediaItem>(), 0, { FrameLayout(context) }) { _, _ -> }
             }
         }
@@ -341,6 +343,10 @@ internal class EpisodesPanel(
         val list = episodes.filter { (it.item.seasonNumber ?: 1) == now }
         heading.text = if (seasons.size > 1) "选集 · 共 ${list.size} 集：" else "选集 · ${PlayerRules.seasonLabel(now)} · 共 ${list.size} 集"
         tabs(tabs.hasFocus(), if (seasons.size > 1) seasons.map(PlayerRules::seasonLabel) else emptyList(), seasons.indexOf(now)) { season = seasons[it]; draw() }
+        if (episodes.failures.isNotEmpty()) {
+            val reason = episodes.failures.values.distinct().singleOrNull() ?: "未完成"
+            tabs.addView(OsdText(context, "重试 ${episodes.failures.size} 台$reason", false, touch) { retry(episodes) }, if (touch) 1 else 0)
+        }
         cards(list, list.indexOfFirst { it.contains(current) }.coerceAtLeast(0), ::EpisodeCard) { holder, e -> (holder as EpisodeCard).show(e) }
     }
 

@@ -91,11 +91,10 @@ import uniffi.viora_engine.syncIndex
 import uniffi.viora_engine.DanmakuColorMode
 import uniffi.viora_engine.DanmakuConfig
 import uniffi.viora_engine.DanmakuConvert
-import uniffi.viora_engine.DanmakuTrack
+import uniffi.viora_engine.DanmakuReport
 import uniffi.viora_engine.danmakuBuiltinAvailable
 import uniffi.viora_engine.danmakuChoice
-import uniffi.viora_engine.danmakuRematch
-import uniffi.viora_engine.danmakuResolve
+import uniffi.viora_engine.danmakuReport
 import uniffi.viora_engine.danmakuTarget
 
 // UniFFI guards the receiver against concurrent close(), but lowers object arguments
@@ -981,14 +980,14 @@ internal class EngineBrowser(
         return DanmakuConfig(active, s.useBuiltin, o.convert, o.colors, o.blockWords, o.searchBlockWords, o.danmakuCount)
     }
 
-    /** One playing episode's danmaku and the viewer's time shift; null when off or nothing fits. */
-    suspend fun danmaku(playback: Playback, rematch: Boolean = false): Pair<DanmakuTrack, Long>? {
+    /** Keep source outcomes even without a playable track. Null means off or unavailable. */
+    suspend fun danmaku(playback: Playback, rematch: Boolean = false, retry: List<String> = emptyList()): Pair<DanmakuReport, Long>? {
         val item = playback.item ?: return null
         val config = danmakuConfig() ?: return null
-        if (!rematch && !settings.danmaku.enabled) return null
+        if (!rematch && retry.isEmpty() && !settings.danmaku.enabled) return null
         val target = danmakuTarget(playback.serverId, item)
-        val track = (if (rematch) danmakuRematch(config, target) else danmakuResolve(store, config, target)) ?: return null
-        return track to (danmakuChoice(store, target.key)?.shiftMs ?: 0L)
+        val report = danmakuReport(store, config, target, rematch, retry)
+        return report to (danmakuChoice(store, target.key)?.shiftMs ?: 0L)
     }
 
     /**

@@ -2,6 +2,7 @@ package com.viora.nativeplayer.tv
 
 import android.util.Log
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
@@ -72,7 +73,7 @@ private const val LIVE_TIMEOUT_MS = 5_000L
 private const val RENAMED_LIMIT = 10
 private const val WATCHED_ON = "local.watched_on.v2"
 private const val LAST_SERVERS_KEPT = 500
-private const val RECENT = "search.recent"
+private const val RECENT = "search.recent.v2."
 private const val RECENT_LIMIT = 10
 
 /**
@@ -390,13 +391,36 @@ internal suspend fun EngineBrowser.search(query: String, partial: (suspend (List
 
 // ---- 最近搜索 ----
 
-internal fun EngineBrowser.recentSearches(): List<String> =
-    runCatching { JSONArray(store.setting(RECENT) ?: "[]").let { a -> (0 until a.length()).map(a::getString) } }.getOrDefault(emptyList())
+// Never import unscoped legacy history into another login or kids profile.
+private fun EngineBrowser.recentKey(): String {
+    val profiles = visibleServers().filterNot { local("search_excluded.${it.id}") }.map {
+        scopeOf(it.copy(userId = null))
+    }.sorted()
+    val kids = settings.parental()
+    val scope = "${kids.enabled}-${kids.maxAge}-${kids.blockUnrated}/" + profiles.joinToString("/")
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(scope.toByteArray())
+    return RECENT + digest.joinToString("") { "%02x".format(it) }
+}
 
-internal fun EngineBrowser.rememberSearch(query: String) = store.setSetting(RECENT,
-    JSONArray((listOf(query) + recentSearches().filterNot { it.equals(query, true) }).take(RECENT_LIMIT)).toString())
+internal fun EngineBrowser.recentSearches(): List<String> = recentSearches(recentKey())
 
-internal fun EngineBrowser.forgetSearches() = store.setSetting(RECENT, null)
+private fun EngineBrowser.recentSearches(key: String): List<String> {
+    val raw = store.setting(key) ?: return emptyList()
+    return try {
+        val array = JSONArray(raw)
+        (0 until array.length()).mapNotNull { array.opt(it) as? String }.filter(String::isNotBlank).take(RECENT_LIMIT)
+    } catch (_: org.json.JSONException) { emptyList() }
+}
+
+internal fun EngineBrowser.rememberSearch(query: String) {
+    val key = recentKey()
+    store.setSetting(key, JSONArray((listOf(query) + recentSearches(key).filterNot { it.equals(query, true) }).take(RECENT_LIMIT)).toString())
+}
+
+internal fun EngineBrowser.forgetSearches(query: String? = null) {
+    val key = recentKey()
+    store.setSetting(key, query?.let { JSONArray(recentSearches(key) - it).toString() })
+}
 
 // ---- 详情: the same title on every server ----
 
@@ -508,17 +532,19 @@ internal suspend fun EngineBrowser.sourcesOf(server: String, item: MediaItem): L
 
 /** Discover the parent before matching an episode. Never compare an episode ID with a series ID. */
 private suspend fun EngineBrowser.playbackPeers(
-    home: ServerItem, missed: (String) -> Unit, only: Set<String>? = null, visit: (ServerItem) -> Unit,
+    home: ServerItem, missed: (String) -> Unit, only: Set<String>? = null,
+    knownParent: MediaItem? = null, rememberParent: (MediaItem) -> Unit = {}, visit: (ServerItem) -> Unit,
 ) {
     val episode = home.item.kind == ItemKind.EPISODE
     val title = if (!episode) home.item else {
         val seriesId = home.item.seriesId?.takeIf { it.isNotBlank() } ?: return
-        val indexed = if (bindIndexes()[home.serverId] == scopeOf(home.serverId))
+        val indexed = knownParent?.takeIf { it.id == seriesId } ?: if (bindIndexes()[home.serverId] == scopeOf(home.serverId))
             store.indexItem(home.serverId, seriesId) else null
         indexed ?: quietly { on(home.serverId).item(seriesId) } ?: return missed(home.serverId)
     }
     if (episode && title.id != home.item.seriesId) return missed(home.serverId)
     if (title.kind != (if (episode) ItemKind.SERIES else ItemKind.MOVIE)) return
+    if (episode) rememberParent(title)
     if (title.tmdbId.isNullOrBlank() && title.imdbId.isNullOrBlank() && title.tvdbId.isNullOrBlank()) return
     val seen = mutableSetOf(home.serverId to title.id)
     fun add(all: List<ServerItem>) {
@@ -640,35 +666,64 @@ internal suspend fun EngineBrowser.ownEpisodeSlots(o: PlayerSource): List<Episod
 }
 
 /** Include the current server even when the parent metadata is unavailable or aggregation is off. */
-internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSlot> = withContext(Dispatchers.IO) {
+internal suspend fun EngineBrowser.episodeQueue(
+    o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS,
+): EpisodeBatch = withContext(Dispatchers.IO) {
     val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+    requireOwner(o.serverId, o.accountScope)
     val found = ConcurrentLinkedQueue<List<EpisodeRef>>()
-    val missed = ConcurrentLinkedQueue<String>()
+    val missed = ConcurrentHashMap<String, String>()
+    val completed = ConcurrentHashMap.newKeySet<String>()
+    val previous = retry?.takeIf { batch -> batch.origin?.let {
+        it.server == o.serverId && it.scope == o.accountScope && it.item.seriesId == seriesId
+    } == true }
+    val only = previous?.failures?.keys
     val home = ServerItem(o.serverId, o.item)
+    val requested = visibleServers().filter { (it.id == o.serverId || it.aggregate) && (only == null || it.id in only) }.map { it.id }
+    var parentItem = previous?.parent
     suspend fun load(id: String, parent: String) {
-        // Another server that stopped answering is skipped until a background check finds it.
-        if (id != o.serverId && unreachable(id)) return
-        val items = quietly {
+        if (id != o.serverId && unreachable(id)) {
+            missed[id] = "离线"
+            return
+        }
+        try {
             val account = on(id)
             val scope = scopeOf(id)
             if (id == o.serverId) requireOwner(id, o.accountScope, account)
-            account.episodes(parent, null).also { requireOwner(id, scope, account) }.mapNotNull {
+            val items = account.episodes(parent, null).also { requireOwner(id, scope, account) }.mapNotNull {
                 if (it.kind != ItemKind.EPISODE || !it.seriesId.isNullOrBlank() && it.seriesId != parent) null
                 else EpisodeRef(id, scope, it.copy(seriesId = parent))
             }
+            found.add(items)
+            completed.add(id)
+            if (id == o.serverId && parent == seriesId && items.none { it.matches(o) }) missed[id] = "缺少当前集"
+        } catch (cancelled: CancellationException) {
+            missed[id] = "超时"
+            throw cancelled
+        } catch (failure: Exception) {
+            missed[id] = if (failure is EngineException.Timeout) "超时" else "请求失败"
+            AppLog.write("operation=episode_queue stage=episodes outcome=failed errorCode=${failure.javaClass.simpleName}")
         }
-        if (items == null) missed.add(id) else found.add(items)
     }
-    val complete = withTimeoutOrNull(SIDE_TIMEOUT_MS) {
-        launch { load(o.serverId, seriesId) }
-        playbackPeers(home, missed::add) { copy -> launch { load(copy.serverId, copy.item.id) } }
+    val complete = withTimeoutOrNull(budgetMs) {
+        if (o.serverId in requested) launch { load(o.serverId, seriesId) }
+        if (requested.any { it != o.serverId }) playbackPeers(home, { id ->
+            if (id == o.serverId) requested.filter { it != id }.forEach { missed[it] = "剧集信息未就绪" }
+            else if (id in requested) missed[id] = "查询失败"
+        }, only, parentItem, { parentItem = it }) { copy ->
+            if (copy.serverId in requested) launch { load(copy.serverId, copy.item.id) }
+        }
     } != null
     requireOwner(o.serverId, o.accountScope)
-    if (!complete || missed.isNotEmpty()) AppLog.write("operation=episode_queue complete=$complete missed=${missed.distinct().size}")
+    if (!complete) for (id in requested) if (id !in completed) missed.putIfAbsent(id, "超时")
     val owners = visibleServers().filter { it.id == o.serverId || it.aggregate }.associate { it.id to scopeOf(it) }
-    val candidates = found.flatten().filter { owners[it.server] == it.scope }
-    if (candidates.isEmpty() && (!complete || missed.isNotEmpty())) throw FormException("获取分集失败，请重新打开选集")
-    episodeSlots(o, candidates, complete && missed.isEmpty())
+    val failures = missed.filterKeys { it in owners }
+    val prior = previous?.entries.orEmpty().filter { it.server !in requested || it.server in failures && it.server !in completed }
+    val candidates = (prior + found.flatten()).filter { owners[it.server] == it.scope }
+    if (failures.isNotEmpty()) AppLog.write("operation=episode_queue outcome=partial missed=${failures.size} retry=${retry != null}")
+    val slots = episodeSlots(o, candidates, complete && failures.isEmpty())
+    if (failures.isEmpty()) EpisodeBatch(slots)
+    else EpisodeBatch(slots, failures, candidates, parentItem, EpisodeRef(o.serverId, o.accountScope, o.item))
 }
 
 private fun titleKey(item: MediaItem, scope: String): String? {

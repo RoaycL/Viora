@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
+using Viora.WinUI.EngineTrial;
 using Viora.WinUI.Mpv;
 using Windows.Foundation;
 using VirtualKey = Windows.System.VirtualKey;
@@ -80,7 +81,8 @@ internal abstract class EngineRowsPage : Grid
         public List<CardPicture?> Loads { get; } = [];
         private int _first, _end;
 
-        public void ShowRange(int first, int end)
+        public virtual int PictureCount => Loads.Count;
+        public virtual void ShowRange(int first, int end)
         {
             if (first == _first && end == _end) return;
             for (var i = _first; i < _end; i++)
@@ -99,6 +101,7 @@ internal abstract class EngineRowsPage : Grid
 
         public virtual int Find(object at) => Stops.FindIndex(s => ReferenceEquals(s.Target, at));
         public virtual string? KeyAt(int stop) => stop >= 0 && stop < Stops.Count ? Stops[stop].Key : null;
+        public virtual Control? AtKey(string key) => Stops.FirstOrDefault(s => s.Key == key).Target;
         /// <summary>What an arrow key reaches from a stop without leaving the line; null leaves it.</summary>
         public virtual Control? Next(int stop, VirtualKey key)
         {
@@ -137,6 +140,27 @@ internal abstract class EngineRowsPage : Grid
         }
 
         public Action? NearEnd { get; set; }
+
+        public (string Key, int Index, double Offset)? Anchor()
+        {
+            if (_count == 0 || _stride <= 0 || !_canvas.IsLoaded ||
+                _canvas.XamlRoot is not { } root || !ReferenceEquals(root, _page.Column.XamlRoot)) return null;
+            var top = _page.Scroll.VerticalOffset - _canvas.TransformToVisual(_page.Column).TransformPoint(new Point()).Y;
+            var row = Math.Clamp((int)Math.Floor(top / _stride), 0, (_count - 1) / _columns);
+            var index = row * _columns;
+            return (_key(index), index, top - row * _stride);
+        }
+
+        public void Restore(int index, double offset)
+        {
+            if (index < 0 || index >= _count || _stride <= 0 || !_canvas.IsLoaded ||
+                _canvas.XamlRoot is not { } root || !ReferenceEquals(root, _page.Column.XamlRoot)) return;
+            Remembered = _key(index);
+            _page.Scroll.UpdateLayout();
+            var top = _canvas.TransformToVisual(_page.Column).TransformPoint(new Point()).Y;
+            var y = top + index / _columns * _stride + offset;
+            _page.Scroll.ChangeView(null, Math.Clamp(y, 0, _page.Scroll.ScrollableHeight), null, true);
+        }
 
         // Existing cells retain their keys, focus and artwork on append.
         public void Extend(int count)
@@ -500,11 +524,12 @@ internal abstract class EngineRowsPage : Grid
         var old = _lines.FindIndex(l => l.Id == line.Id);
         var (at, stop) = At();
         var focused = old >= 0 && at == old ? _lines[old].KeyAt(stop) : null;
-        var state = focused is null || old >= 0 && _lines[old] is Wall ? FocusState.Programmatic : _lines[old].Stops[stop].Target.FocusState;
+        var state = focused is not null && XamlRoot is { } root && FocusManager.GetFocusedElement(root) is Control selected
+            ? selected.FocusState : FocusState.Programmatic;
         if (old >= 0)
         {
             line.Remembered = _lines[old].Remembered;
-            if (_lines[old].Scroll is { } was && line.Scroll is { } now && _lines[old].Stops.FirstOrDefault().Key == line.Stops.FirstOrDefault().Key)
+            if (_lines[old].Scroll is { } was && line.Scroll is { } now && _lines[old].KeyAt(0) == line.KeyAt(0))
             {
                 var offset = was.HorizontalOffset;
                 if (offset > 0) SetInitialOffset(now, offset);
@@ -518,7 +543,7 @@ internal abstract class EngineRowsPage : Grid
         foreach (var (key, target) in line.Stops) Follow(line, key, target);
         if (focused is not null)
         {
-            var next = line.Stops.FirstOrDefault(s => s.Key == focused).Target ?? line.Stops.Select(s => s.Target).FirstOrDefault(Usable);
+            var next = line.AtKey(focused) ?? line.Entry();
             if (next is null) FocusFirst(state);
             else if (next.IsLoaded) next.Focus(state);
             else
@@ -571,7 +596,12 @@ internal abstract class EngineRowsPage : Grid
     }
 
     /// <summary>Lines are walked in the order they stand on the page.</summary>
-    protected void Order(params string[] ids) => _lines.Sort((a, b) => Array.IndexOf(ids, a.Id).CompareTo(Array.IndexOf(ids, b.Id)));
+    protected void Order(params string[] ids)
+    {
+        var positions = new Dictionary<string, int>(ids.Length, StringComparer.Ordinal);
+        for (var i = 0; i < ids.Length; i++) positions.TryAdd(ids[i], i);
+        _lines.Sort((a, b) => positions.GetValueOrDefault(a.Id, -1).CompareTo(positions.GetValueOrDefault(b.Id, -1)));
+    }
 
     private void Reveal(Line line, Control target)
     {
@@ -623,7 +653,7 @@ internal abstract class EngineRowsPage : Grid
         foreach (var line in _lines)
         {
             if (line is Wall wall) { wall.UpdateVisible(); continue; }
-            if (line.Pitch <= 0 || line.Loads.Count == 0 || line.View.XamlRoot is not { } root ||
+            if (line.Pitch <= 0 || line.PictureCount == 0 || line.View.XamlRoot is not { } root ||
                 !ReferenceEquals(root, Column.XamlRoot)) continue;
             var top = line.View.TransformToVisual(Column).TransformPoint(new Point(0, 0)).Y - Scroll.VerticalOffset;
             if (top > height + 480 || top + line.View.ActualHeight < -480)
@@ -632,9 +662,8 @@ internal abstract class EngineRowsPage : Grid
                 continue;
             }
             var offset = line.Scroll?.HorizontalOffset ?? 0;
-            var first = (int)Math.Max(0, offset / line.Pitch - 2);
-            var end = (int)((offset + _design.Width) / line.Pitch) + 3;
-            line.ShowRange(first, Math.Min(end, line.Loads.Count));
+            var (first, end) = PlayerRules.VisibleCards(offset, _design.Width, line.Pitch, line.PictureCount);
+            line.ShowRange(first, end);
         }
     }
 
@@ -952,8 +981,70 @@ internal abstract class EngineRowsPage : Grid
 
     protected static double HeightOf(MediaCardShape shape, bool titled = true) => (titled ? RowHeader : 0) + Size(shape).Extent + Bleed * 2;
 
+    // Long seasons share native row gestures and keyboard navigation. Only the
+    // viewport, its neighbours and a currently focused card own XAML elements.
+    private sealed class EpisodeStrip(EngineRowsPage page, string id, FrameworkElement view, Canvas panel, MediaRow model)
+        : Line(id, view)
+    {
+        private readonly Dictionary<int, (FrameworkElement Slot, Button Target, CardPicture? Load)> _visible = [];
+        private bool _arranging;
+        public override int PictureCount => model.Cards.Count;
+        public override string? KeyAt(int index) => index >= 0 && index < PictureCount ? model.Cards[index].Key : null;
+        public override int Find(object at)
+        {
+            foreach (var (index, cell) in _visible) if (ReferenceEquals(cell.Target, at)) return index;
+            return -1;
+        }
+        public override Control? AtKey(string key)
+        {
+            for (var i = 0; i < PictureCount; i++) if (KeyAt(i) == key) return At(i);
+            return null;
+        }
+        public override Control? Entry() => (Remembered is { } key ? AtKey(key) : null) ?? At(0);
+        public override Control? Next(int stop, VirtualKey key) => key switch
+        {
+            VirtualKey.Left => At(stop - 1), VirtualKey.Right => At(stop + 1), _ => null,
+        };
+        private Button? At(int i)
+        {
+            if (i < 0 || i >= PictureCount) return null;
+            if (!_visible.TryGetValue(i, out var cell))
+            {
+                var card = model.Cards[i];
+                cell = _visible[i] = page.Card(card, model.Shape);
+                Canvas.SetLeft(cell.Slot, Pitch * i);
+                page.Follow(this, card.Key, cell.Target);
+                panel.Children.Add(cell.Slot);
+                if (!_arranging && panel.IsLoaded && !cell.Target.IsLoaded) cell.Slot.UpdateLayout();
+            }
+            return cell.Target;
+        }
+        public override void ShowRange(int first, int end)
+        {
+            if (_arranging) return;
+            _arranging = true;
+            try
+            {
+                foreach (var (index, cell) in _visible.ToArray())
+                {
+                    if (index >= first && index < end) continue;
+                    cell.Load?.Show(false);
+                    if (cell.Target.FocusState != FocusState.Unfocused) continue;
+                    panel.Children.Remove(cell.Slot);
+                    _visible.Remove(index);
+                }
+                for (var i = first; i < end; i++)
+                {
+                    At(i);
+                    _visible[i].Load?.Show(true);
+                }
+            }
+            finally { _arranging = false; }
+        }
+    }
+
     /// <summary>A titled row of cards.</summary>
-    protected Line Cards(string id, MediaRow model)
+    protected Line Cards(string id, MediaRow model, bool longSeason = false)
     {
         var size = Size(model.Shape);
         // Cards that went past the left edge do not show behind the navigation.
@@ -970,8 +1061,17 @@ internal abstract class EngineRowsPage : Grid
             section.Children.Add(heading);
         }
         section.Children.Add(scroll);
-        var line = new Line(id, section) { Scroll = scroll, Pitch = size.Width + size.Gap };
         BindRowInput(section, scroll, items);
+        scroll.ViewChanged += (_, _) => LoadVisible();
+        var pitch = size.Width + size.Gap;
+        if (longSeason)
+        {
+            var canvas = new Canvas { Width = pitch * model.Cards.Count - size.Gap, Height = size.Extent };
+            items.Children.Add(canvas);
+            canvas.Loaded += (_, _) => LoadVisible();
+            return new EpisodeStrip(this, id, section, canvas, model) { Scroll = scroll, Pitch = pitch };
+        }
+        var line = new Line(id, section) { Scroll = scroll, Pitch = pitch };
         foreach (var card in model.Cards)
         {
             var (slot, target, load) = Card(card, model.Shape);
@@ -979,7 +1079,6 @@ internal abstract class EngineRowsPage : Grid
             line.Stops.Add((card.Key, target));
             line.Loads.Add(load);
         }
-        scroll.ViewChanged += (_, _) => LoadVisible();
         return line;
     }
 

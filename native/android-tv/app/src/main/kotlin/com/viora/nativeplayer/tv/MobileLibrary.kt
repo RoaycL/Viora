@@ -312,8 +312,10 @@ internal fun MobileActivity.search() {
                     addView(label("最近搜索", 16, bold = true), linear(0, weight = 1f))
                     addView(tool(Icon.DELETE_OUTLINE, "清除搜索记录") { browser.forgetSearches(); refresh() })
                 }, linear(FILL, top = dp(10)))
-                val form = MobileForm(this, body)
-                for (word in recent) form.entry(word, "", Icon.HISTORY) { submit(word) }
+                for (word in recent) body.addView(row {
+                    addView(button(word) { submit(word) }, linear(0, weight = 1f))
+                    addView(tool(Icon.DELETE_OUTLINE, "删除搜索记录 $word") { browser.forgetSearches(word); refresh() })
+                }, linear(FILL, top = dp(4)))
             }
         } else {
             var entries = emptyList<Pair<ServerItem, Int>>()

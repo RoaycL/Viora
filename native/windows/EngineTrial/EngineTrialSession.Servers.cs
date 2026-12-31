@@ -13,6 +13,7 @@ namespace Viora.WinUI.EngineTrial;
 /// <summary>Something the person can put right; the message is shown as it is.</summary>
 internal class FormException(string message) : Exception(message);
 internal sealed class VersionUnavailable() : FormException("所选版本已不可用，请重新选择版本");
+internal sealed record WallPlace(int Sort = 0, string? Item = null, int Start = 0, double Offset = 0);
 
 /// <summary>What the 添加服务器 form holds. Lines are (name, address) as typed.</summary>
 internal sealed record ServerDraft(
@@ -274,6 +275,19 @@ internal sealed partial class EngineTrialSession
         Action<IReadOnlyList<AggregatedTitle>>? partial = null) =>
         Everywhere<IReadOnlyList<AggregatedTitle>>(FeedKind.Favorites, a => a.Favorites(), VioraEngineMethods.GroupTitles, partial);
 
+    public Task<(ServerItem[] Rows, IReadOnlyList<string> Missed)> FavoriteCopies(Action<ServerItem[]> partial) =>
+        Everywhere(FeedKind.Favorites, a => a.Favorites(), rows => rows, partial);
+
+    // Filtering after grouping can hide a second library's unplayed copy,
+    // or let a hidden copy influence the identity of a visible title.
+    public static AggregatedTitle[] FilterFavorites(ServerItem[] rows, string? server, bool unwatched) =>
+        VioraEngineMethods.GroupTitles(server is null && !unwatched ? rows : rows.Where(row =>
+            (server is null || row.ServerId == server) && (!unwatched || row.Item.UserData?.Played != true)).ToArray());
+
+    public static bool ProgressDiffers(AggregatedTitle title) => title.Copies.Skip(1).Any(copy =>
+        (copy.Item.UserData?.Played == true, copy.Item.UserData?.PositionMs ?? 0) !=
+        (title.Copies[0].Item.UserData?.Played == true, title.Copies[0].Item.UserData?.PositionMs ?? 0));
+
     private static Task<MediaItem[]> ReadHistory(ServerAccount account) => account.WatchHistory(HistoryLimit);
 
     private static List<ServerItem> Newest(ServerItem[] items) =>
@@ -321,7 +335,10 @@ internal sealed partial class EngineTrialSession
     private sealed record SearchRetry(int Turn, string Query, (string Servers, TmdbConfig Tmdb) Scope,
         HashSet<string> Missed, ServerReply[] Replies, TmdbCard[] Aliases, ServerItem[] Rows, AggregatedTitle[] Titles);
     private SearchRetry? _searchRetry;
+    private SearchRetry? _localOnly;
     public int? SearchRetryTurn => _searchRetry?.Turn;
+    public int? SearchSupplementTurn => _localOnly?.Turn;
+    public string SearchCoverage { get; private set; } = "";
     private readonly object _searchGate = new();
     private volatile int _searchTurn;
 
@@ -331,6 +348,8 @@ internal sealed partial class EngineTrialSession
         lock (_searchGate)
         {
             _searchRetry = null;
+            _localOnly = null;
+            SearchCoverage = "";
             SearchMissed = [];
             return ++_searchTurn;
         }
@@ -349,7 +368,7 @@ internal sealed partial class EngineTrialSession
         int next;
         lock (_searchGate)
         {
-            if (_searchRetry is not { } pending || pending.Turn != turn)
+            if ((_searchRetry ?? _localOnly) is not { } pending || pending.Turn != turn)
                 throw new FormException("搜索结果已过期，请重新搜索");
             retry = pending;
             next = ResetSearch();
@@ -376,14 +395,37 @@ internal sealed partial class EngineTrialSession
         if (query.Length == 0) return [];
         // A single text element is strictly local, even on a cold start. The index
         // already grouped these results; do not flatten and send them back to Rust.
-        if (new System.Globalization.StringInfo(query).LengthInTextElements == 1)
+        var visible = VisibleServers();
+        var servers = visible.Where(r => SearchEnabled(r.Id)).ToArray();
+        var single = new System.Globalization.StringInfo(query).LengthInTextElements == 1;
+        if (single && retry is null)
         {
-            var matches = _store.SearchIndexFor(query, SearchLimit, BoundVisibleIndexes().Keys.Where(SearchEnabled).ToArray());
-            if (turn == _searchTurn) partial?.Invoke(matches);
+            var bound = BoundVisibleIndexes();
+            var readyIds = servers.Where(r => bound.ContainsKey(r.Id) && _store.IndexSyncedAt(r.Id) is not null)
+                .Select(r => r.Id).ToHashSet();
+            var matches = _store.SearchIndexFor(query, SearchLimit, readyIds.ToArray());
+            var unavailable = servers.Where(r => !readyIds.Contains(r.Id)).ToArray();
+            var disabled = unavailable.Count(r => !r.IndexEnabled);
+            var note = visible.Length == 0 ? "没有可见的服务器，到「资源库」添加一台"
+                : servers.Length == 0 ? "没有参与搜索的服务器，请在「媒体服务器」开启搜索"
+                : $"单字搜索 · 本地索引 {readyIds.Count}/{servers.Length} 台"
+                    + (disabled > 0 ? $" · {disabled} 台关闭索引" : "")
+                    + (unavailable.Length > disabled ? $" · {unavailable.Length - disabled} 台索引未就绪" : "")
+                    + (visible.Length > servers.Length ? $" · 已排除 {visible.Length - servers.Length} 台" : "");
+            var extra = unavailable.Length == 0 ? null : new SearchRetry(turn, query, HomeScope,
+                unavailable.Select(r => r.Id).ToHashSet(), [], [], [], matches);
+            lock (_searchGate)
+            {
+                if (turn != _searchTurn) return [];
+                _localOnly = extra;
+                SearchCoverage = note;
+            }
+            partial?.Invoke(matches);
             return matches;
         }
 
-        var servers = VisibleServers().Where(r => SearchEnabled(r.Id)).ToArray();
+        if (servers.Length == 0)
+            throw new FormException(visible.Length == 0 ? "还没有登录媒体服务器，到「资源库」添加一台" : "没有参与搜索的服务器，请在「媒体服务器」开启搜索");
         var live = retry?.Replies.ToDictionary(r => r.Id) ?? [];
         var missed = new HashSet<string>();
         var owners = new Dictionary<string, string>();
@@ -442,7 +484,8 @@ internal sealed partial class EngineTrialSession
             lock (_probes) probes = _probes.Where(p => retry.Missed.Contains(p.Key)).ToDictionary();
         var ready = Ready(skipped);
         var primary = _primaryId;
-        var pending = new List<Task>(RefreshIndexes(ready, primary, skipped));
+        // Explicit one-character completion queries only the missing servers, never TMDB or a full index refresh.
+        var pending = single ? new List<Task>() : new List<Task>(RefreshIndexes(ready, primary, skipped));
         if (partial is not null && turn == _searchTurn && Merge()) partial(found);
         pending.AddRange(servers.Where(r => !skipped.Contains(r.Id) && !live.ContainsKey(r.Id))
             .Select(r => ReadServer(r, a => a.Search(query, LiveLimit), LiveTimeout, r.Id == primary ? ready : null)));
@@ -482,7 +525,13 @@ internal sealed partial class EngineTrialSession
         if (retry is not null) CheckRetry(retry);
         Merge(checkAccounts: true);
         foreach (var server in servers)
-            if (!live.TryGetValue(server.Id, out var reply) || !Current(reply)) missed.Add(server.Id);
+            if ((!single || !skipped.Contains(server.Id)) && (!live.TryGetValue(server.Id, out var reply) || !Current(reply))) missed.Add(server.Id);
+        lock (_searchGate)
+        {
+            if (turn != _searchTurn) return [];
+            SearchCoverage = $"{(single ? "本地与在线补查" : "聚合搜索")} · {servers.Length - missed.Count}/{servers.Length} 台已完成"
+                + (visible.Length > servers.Length ? $" · 已排除 {visible.Length - servers.Length} 台" : "");
+        }
         if (missed.Count > 0)
         {
             var next = new SearchRetry(turn, query, HomeScope, missed, live.Values.Where(Current).ToArray(), aliases, previous, found);
@@ -497,7 +546,7 @@ internal sealed partial class EngineTrialSession
             lock (_probes)
                 foreach (var (id, run) in probes)
                     if (!missed.Contains(id) && ReferenceEquals(_probes.GetValueOrDefault(id), run)) _probes.Remove(id);
-        if (found.Length == 0 && !live.Values.Any(Current))
+        if (!single && found.Length == 0 && !live.Values.Any(Current))
         {
             if (failure is not null) throw failure;
             if ((primary is null || !skipped.Contains(primary)) && (!ready.IsCompletedSuccessfully || !ready.Result))
@@ -831,23 +880,42 @@ internal sealed partial class EngineTrialSession
 
     // ---- 最近搜索 ----
 
-    private const string RecentKey = "search.recent";
+    // The old shared list has no owner. Leave it intact without exposing it to a different family member.
+    internal string RecentKey
+    {
+        get
+        {
+            var accounts = VisibleServers().Where(r => SearchEnabled(r.Id)).Select(r =>
+                VioraEngineMethods.AccountScope(r.Id, r.Kind, r.Username, LocalUser(r.Id))).Order(StringComparer.Ordinal);
+            var scope = Settings.ParentalScope + "/" + string.Join("/", accounts);
+            return "search.recent.v2." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scope)));
+        }
+    }
     private const int RecentLimit = 10;
 
-    public IReadOnlyList<string> RecentSearches()
+    public IReadOnlyList<string> RecentSearches() => RecentSearches(RecentKey);
+    private string[] RecentSearches(string key)
     {
         try
         {
-            var saved = JsonSerializer.Deserialize<string[]>(_store.Setting(RecentKey) ?? "[]");
+            var saved = JsonSerializer.Deserialize<string[]>(_store.Setting(key) ?? "[]");
             return saved?.Where(q => !string.IsNullOrWhiteSpace(q)).Take(RecentLimit).ToArray() ?? [];
         }
         catch (JsonException) { return []; }
     }
 
-    public void RememberSearch(string query) => _store.SetSetting(RecentKey,
-        JsonSerializer.Serialize(RecentSearches().Where(q => !q.Equals(query, StringComparison.OrdinalIgnoreCase)).Prepend(query).Take(RecentLimit)));
+    public void RememberSearch(string query)
+    {
+        var key = RecentKey;
+        _store.SetSetting(key, JsonSerializer.Serialize(RecentSearches(key).Where(q =>
+            !q.Equals(query, StringComparison.OrdinalIgnoreCase)).Prepend(query).Take(RecentLimit)));
+    }
 
-    public void ForgetSearches() => _store.SetSetting(RecentKey, null);
+    public void ForgetSearches(string? query = null)
+    {
+        var key = RecentKey;
+        _store.SetSetting(key, query is null ? null : JsonSerializer.Serialize(RecentSearches(key).Where(q => q != query)));
+    }
 
     /// <summary>Goes on with a stopped download from its own server.</summary>
     public async Task ResumeAnywhere(DownloadEntry entry, string dir)
@@ -902,6 +970,36 @@ internal sealed partial class EngineTrialSession
     }
 
     public Task<MediaItem[]> LatestOf(string id, string library, int count) => On(id).Latest(library, count);
+
+    public string WallKey(string server, string library) => $"wall.{ScopeOf(server)}.{Settings.ParentalScope}.{library}";
+
+    public WallPlace ReadWall(string key)
+    {
+        try
+        {
+            var raw = LocalText(key);
+            if (raw.Length > 0 && JsonSerializer.Deserialize<WallPlace>(raw) is { Sort: >= 0 and <= 3 } saved)
+                return saved is { Start: >= 0 and <= int.MaxValue - 300, Item.Length: > 0, Offset: >= -4096 and <= 4096 }
+                    ? saved : new(saved.Sort);
+        }
+        catch (JsonException) { }
+        return new();
+    }
+
+    public void SaveWall(string key, WallPlace place) => SetLocalText(key, JsonSerializer.Serialize(place));
+
+    public static MediaItem[] WallOrder(MediaItem[] items, LibrarySort sort)
+    {
+        var names = StringComparer.CurrentCulture;
+        var sorted = sort switch
+        {
+            LibrarySort.Name => items.OrderBy(i => i.Name, names),
+            LibrarySort.Release => items.OrderByDescending(PlayerRules.Released).ThenBy(i => i.Name, names),
+            LibrarySort.Rating => items.OrderByDescending(i => i.CommunityRating).ThenBy(i => i.Name, names),
+            _ => items.OrderByDescending(i => i.AddedMs).ThenBy(i => i.Name, names),
+        };
+        return sorted.ThenBy(i => i.Id, StringComparer.Ordinal).ToArray();
+    }
 
     public async Task<LibraryPage> LibraryPageOf(string id, MediaLibrary library, LibrarySort sort, int start)
     {

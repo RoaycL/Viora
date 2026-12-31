@@ -774,7 +774,7 @@ internal sealed partial class ShellWindow
             var drawn = row.Title + string.Join("\n", row.Cards.Select(c => $"{c.Key} {c.Title} {c.Subtitle} {c.Tag} {c.Chosen} {c.Progress} {library.ContainsKey(int.Parse(c.Key.Split('/')[1]))}"));
             if (drawn == _drawnEpisodes) return;
             _drawnEpisodes = drawn;
-            View.Episodes(row, show: $"{season}/{episode}");
+            View.Episodes(row, show: $"{season}/{episode}", latest: library.Keys.Select(n => (int?)n).Max());
         }
 
         private string? _drawnEpisodes, _drawnSeasons, _drawnSources;

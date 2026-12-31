@@ -6,7 +6,8 @@ using System.Linq;
 namespace Viora.WinUI.Mpv;
 
 /// <summary>One track as mpv lists it (track-list/N/...).</summary>
-internal sealed record MpvTrack(long Id, string Type, string? Title, string? Language, string? Codec, bool Selected, bool External, int? Channels)
+internal sealed record MpvTrack(long Id, string Type, string? Title, string? Language, string? Codec, bool Selected, bool External, int? Channels,
+    string? Layout = null, bool Commentary = false, bool Descriptive = false)
 {
     /// <summary>Only text can be a second subtitle; PGS, VobSub and DVB are pictures.</summary>
     public bool IsText => Codec is not ("hdmv_pgs_subtitle" or "dvd_subtitle" or "dvb_subtitle" or "xsub");
@@ -54,7 +55,20 @@ internal readonly record struct SubtitlePair(long? Main, long? Second)
 /// <summary>Remember the viewer's intent within a series. IDs are only valid in the current file.</summary>
 internal sealed class SubtitleSession
 {
-    private sealed record Choice(string? Language, string? Title, bool External)
+    private enum AudioRole { Main, Commentary, Description }
+
+    private static AudioRole Role(MpvTrack track)
+    {
+        var title = track.Title?.Trim().ToLowerInvariant() ?? "";
+        if (track.Commentary || title.Contains("commentary") || title.Contains("评论") || title.Contains("評論") ||
+            title.Contains("导演解说") || title.Contains("導演解說") || title.Contains("コメンタリー")) return AudioRole.Commentary;
+        if (track.Descriptive || title is "ad" or "dvs" || title.Contains("audio description") || title.Contains("descriptive") ||
+            title.Contains("described") || title.Contains("视障") || title.Contains("視障") || title.Contains("口述影像") ||
+            title.Contains("无障碍") || title.Contains("無障礙")) return AudioRole.Description;
+        return AudioRole.Main;
+    }
+
+    private sealed record Choice(string? Language, string? Title, bool External, AudioRole RoleHint, int? Channels, string? Layout)
     {
         private static string? LanguageOf(MpvTrack track) =>
             track.Language?.Trim().ToLowerInvariant().Replace('_', '-') switch
@@ -69,7 +83,7 @@ internal sealed class SubtitleSession
             };
 
         public static Choice? Of(MpvTrack? track) => track is null ? null :
-            new(LanguageOf(track), track.Title?.Trim(), track.External);
+            new(LanguageOf(track), track.Title?.Trim(), track.External, Role(track), track.Channels, track.Layout);
 
         public long? Find(IReadOnlyList<MpvTrack> tracks, bool secondary, long? exclude = null, string type = "sub")
         {
@@ -78,10 +92,16 @@ internal sealed class SubtitleSession
             foreach (var track in tracks)
             {
                 if (track.Type != type || secondary && !track.IsText || track.Id == exclude) continue;
+                if (type == "audio" && Role(track) != RoleHint) continue;
                 bool title = !string.IsNullOrWhiteSpace(Title) &&
                     string.Equals(track.Title?.Trim(), Title, StringComparison.OrdinalIgnoreCase);
                 if (Language is null ? !title : LanguageOf(track) != Language) continue;
                 int score = 1 + (title ? 2 : 0) + (track.External == External ? 1 : 0);
+                if (type == "audio")
+                {
+                    if (Channels is > 0 && track.Channels == Channels) score += 4;
+                    if (!string.IsNullOrEmpty(Layout) && track.Layout == Layout) score += 8;
+                }
                 if (score > best) (match, best) = (track.Id, score);
             }
             return match;
@@ -96,12 +116,14 @@ internal sealed class SubtitleSession
     private bool _remember;
     public bool PickedHere { get; private set; }
 
-    public void BeginFile((string Server, object? Account, string Title)? scope)
+    public void BeginFile((string Server, object? Account, string Title)? scope, bool verifiedNext = false)
     {
         PickedHere = false;
         if (scope is null || !Equals(_scope, scope))
         {
-            _remember = false;
+            // Only an explicit "all off" can follow a confirmed episode on another library.
+            _remember = verifiedNext && _remember && _main is null && _second is null &&
+                _scope is { } previous && scope is { } next && previous.Server != next.Server;
             _main = _second = _audio = null;
         }
         _scope = scope;

@@ -21,6 +21,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
     {
         if (_closed || _mini || !IsLoaded) return;
+        CancelSingleClick();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menuKeyboard = keyboard;
@@ -109,6 +110,12 @@ internal sealed partial class MpvPlayerPage
                 Toast("画面设置未保存：" + EngineTrialSession.Describe(e));
                 return;
             }
+            var step = key switch
+            {
+                AvoidPeople => PlayStep.Mask, AutoHdr => PlayStep.Hdr, SuperResolution => PlayStep.Rtx,
+                Interpolation => PlayStep.Interpolation, SharpScale => PlayStep.Scaling, _ => PlayStep.ToneMap,
+            };
+            _journal.Record(step, on ? PlayResult.Off : PlayResult.On);
             if (key == AvoidPeople)
             {
                 _avoidPeople = !on;
@@ -119,19 +126,26 @@ internal sealed partial class MpvPlayerPage
         }) with { Detail = detail };
     }
 
-    // The driver compiles the shader after accepting the option. Do not
-    // keep retrying a failed profile when the viewer reopens the player.
+    // An option rejection identifies a specific filter. A generic runtime
+    // shader error cannot identify the culprit, so don't erase other preferences.
     private void ResetPicture(MpvPlayer mpv)
     {
         if (!ReferenceEquals(_mpv, mpv) || !_enhanced) return;
         _enhanced = false;
         try
         {
-            _engine.SetLocal(SharpScale, false);
-            _engine.SetLocal(MapHdr, false);
-            if (_interpolate) _engine.SetLocal(Interpolation, false);
-            AppLog.Write("operation=playback stage=shader outcome=disabled");
-            Toast("显卡未能应用画面增强，重新打开播放器将使用默认画面", 4);
+            if (mpv.ScaleRejected) _engine.SetLocal(SharpScale, false);
+            if (mpv.MappingRejected) _engine.SetLocal(MapHdr, false);
+            if (!mpv.ScaleRejected && !mpv.MappingRejected && _interpolate)
+            {
+                _interpolate = false;
+                _refreshFailed = !mpv.Interpolate(0);
+                _journal.Record(PlayStep.Interpolation, _refreshFailed ? PlayResult.Failed : PlayResult.Fallback);
+                Toast("画面增强异常，本次播放暂停插帧");
+                return;
+            }
+            _journal.Record(PlayStep.Display, PlayResult.Rejected);
+            Toast("播放器未能应用画面增强，请检查画质设置", 4);
         }
         catch (EngineException e) { Toast("画面增强无法使用，未能保存设置：" + EngineTrialSession.Describe(e)); }
     }
@@ -220,6 +234,7 @@ internal sealed partial class MpvPlayerPage
     {
         if (_mpv?.Tracks().Any(t => t.Type == "audio") != true) { Toast("没有可选的音轨"); return; }
         if (_closed || _mini || !IsLoaded) return;
+        CancelSingleClick();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menu.OpenPanel(new PlayerControlPanel(AudioPanel), RectOf(_audioButton.View), keyboard, width: 480);
@@ -275,6 +290,7 @@ internal sealed partial class MpvPlayerPage
         if (!_loaded || _mpv?.SelectAudio(id) != true)
         {
             AppLog.Write($"operation=playback stage=selectAudio outcome=rejected track={id}");
+            _journal.Record(PlayStep.Audio, PlayResult.Rejected);
             Toast("切换音轨失败");
             return;
         }
@@ -288,12 +304,14 @@ internal sealed partial class MpvPlayerPage
         if (_pendingAudio is not { } pending || !_loaded || _mpv is not { } player) return;
         if (pending.Confirmed(player.Tracks()) is { } track)
         {
+            _journal.Record(PlayStep.Audio, PlayResult.Confirmed, Environment.TickCount64 - pending.Started);
             if (pending.Remember) _subtitles.RememberAudio(track);
             if (pending.Announce) Toast("音轨：" + track.Label);
         }
         else
         {
             if (!pending.Expired(Environment.TickCount64)) return;
+            _journal.Record(PlayStep.Audio, PlayResult.Timeout, Environment.TickCount64 - pending.Started);
             AppLog.Write($"operation=playback stage=selectAudio outcome=unconfirmed track={pending.Id}");
             Toast("未能确认音轨切换，已保留原有偏好");
         }
@@ -315,6 +333,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenSubtitleMenu(bool keyboard = false)
     {
         if (_closed || _mini || !IsLoaded) return;
+        CancelSingleClick();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), RectOf(_subtitleButton.View), keyboard, width: 500);
@@ -434,10 +453,12 @@ internal sealed partial class MpvPlayerPage
             : new SubtitlePair(id, id is null || id == current.Second ? null : current.Second);
         if (!next.Apply(() => mpv.Subtitles, mpv.Set))
         {
+            _journal.Record(PlayStep.Subtitle, PlayResult.Rejected);
             Toast("播放器未能切换字幕，请重新选择");
             return false;
         }
         StopTranslation();
+        _journal.Record(PlayStep.Subtitle, next.Main is null && next.Second is null ? PlayResult.Off : PlayResult.Confirmed);
         _subtitles.Remember(tracks.FirstOrDefault(t => t.Id == next.Main), tracks.FirstOrDefault(t => t.Id == next.Second));
         PlaceSubtitles();
         return true;
@@ -524,6 +545,7 @@ internal sealed partial class MpvPlayerPage
     {
         if (_dialog || _closed || !_loaded || _switching || !IsLoaded) return;
         int request = ++_subtitleRequest;
+        CancelSingleClick();
         _dialog = true;
         try
         {
@@ -589,6 +611,7 @@ internal sealed partial class MpvPlayerPage
         if (_context is null) return;
         if (!_engine.DanmakuReady) { Toast("还没有配置弹幕服务器：设置 → 弹幕"); return; }
         if (_closed || _mini || !IsLoaded) return;
+        CancelSingleClick();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menu.OpenPanel(new PlayerControlPanel(DanmakuPanel), RectOf(_danmakuButton.View), keyboard, width: 500);
@@ -599,7 +622,15 @@ internal sealed partial class MpvPlayerPage
     {
         if (_context is not { } context) return;
         var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
-        p.Header("弹幕", _danmakuTrack is { } track ? $"{track.Source} · {track.Comments.Length} 条" : DanmakuStatus);
+        var status = _comments.Status is { } note ? $" · {note}" : "";
+        p.Header("弹幕", _danmakuTrack is { } track ? $"{track.Source} · {track.Comments.Length} 条{status}" : DanmakuStatus);
+        if (_comments.RetryKeys is { Length: > 0 } retry)
+            p.Command(PlayerIcons.Refresh, $"只重试失败的弹幕源（{retry.Length}）", _button =>
+            {
+                if (!ReferenceEquals(retry, _comments.RetryKeys)) return;
+                _menu.CloseAll();
+                _ = LoadDanmaku(context, target, () => _engine.MatchDanmaku(target, retry: retry), announce: true);
+            }, opens: false);
         if (_danmakuTrack is not null) p.Toggle("显示弹幕", null, DanmakuOn, () => { ToggleDanmaku(); p.Refresh(); });
         var avoid = Setting(AvoidPeople, "AI 弹幕防遮挡", "本机识别画面中的人物，不上传画面");
         p.Toggle(avoid.Label, avoid.Detail, avoid.Ticked == true, () => { avoid.Run?.Invoke(); p.Refresh(); });
@@ -638,6 +669,7 @@ internal sealed partial class MpvPlayerPage
             Title = "搜索弹幕", Content = box, PrimaryButtonText = "搜索", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,
         });
+        CancelSingleClick();
         _dialog = true;
         ShowPointer(true);
         try
@@ -781,6 +813,7 @@ internal sealed partial class MpvPlayerPage
 
     private void OpenPanel(PlayerPanel panel)
     {
+        CancelSingleClick();
         ClosePanel();
         _panel = panel;
         if (panel is PlayerSourcesPanel)

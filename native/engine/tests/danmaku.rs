@@ -411,7 +411,7 @@ async fn a_ready_backup_only_wins_if_the_preferred_server_misses() {
     for preferred_matches in [true, false] {
         let (ready, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(wait);
-        let (backup, _) = serve(Box::new(move |request| {
+        let (backup, requests) = serve(Box::new(move |request| {
             let reply = server(request);
             if request.target.ends_with("/match") {
                 ready.send(()).unwrap();
@@ -437,6 +437,13 @@ async fn a_ready_backup_only_wins_if_the_preferred_server_misses() {
             .await
             .unwrap()
             .unwrap();
+        if preferred_matches {
+            assert!(!requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.target.contains("/comment/")));
+        }
         let winner = if preferred_matches { primary } else { backup };
         assert_eq!(track.server, format!("{winner}/{TOKEN}"));
     }
@@ -849,4 +856,134 @@ async fn a_failed_name_match_does_not_mask_a_later_comment_error() {
     assert!(
         matches!(danmaku_rematch(cfg, target).await, Err(Error::ServerError(e)) if e.contains("comment/1") && e.contains("503"))
     );
+}
+
+#[tokio::test]
+async fn source_report_distinguishes_empty_filtered_and_failed_and_retries_only_failed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use viora_engine::danmaku::{danmaku_report, DanmakuOutcome::*};
+    let down = Arc::new(AtomicBool::new(true));
+    let unavailable = down.clone();
+    let (base, seen) = serve(Box::new(move |r| {
+        let key = r.target.split('/').nth(1).unwrap();
+        if key == "error" && unavailable.load(Ordering::Relaxed) {
+            return (503, "{}".into());
+        }
+        let reply = if r.target.ends_with("/match") {
+            json!({"isMatched":true,"matches":[{"episodeId":1002,"animeTitle":"天外(2024)","episodeTitle":"第2集"}]})
+        } else if r.target.contains("/comment/") {
+            match key {
+                "filtered" => comments(3, "剧透"),
+                "empty" => comments(0, ""),
+                "error" => comments(5, "ok"),
+                _ => panic!("unexpected source"),
+            }
+        } else {
+            json!({"animes":[]})
+        };
+        (200, reply.to_string())
+    }));
+    let mut cfg = config(&base);
+    cfg.max_count = 2;
+    let t = danmaku_target("srv".into(), episode("天外", 1, 2));
+    let store = Store::in_memory().unwrap();
+    let mut retry = Vec::new();
+    for paths in [["error", "empty"], ["empty", "error"]] {
+        cfg.servers = paths.map(|p| format!("{base}/{p}")).to_vec();
+        let report = danmaku_report(store.clone(), cfg.clone(), t.clone(), false, vec![])
+            .await
+            .unwrap();
+        assert!(report.track.unwrap().comments.is_empty());
+        assert_eq!(report.sources.len(), 2);
+        retry.clear();
+        for (path, source) in paths.iter().zip(&report.sources) {
+            assert!(!source.key.contains(&base));
+            if *path == "error" {
+                assert!(source.retryable);
+                assert_eq!(source.outcome, Failed);
+                assert_eq!(source.error_code.as_deref(), Some("ServerError"));
+                retry.push(source.key.clone());
+            } else {
+                assert_eq!(source.outcome, Empty);
+                assert!(!source.retryable);
+            }
+        }
+    }
+    cfg.servers = vec![format!("{base}/filtered")];
+    let filtered = danmaku_report(store.clone(), cfg.clone(), t.clone(), false, vec![])
+        .await
+        .unwrap();
+    let first = &filtered.sources[0];
+    assert_eq!(
+        (first.outcome, first.raw_count, first.filtered_count),
+        (Filtered, 3, 3)
+    );
+    assert!(!first.retryable && filtered.track.unwrap().comments.is_empty());
+    // A removed source cannot be re-enabled by an old retry button.
+    down.store(false, Ordering::Relaxed);
+    seen.lock().unwrap().clear();
+    let removed = danmaku_report(store.clone(), cfg.clone(), t.clone(), false, retry.clone())
+        .await
+        .unwrap();
+    assert!(removed.sources.is_empty() && seen.lock().unwrap().is_empty());
+    cfg.servers.push(format!("{base}/error"));
+    let recovered = danmaku_report(store, cfg, t, false, retry).await.unwrap();
+    assert_eq!(recovered.sources.len(), 1);
+    assert_eq!(recovered.sources[0].outcome, Ready);
+    let track = recovered.track.unwrap();
+    // Thinning is independent of text filtering.
+    assert_eq!(
+        (track.raw_count, track.filtered_count, track.comments.len()),
+        (5, 0, 2)
+    );
+    assert!(seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.target.starts_with("/error/")));
+}
+
+#[tokio::test]
+async fn a_stalled_match_or_download_allows_one_verified_backup_never_a_mixed_track() {
+    use viora_engine::danmaku::{danmaku_report, DanmakuOutcome};
+    for stalled in ["match", "comment"] {
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (primary, _) = serve(Box::new(move |r| {
+            if r.target.contains(stalled) {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(8));
+            }
+            server(r)
+        }));
+        let (other, seen) = serve(Box::new(|r| {
+            if r.target.ends_with("/match") {
+                return (200,json!({"isMatched":true,"matches":[{"episodeId":1002,"animeTitle":"天外","episodeTitle":"第2集"}]}).to_string());
+            }
+            (200, comments(3, "备用").to_string())
+        }));
+        let mut cfg = config(&primary);
+        cfg.servers
+            .extend(["a", "b", "c"].map(|key| format!("{other}/{key}")));
+        let target = danmaku_target("srv".into(), episode("天外", 1, 2));
+        let report = tokio::time::timeout(
+            Duration::from_secs(4),
+            danmaku_report(Store::in_memory().unwrap(), cfg, target, false, vec![]),
+        )
+        .await
+        .expect("a blocked source cannot delay a matching standby forever")
+        .unwrap();
+        let _ = release.send(());
+        assert_eq!(report.sources[0].outcome, DanmakuOutcome::Skipped);
+        let track = report.track.unwrap();
+        assert_eq!(track.comments.len(), 3);
+        assert!(track.comments.iter().all(|c| c.text.starts_with("备用")));
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.target.contains("/comment/"))
+                .count(),
+            1
+        );
+    }
 }

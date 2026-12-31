@@ -7,7 +7,9 @@
 //! the status, length and range headers back. Nothing else on the machine can
 //! use it without the path, and the headers never leave the engine.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,17 +21,105 @@ use crate::models::PlaybackRequest;
 use crate::{ClientIdentity, Error};
 
 /// Response headers the player needs; everything else stays upstream.
-const PASSED: [&str; 6] = [
+const PASSED: [&str; 7] = [
     "content-type",
     "content-length",
     "content-range",
     "accept-ranges",
     "last-modified",
     "etag",
+    "retry-after",
 ];
 const MAX_REQUEST_HEAD: usize = 16 * 1024;
 /// Marks a playlist entry that was an absolute path on the server.
 const ROOT: &str = "_root/";
+
+// Per upstream, including its media source query. A new relay can be opened
+// during player recovery. Keep neither playback URLs nor credentials here.
+static COOLDOWNS: LazyLock<Mutex<HashMap<u64, Instant>>> = LazyLock::new(Default::default);
+
+fn source_key(url: &str) -> u64 {
+    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    KEYS.hash_one(url)
+}
+
+#[uniffi::export]
+pub fn stream_retry_seconds(url: String) -> u32 {
+    remaining(source_key(&url))
+}
+
+fn remaining(key: u64) -> u32 {
+    let mut cooldowns = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(until) = cooldowns.get(&key) {
+        let ms = until.saturating_duration_since(Instant::now()).as_millis();
+        if ms > 0 {
+            return ms.div_ceil(1000) as u32;
+        }
+        cooldowns.remove(&key);
+    }
+    0
+}
+
+fn retry_delay(value: &str, now_ms: i64) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    // HTTP-date in IMF-fixdate format, e.g. Wed, 21 Oct 2015 07:28:00 GMT.
+    let mut words = value.split_ascii_whitespace();
+    words.next()?.strip_suffix(',')?;
+    let day = words.next()?;
+    let month = words.next()?;
+    let m = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|s| *s == month)?
+        + 1;
+    let year = words.next()?;
+    let time = words.next()?;
+    if words.next()? != "GMT" || words.next().is_some() {
+        return None;
+    }
+    let at = crate::time::parse_iso_ms(&format!("{year}-{m:02}-{day}T{time}Z"))?;
+    Some((at.saturating_sub(now_ms).max(0) as u64).div_ceil(1000))
+}
+
+fn throttle(key: u64, response: &mut reqwest::Response) {
+    let reported = response
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| retry_delay(s, crate::net::now_ms()));
+    let seconds = reported.unwrap_or(5).clamp(1, 120);
+    if reported != Some(seconds) {
+        response.headers_mut().insert("retry-after", seconds.into());
+    }
+    let mut cooldowns = COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    cooldowns.retain(|_, until| *until > now);
+    if cooldowns.len() >= 128 && !cooldowns.contains_key(&key) {
+        if let Some((&oldest, _)) = cooldowns.iter().min_by_key(|(_, t)| **t) {
+            cooldowns.remove(&oldest);
+        }
+    }
+    let until = now + Duration::from_secs(seconds);
+    cooldowns
+        .entry(key)
+        .and_modify(|end| *end = (*end).max(until))
+        .or_insert(until);
+    drop(cooldowns);
+    log::emit(
+        Level::Warn,
+        &format!("operation=local_stream outcome=rateLimited status=429 retrySeconds={seconds}"),
+    );
+}
+
+async fn rate_limited(socket: &mut TcpStream, seconds: u32) -> std::io::Result<()> {
+    let head = format!("HTTP/1.1 429 Too Many Requests\r\nretry-after: {seconds}\r\ncontent-length: 0\r\nConnection: close\r\n\r\n");
+    socket.write_all(head.as_bytes()).await?;
+    socket.shutdown().await
+}
 
 /// Resolve each playlist against its own final URL, including nested redirects.
 /// Only resources on the original server may go back through the header relay.
@@ -131,11 +221,7 @@ pub async fn preloaded_stream(
     let valid = !head.bytes.is_empty()
         && head.bytes.len() <= 1024 * 1024
         && head.size > head.bytes.len() as i64
-        && head.etag.len() > 2
-        && head.etag.starts_with('"')
-        && head.etag.ends_with('"')
-        && !head.etag[1..head.etag.len() - 1].contains('"')
-        && reqwest::header::HeaderValue::from_str(&head.etag).is_ok()
+        && crate::net::strong_etag(&head.etag)
         && reqwest::header::HeaderValue::from_str(&head.content_type).is_ok()
         && head.content_type.starts_with("video/");
     open_stream(request, identity, valid.then_some(head)).await
@@ -179,11 +265,12 @@ async fn open_stream(
     let url = format!("http://127.0.0.1:{port}{path}");
     let shared = Arc::new(Relay {
         http,
+        key: source_key(&request.url),
         upstream,
         headers: request.headers,
         prefix: format!("/{token}/"),
         path,
-        head: Mutex::new(head.map(|data| (Instant::now(), data))),
+        head: Mutex::new(head.map(|data| (Instant::now(), Arc::new(data)))),
     });
     let task = tokio::spawn(async move {
         // Reap completed HLS segments as we go. Dropping this set on stop
@@ -211,13 +298,14 @@ async fn open_stream(
 
 struct Relay {
     http: reqwest::Client,
+    key: u64,
     upstream: url::Url,
     headers: Vec<crate::models::Header>,
     /// `/<token>/`: an HLS playlist's relative entries (segments, variant
     /// lists) come back under it and go to the same place beside `upstream`.
     prefix: String,
     path: String,
-    head: Mutex<Option<(Instant, StreamPrefix)>>,
+    head: Mutex<Option<(Instant, Arc<StreamPrefix>)>>,
 }
 
 impl Relay {
@@ -270,45 +358,76 @@ impl Relay {
     /// normal open-ended read, validate the suffix *before* writing anything
     /// so a changed file or a server ignoring Range can use the ordinary path.
     async fn handoff(&self, socket: &mut TcpStream, range: Option<&str>) -> std::io::Result<bool> {
-        let Some((at, head)) = self.head.lock().unwrap().take() else {
-            return Ok(false);
-        };
-        let len = head.bytes.len();
-        let size = head.size;
-        let mut last = size - 1;
-        if let Some(value) = range {
-            let Some(end) = value.strip_prefix("bytes=0-") else {
+        let (head, start, last) = {
+            let mut slot = self.head.lock().unwrap();
+            let Some((at, head)) = slot.as_ref() else {
                 return Ok(false);
             };
-            if !end.is_empty() {
-                let Ok(end) = end.parse::<i64>() else {
+            let (start, last) = if let Some(value) = range {
+                let Some((start, end)) =
+                    value.strip_prefix("bytes=").and_then(|r| r.split_once('-'))
+                else {
                     return Ok(false);
                 };
-                if end < 0 || end >= size {
+                let (Ok(start), Ok(last)) = (
+                    start.parse::<i64>(),
+                    if end.is_empty() {
+                        Ok(head.size - 1)
+                    } else {
+                        end.parse::<i64>()
+                    },
+                ) else {
+                    return Ok(false);
+                };
+                if start < 0 || start > last || last >= head.size {
                     return Ok(false);
                 }
-                last = end;
-            }
-        }
-        let count = last + 1;
-        let suffix = if count > len as i64 {
-            let end = if last == size - 1 {
-                String::new()
+                (start, last)
             } else {
-                last.to_string()
+                (0, head.size - 1)
             };
+            if start == 0 && last == head.size - 1 {
+                // Exactly one continuous reader may combine the head with a validated suffix.
+                (slot.take().unwrap().1, start, last)
+            } else if last < head.bytes.len() as i64
+                && at.elapsed() < Duration::from_millis(head.fresh_ms.min(30_000).into())
+            {
+                // Only borrow the same allocation for fresh, bounded probes. Never hold
+                // the lock across a network await or let a tail read consume the head.
+                (Arc::clone(head), start, last)
+            } else {
+                return Ok(false);
+            }
+        };
+        let size = head.size;
+        let len = head.bytes.len();
+        let count = last - start + 1;
+        let suffix = if last >= len as i64 {
             let response = self
                 .get(self.upstream.clone(), false)
-                .header("Range", format!("bytes={len}-{end}"))
+                .header("Range", format!("bytes={len}-"))
                 .header("If-Range", &head.etag)
                 .send()
                 .await;
-            let Ok(r) = response else { return Ok(false) };
+            let Ok(mut r) = response else {
+                return Ok(false);
+            };
+            if r.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                throttle(self.key, &mut r);
+                Self::forward(socket, r, false).await?;
+                return Ok(true);
+            }
+            // A changed validator returns the entire new file. A full GET
+            // can use it as-is without issuing a second full request.
+            if range.is_none() && r.status() == reqwest::StatusCode::OK {
+                Self::forward(socket, r, false).await?;
+                return Ok(true);
+            }
             let headers = r.headers();
             if r.status() != reqwest::StatusCode::PARTIAL_CONTENT
                 || r.url() != &self.upstream
                 || headers.contains_key("content-encoding")
-                || headers.get("etag").is_none_or(|tag| tag != &head.etag)
+                || crate::net::response_etag(&r) != Some(head.etag.as_str())
                 || headers
                     .get("content-range")
                     .is_none_or(|v| v != &format!("bytes {len}-{last}/{size}"))
@@ -321,25 +440,27 @@ impl Relay {
                 return Ok(false);
             }
             Some(r)
-        } else if at.elapsed() < Duration::from_millis(head.fresh_ms.min(30_000).into()) {
-            None
         } else {
-            return Ok(false);
+            None
         };
         let status = if range.is_some() {
-            format!("206 Partial Content\r\ncontent-range: bytes 0-{last}/{size}")
+            format!("206 Partial Content\r\ncontent-range: bytes {start}-{last}/{size}")
         } else {
             "200 OK".to_owned()
         };
         let header = format!("HTTP/1.1 {status}\r\ncontent-type: {}\r\ncontent-length: {count}\r\netag: {}\r\naccept-ranges: bytes\r\nConnection: close\r\n\r\n", head.content_type, head.etag);
         socket.write_all(header.as_bytes()).await?;
-        let used = count.min(len as i64) as usize;
-        socket.write_all(&head.bytes[..used]).await?;
-        log::emit(
-            Level::Info,
-            &format!("operation=preload stage=handoff outcome=hit copied={used}"),
-        );
+        let prefix = &head.bytes[start as usize..(last + 1).min(len as i64) as usize];
+        socket.write_all(prefix).await?;
         if let Some(response) = suffix {
+            log::emit(
+                Level::Info,
+                &format!(
+                    "operation=preload stage=handoff outcome=hit copied={}",
+                    prefix.len()
+                ),
+            );
+            drop(head);
             Self::body(socket, response).await?;
         }
         socket.shutdown().await?;
@@ -360,6 +481,10 @@ impl Relay {
             "HEAD" => true,
             _ => return reply(&mut socket, "405 Method Not Allowed").await,
         };
+        let wait = remaining(self.key);
+        if wait > 0 {
+            return rate_limited(&mut socket, wait).await;
+        }
         let range = lines
             .filter_map(|l| l.split_once(':'))
             .find(|(k, _)| k.trim().eq_ignore_ascii_case("range"))
@@ -372,7 +497,7 @@ impl Relay {
         if let Some(r) = &range {
             req = req.header("Range", r);
         }
-        let response = match req.send().await {
+        let mut response = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 // The error text can hold the URL (and its token): name the host only.
@@ -394,6 +519,17 @@ impl Relay {
             }
         };
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            throttle(self.key, &mut response);
+        }
+        if target == self.path && status.is_success() && response.headers().contains_key("etag") {
+            let mut slot = self.head.lock().unwrap();
+            if slot.as_ref().is_some_and(|(_, head)| {
+                crate::net::response_etag(&response) != Some(head.etag.as_str())
+            }) {
+                *slot = None;
+            }
+        }
         let playlist = !head_only
             && status.is_success()
             && (response.url().path().ends_with(".m3u8")
@@ -431,6 +567,15 @@ impl Relay {
             socket.write_all(body.as_bytes()).await?;
             return socket.shutdown().await;
         }
+        Self::forward(&mut socket, response, head_only).await
+    }
+
+    async fn forward(
+        socket: &mut TcpStream,
+        response: reqwest::Response,
+        head_only: bool,
+    ) -> std::io::Result<()> {
+        let status = response.status();
         let mut out = format!(
             "HTTP/1.1 {} {}\r\n",
             status.as_u16(),
@@ -444,7 +589,7 @@ impl Relay {
         out.push_str("Connection: close\r\n\r\n");
         socket.write_all(out.as_bytes()).await?;
         if !head_only {
-            Self::body(&mut socket, response).await?;
+            Self::body(socket, response).await?;
         }
         socket.shutdown().await
     }
@@ -494,4 +639,18 @@ async fn reply(socket: &mut TcpStream, status: &str) -> std::io::Result<()> {
         )
         .await?;
     socket.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_accepts_http_dates_rounding_up_and_rejects_bad_dates() {
+        let now = crate::time::parse_iso_ms("2015-10-21T07:27:43.500Z").unwrap();
+        assert_eq!(retry_delay("Wed, 21 Oct 2015 07:28:00 GMT", now), Some(17));
+        assert_eq!(retry_delay("Wed, 21 Oct 2015 07:27:43 GMT", now), Some(0));
+        assert_eq!(retry_delay("Wed, 31 Feb 2015 07:28:00 GMT", now), None);
+        assert_eq!(retry_delay("-2", now), None);
+    }
 }

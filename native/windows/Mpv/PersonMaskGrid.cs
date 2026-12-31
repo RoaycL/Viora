@@ -11,11 +11,33 @@ internal sealed class PersonMaskGrid
     internal int Generation { get; }
     internal long CapturedMs { get; }
     internal bool Occupied { get; }
+    internal long PositionMs { get; }
 
-    internal PersonMaskGrid(ReadOnlySpan<float> person, int generation, long captured)
+    // Age from the GPU capture, not from the completion of model inference.
+    // The media clock advances faster than wall time at 2x.
+    internal bool Fresh(int generation, long now, long positionMs) =>
+        Generation == generation && now - CapturedMs is >= 0 and <= 500 &&
+        positionMs - PositionMs is >= -80 and <= 400;
+
+    // Sparse 16x16 green-channel comparison before replacing the previous sample.
+    // A large scene change invalidates its mask even before the next inference.
+    internal static bool Cut(ReadOnlySpan<byte> previous, ReadOnlySpan<byte> next)
+    {
+        int changed = 0;
+        for (int y = 6; y < 192; y += 12)
+            for (int x = 6; x < 192; x += 12)
+            {
+                int index = (y * 192 + x) * 4 + 1;
+                if (Math.Abs(previous[index] - next[index]) > 55 && ++changed >= 96) return true;
+            }
+        return false;
+    }
+
+    internal PersonMaskGrid(ReadOnlySpan<float> person, int generation, long captured, long positionMs = 0)
     {
         Generation = generation;
         CapturedMs = captured;
+        PositionMs = positionMs;
         for (int y = 0; y < Side; y++)
         {
             ulong bits = 0;

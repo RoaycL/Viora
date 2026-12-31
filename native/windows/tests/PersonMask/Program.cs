@@ -12,14 +12,14 @@ Check(detected.Occupied && (detected.Blocked(70, 16, 192) & (1UL << 32)) != 0, "
 Check((detected.Blocked(160, 12, 192) & (1UL << 32)) != 0, "protect torso");
 Check((detected.Blocked(20, 16, 192) & 3) == 0, "leave background visible");
 Check(!(await Evaluate(blank)).Occupied, "release mask on scene change");
-mask.Submit(portrait, 192, 192);
+mask.Submit(portrait, 192, 192, Environment.TickCount64, 0);
 mask.Clear();
 await Wait();
 Check(mask.Current == null, "clear discards an in-flight detection after seek");
 await Evaluate(portrait);
 await Task.Delay(850);
 Check(mask.Current == null, "expire stale mask without another frame");
-mask.Submit(portrait, 192, 192);
+mask.Submit(portrait, 192, 192, Environment.TickCount64, 0);
 mask.Dispose();
 mask.Dispose();
 await Task.Delay(150);
@@ -45,7 +45,7 @@ async Task<PersonMaskGrid> Evaluate(byte[] frame)
     mask.Clear();
     while (watch.Elapsed < TimeSpan.FromSeconds(15))
     {
-        mask.Submit(frame, 192, 192);
+        mask.Submit(frame, 192, 192, Environment.TickCount64, 0);
         await Wait();
         if (mask.Current is { } grid) return grid;
     }

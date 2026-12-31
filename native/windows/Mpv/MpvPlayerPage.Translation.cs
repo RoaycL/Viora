@@ -1,7 +1,6 @@
 #if VIORA_ENGINE
 using System;
 using System.Linq;
-using System.Net.Http;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -12,6 +11,7 @@ namespace Viora.WinUI.Mpv;
 internal sealed partial class MpvPlayerPage
 {
     private SubtitleTranslator? _translator;
+    private long _translationCue;
     private string? TranslationText { get; set; }
 
     private void TranslationMenu(PlayerControlPanel panel)
@@ -41,6 +41,7 @@ internal sealed partial class MpvPlayerPage
         }
         var current = _stream;
         var request = _subtitleRequest;
+        CancelSingleClick();
         _dialog = true;
         try
         {
@@ -99,23 +100,26 @@ internal sealed partial class MpvPlayerPage
     private async Task TranslateLine(string text)
     {
         if (_translator is not { } active) return;
+        var cue = ++_translationCue;
         try
         {
             TranslationText = "";
             PlaceSubtitles();
             var translated = await active.Translate(text);
-            if (translated is null || !ReferenceEquals(active, _translator) || _closed) return;
+            if (translated is null || cue != _translationCue || !ReferenceEquals(active, _translator) || _closed) return;
             TranslationText = translated;
             PlaceSubtitles();
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            if (!ReferenceEquals(active, _translator) || _closed) return;
+            if (cue != _translationCue || !ReferenceEquals(active, _translator) || _closed) return;
+            var stop = active.ShouldStop(e);
+            AppLog.Write($"operation=subtitle_translation stage=request outcome={(stop ? "stopped" : "skipped")} failures={active.ConsecutiveFailures} errorCode={e.GetType().Name}");
+            if (!stop) return;
             StopTranslation();
             _menu.RefreshPanel(SubtitlePanel);
-            AppLog.Write($"operation=subtitle_translation stage=request outcome=failed errorCode={e.GetType().Name}");
-            Toast(e is HttpRequestException or TaskCanceledException
-                ? "本机翻译服务不可用，请检查端口和模型名称" : "翻译服务返回异常，已恢复原字幕", 5);
+            Toast(SubtitleTranslator.ConfigurationError(e)
+                ? "翻译配置不可用，请检查本机服务端口和模型名称后重新开启" : "连续 3 句翻译失败，已恢复原字幕，可在字幕面板重新开启", 5);
         }
     }
 

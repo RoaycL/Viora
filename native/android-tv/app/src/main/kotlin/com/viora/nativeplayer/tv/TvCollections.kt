@@ -232,7 +232,16 @@ internal class SearchPage(app: EngineTvActivity) : TvPage(app) {
         if (titles.isEmpty()) return
         message.addView(app.text(28, face = Tv.BOLD, value = "最近搜索"), linear(top = 12, bottom = 12))
         for (pair in titles.chunked(2)) message.addView(app.row {
-            for (title in pair) addView(Chip(app, title, icon = Icon.HISTORY) { search(title) }, linear(544, end = 16))
+            for (title in pair) {
+                addView(Chip(app, title, icon = Icon.HISTORY) { search(title) }, linear(444, end = 4))
+                addView(Chip(app, "删除", high = 48, size = 18) {
+                    run("删除搜索记录失败：") {
+                        browser.forgetSearches(title)
+                        box.box.requestFocus()
+                        reset("")
+                    }
+                }.apply { contentDescription = "删除搜索记录 $title" }, linear(96, end = 16))
+            }
         }, linear(top = 16))
         message.addView(Chip(app, "清除历史", high = 48, size = 20) {
             run("清除历史失败：") {
@@ -377,6 +386,7 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
     private val speed = PillButton(app, "", Icon.SPEED) { chooseLimit() }
     private val pause = PillButton(app, "", Icon.PAUSE_CIRCLE_OUTLINE) { run { browser.setPauseWhilePlaying(!browser.pauseWhilePlaying, app.downloadDir); draw() } }
     private val blocks = HashMap<String, Block>()
+    private var active: DownloadEntry? = null
     private var empty: View? = null
     private val waiting = AtomicBoolean()
 
@@ -390,6 +400,13 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
         app.downloadDir.mkdirs()
         // The downloader speaks from its own threads, many times a second.
         browser.downloads(app.downloadDir).setListener(object : DownloadListener {
+            override fun progress(id: String, received: Long, total: Long?) {
+                view.post {
+                    val entry = active ?: return@post
+                    if (entry.id == id && view.isAttachedToWindow)
+                        blocks[id]?.let { fill(it, entry.copy(received = received, total = total)) }
+                }
+            }
             override fun changed() {
                 if (waiting.getAndSet(true)) return
                 view.postDelayed({ waiting.set(false); if (view.isAttachedToWindow) draw() }, 300)
@@ -415,6 +432,7 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
     internal fun draw() {
         val queue = browser.downloads(app.downloadDir)
         val entries = browser.downloadsShown(app.downloadDir)
+        active = entries.firstOrNull { it.state == DownloadState.DOWNLOADING }
         note.noteText(if (entries.isEmpty()) "在详情页按「下载」，没有网络时也能在这里看" else "已下载 ${entries.count { it.state == DownloadState.DONE }} 个 · 共 ${entries.size} 个")
         speed.label = "限速：${limit(queue.speedLimit())}"
         pause.label = "播放时暂停下载：${if (browser.pauseWhilePlaying) "开" else "关"}"

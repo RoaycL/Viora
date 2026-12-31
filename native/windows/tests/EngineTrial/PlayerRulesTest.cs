@@ -10,6 +10,31 @@ internal static class PlayerRulesTest
 
     public static void Run(Action<bool, string> check)
     {
+        foreach (var count in new[] { 12, 150, 1000 })
+        foreach (var anchor in new[] { 0, count / 2, count - 1 })
+        {
+            var (begin, end) = PlayerRules.VisibleCards(Math.Min(anchor * 424, count * 424 - 2240), 2240, 424, count);
+            check(begin >= 0 && begin <= anchor && anchor < end && end <= count && end - begin <= 11,
+                $"realize the selected episode and bounded overscan at {anchor}/{count}");
+        }
+        var same = Item("a", ItemKind.Movie, "同名", year: 2020) with { TmdbId = "1024", AddedMs = 50, CommunityRating = 0 };
+        var copies = new[] {
+            new ServerItem("a", same with { UserData = new UserData(0, true, true, null) }),
+            new ServerItem("b", same with { Id = "b", UserData = new UserData(2500, false, true, null) }),
+        };
+        check(EngineTrialSession.FilterFavorites(copies, null, false) is [{ Copies.Length: 2 } both] &&
+            EngineTrialSession.ProgressDiffers(both) &&
+            EngineTrialSession.FilterFavorites(copies, "b", true) is [{ Copies: [{ ServerId: "b" }] }] &&
+            EngineTrialSession.FilterFavorites(copies, "a", true).Length == 0,
+            "a played favorite cannot mask its unfinished copy in another library");
+        MediaItem[] tied = [same with { Id = "b" }, same, same with { Id = "0", CommunityRating = null }];
+        foreach (var sort in Enum.GetValues<LibrarySort>())
+        {
+            var sorted = EngineTrialSession.WallOrder(tied, sort);
+            check(sorted.SequenceEqual(EngineTrialSession.WallOrder(tied.Reverse().ToArray(), sort)) &&
+                (sort != LibrarySort.Rating || sorted is [{ Id: "a" }, { Id: "b" }, { Id: "0" }]),
+                $"stable library order when names and dates coincide and ratings are absent ({sort})");
+        }
         check(PlayerRules.CommentHeight(0, 100, 1, 0) == 1 && PlayerRules.CommentHeight(.25, 100, 1, 0) == .75,
             "comments regain the full picture when the controls and subtitles are hidden");
         check(PlayerRules.CommentHeight(.1, 85, 1.5, 2) is > .67 and < .68 &&

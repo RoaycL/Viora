@@ -461,10 +461,10 @@ internal sealed partial class EngineTrialSession
 
     public Task<DanmakuEpisode[]> DanmakuEpisodesOf(DanmakuAnime anime) => VioraEngineMethods.DanmakuEpisodes(anime);
 
-    public async Task<DanmakuTrack?> DownloadDanmaku(DanmakuAnime anime, DanmakuEpisode episode)
+    public async Task<DanmakuReport?> DownloadDanmaku(DanmakuAnime anime, DanmakuEpisode episode)
     {
         var config = DanmakuSources() ?? throw new InvalidOperationException("还没有配置弹幕服务器");
-        return await VioraEngineMethods.DanmakuLoad(config, anime.Server, episode.EpisodeId, $"{anime.Title} · {episode.Title}");
+        return new(await VioraEngineMethods.DanmakuLoad(config, anime.Server, episode.EpisodeId, $"{anime.Title} · {episode.Title}"), []);
     }
 
     public void RememberDanmaku(DanmakuTarget target, DanmakuAnime anime, DanmakuEpisode episode, int index, long shift)

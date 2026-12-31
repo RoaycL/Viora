@@ -9,11 +9,10 @@ using Windows.AI.MachineLearning;
 namespace Viora.WinUI.Mpv;
 
 /// <summary>One local Windows ML session per active player. Never queue video behind inference.</summary>
-internal sealed class PersonMask : IDisposable
+internal sealed class PersonMask(Func<long>? clock = null) : IDisposable
 {
     private const int Idle = 0, Busy = 1, Stopped = 2;
     private const int Side = 192, Pixels = Side * Side;
-    private const long ExpiryMs = 750;
     private readonly byte[] _bgra = new byte[Pixels * 4];
     private int _state, _generation;
     private volatile string? _failure;
@@ -22,26 +21,26 @@ internal sealed class PersonMask : IDisposable
 
     internal bool CanAccept => Volatile.Read(ref _state) == Idle;
     internal PersonMaskGrid? Current => Volatile.Read(ref _frame) is { } frame &&
-        frame.Generation == Volatile.Read(ref _generation) &&
-        Environment.TickCount64 - frame.CapturedMs <= ExpiryMs ? frame : null;
+        frame.Fresh(Volatile.Read(ref _generation), Environment.TickCount64, clock?.Invoke() ?? 0) ? frame : null;
 
     internal string Status => _failure ?? (Current switch
     {
-        { Occupied: true } => "正在避让人物",
+        { Occupied: true } frame => $"正在避让人物 · {Environment.TickCount64 - frame.CapturedMs} ms",
         { } => "未检测到人物",
-        _ => "等待画面",
+        _ => "等待新画面 · 优先使用边缘",
     });
 
     // The D3D11 sampler stretches the entire presented image, including bars.
     // The render thread can reuse its buffer immediately after this copy.
-    internal void Submit(byte[] bgra, int width, int height)
+    internal void Submit(byte[] bgra, int width, int height, long captured, long positionMs)
     {
         if (width != Side || height != Side || bgra.Length != _bgra.Length) return;
         int generation = Volatile.Read(ref _generation);
         if (Interlocked.CompareExchange(ref _state, Busy, Idle) != Idle) return;
-        long captured = Environment.TickCount64;
+        if (Volatile.Read(ref _frame) != null && PersonMaskGrid.Cut(_bgra, bgra))
+            Volatile.Write(ref _frame, null);
         bgra.CopyTo(_bgra, 0);
-        _ = Task.Run(() => Analyze(generation, captured));
+        _ = Task.Run(() => Analyze(generation, captured, positionMs));
     }
 
     internal void Clear()
@@ -50,14 +49,14 @@ internal sealed class PersonMask : IDisposable
         Volatile.Write(ref _frame, null);
     }
 
-    private void Analyze(int generation, long captured)
+    private void Analyze(int generation, long captured, long positionMs)
     {
         try
         {
             if (generation != Volatile.Read(ref _generation)) return;
             _segmenter ??= new Segmenter();
-            if (generation != Volatile.Read(ref _generation) || Environment.TickCount64 - captured > ExpiryMs) return;
-            var frame = _segmenter.Evaluate(_bgra, generation, captured);
+            if (generation != Volatile.Read(ref _generation) || Environment.TickCount64 - captured > 500) return;
+            var frame = _segmenter.Evaluate(_bgra, generation, captured, positionMs);
             if (generation == Volatile.Read(ref _generation)) Volatile.Write(ref _frame, frame);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -144,7 +143,7 @@ internal sealed class PersonMask : IDisposable
             return options;
         }
 
-        internal PersonMaskGrid Evaluate(byte[] bgra, int generation, long captured)
+        internal PersonMaskGrid Evaluate(byte[] bgra, int generation, long captured, long positionMs)
         {
             var rgb = MemoryMarshal.Cast<byte, float>(_rgb.AsSpan());
             for (int p = 0; p < Pixels; p++)
@@ -155,7 +154,7 @@ internal sealed class PersonMask : IDisposable
             }
             _session.Evaluate(_binding, string.Empty);
             var output = MemoryMarshal.Cast<byte, float>(_scores);
-            return new PersonMaskGrid(output[Pixels..], generation, captured);
+            return new PersonMaskGrid(output[Pixels..], generation, captured, positionMs);
         }
 
         public void Dispose()

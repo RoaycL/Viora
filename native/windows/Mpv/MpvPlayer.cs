@@ -17,7 +17,9 @@ namespace Viora.WinUI.Mpv;
 internal sealed unsafe class MpvPlayer : IDisposable
 {
     private const ulong ObsPosition = 1, ObsDuration = 2, ObsPause = 3, ObsCache = 4, ObsBuffering = 5, ObsSpeed = 6,
-        ObsTracks = 9, ObsEof = 10, ObsSecondText = 11, ObsMainText = 12;
+        ObsTracks = 9, ObsEof = 10, ObsSecondText = 11, ObsMainText = 12, ObsDropped = 13;
+    private long _dropped = -1;
+    internal long Dropped => Interlocked.Read(ref _dropped);
 
     private IntPtr _ctx;
     private readonly Thread _events;
@@ -53,7 +55,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
 
     // ANGLE can lose the paused frame if mpv rebuilds its shader chain in
     // place. Install picture options before the renderer sees the first frame.
-    public bool FiltersRejected { get; }
+    public bool ScaleRejected { get; }
+    public bool MappingRejected { get; }
     public MpvPlayer(string userAgent, bool highQuality = false, bool mapHdr = false)
     {
         _ctx = MpvNative.Create();
@@ -73,8 +76,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
         // ANGLE's separable Lanczos passes intermittently produce black frames
         // when players are recreated on WARP. Keep both profiles on the EWA path.
         if (MpvNative.SetOptionString(_ctx, "scale", highQuality ? "ewa_lanczossharp" : "ewa_lanczos") < 0)
-            FiltersRejected = true;
-        if (mapHdr && MpvNative.SetOptionString(_ctx, "tone-mapping", "mobius") < 0) FiltersRejected = true;
+            ScaleRejected = highQuality;
+        if (mapHdr && MpvNative.SetOptionString(_ctx, "tone-mapping", "mobius") < 0) MappingRejected = true;
         MpvTrace.Write("created");
         var error = MpvNative.Initialize(_ctx);
         MpvTrace.Write($"initialized {error}");
@@ -92,22 +95,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
         MpvNative.ObserveProperty(_ctx, ObsBuffering, "paused-for-cache", MpvNative.FormatFlag);
         MpvNative.ObserveProperty(_ctx, ObsSpeed, "speed", MpvNative.FormatDouble);
         MpvNative.ObserveProperty(_ctx, ObsEof, "eof-reached", MpvNative.FormatFlag);
+        MpvNative.ObserveProperty(_ctx, ObsDropped, "frame-drop-count", MpvNative.FormatInt64);
         MpvNative.ObserveProperty(_ctx, ObsTracks, "track-list/count", MpvNative.FormatInt64);
         _events = new Thread(Pump) { IsBackground = true, Name = "mpv events" };
         _events.Start();
-    }
-
-    /// <summary>
-    /// 播放缓冲上限: how much is read ahead, and a quarter of it kept behind. With <paramref name="folder"/> it is
-    /// kept in files there instead of in memory.
-    /// </summary>
-    public void Buffer(long bytes, string? folder)
-    {
-        string Count(long n) => n.ToString(CultureInfo.InvariantCulture);
-        Set("demuxer-max-bytes", Count(bytes));
-        Set("demuxer-max-back-bytes", Count(Math.Clamp(bytes / 4, 16L << 20, 128L << 20)));
-        if (folder is not null) Set("cache-dir", folder);
-        Set("cache-on-disk", folder is null ? "no" : "yes");
     }
 
     /// <summary>Opens <paramref name="url"/> with these request headers, from <paramref name="startMs"/>; subtitles are added once it is loaded.</summary>
@@ -222,8 +213,11 @@ internal sealed unsafe class MpvPlayer : IDisposable
         {
             string? P(string key) => Get($"track-list/{i}/{key}");
             if (!long.TryParse(P("id"), out var id)) continue;
-            list.Add(new MpvTrack(id, P("type") ?? "", P("title"), P("lang"), P("codec"), P("selected") == "yes",
-                P("external") == "yes", int.TryParse(P("demux-channel-count"), out var ch) ? ch : null));
+            var type = P("type") ?? "";
+            list.Add(new MpvTrack(id, type, P("title"), P("lang"), P("codec"), P("selected") == "yes",
+                P("external") == "yes", int.TryParse(P("demux-channel-count"), out var ch) ? ch : null,
+                type == "audio" ? P("demux-channels") : null, type == "audio" && P("commentary") == "yes",
+                type == "audio" && P("visual-impaired") == "yes"));
         }
         return list;
     }
@@ -354,6 +348,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
         }
         if (p->Format == MpvNative.FormatNone || p->Data == IntPtr.Zero)
         {
+            if (id == ObsDropped) Interlocked.Exchange(ref _dropped, -1);
             if (id == ObsTracks) TracksChanged?.Invoke();
             return;
         }
@@ -361,6 +356,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
         bool F() => *(int*)p->Data != 0;
         switch (id)
         {
+            case ObsDropped: Interlocked.Exchange(ref _dropped, *(long*)p->Data); break;
             case ObsPosition: PositionChanged?.Invoke(D()); break;
             case ObsDuration: DurationChanged?.Invoke(D()); break;
             case ObsPause: PausedChanged?.Invoke(F()); break;

@@ -36,6 +36,9 @@ internal sealed unsafe class MpvRenderer : IDisposable
     public event Action? HdrFailed;
     public bool HdrRejected => _hdrRejected;
     public bool HdrActive => _hdrActive;
+    private volatile bool _hdrPresented, _rtxPresented;
+    public bool HdrPresented => _hdrPresented;
+    public bool RtxPresented => _rtxPresented;
     public bool HdrRequested => Volatile.Read(ref _wanted).Hdr;
     public string? RtxStatus => _rtxStatus;
     public bool IsSoftware { get; }
@@ -64,7 +67,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
             _wake.Set();
         }
     }
-    internal sealed record Analysis(Func<bool> CanAccept, Action<byte[], int, int> Submit, Action Clear);
+    internal sealed record Analysis(Func<bool> CanAccept, Func<long> Position, Action<byte[], int, int, long, long> Submit, Action Clear);
     private Analysis? _analysis, _sampling;
     private volatile string? _sampleError;
     public string? SampleError => _sampleError;
@@ -96,7 +99,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
         try
         {
             _sampler ??= new MpvFrameSampler(_device, _context, _back!);
-            _sampler.Capture(_backView != null, SubmitSample);
+            _sampler.Capture(_backView != null, job.Position(), SubmitSample);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -105,11 +108,11 @@ internal sealed unsafe class MpvRenderer : IDisposable
             DropSampler();
         }
     }
-    private void SubmitSample(byte[] bgra, int width, int height)
+    private void SubmitSample(byte[] bgra, int width, int height, long captured, long position)
     {
         lock (_wake)
         {
-            if (!_stop && ReferenceEquals(_sampling, _analysis)) _sampling?.Submit(bgra, width, height);
+            if (!_stop && ReferenceEquals(_sampling, _analysis)) _sampling?.Submit(bgra, width, height, captured, position);
         }
     }
 #if VIORA_MPV_TEST
@@ -129,7 +132,10 @@ internal sealed unsafe class MpvRenderer : IDisposable
     internal string PathName => Volatile.Read(ref _rtx) is null ? _path : "rtx";
     private long _renderTicks, _submitTicks, _presentTicks, _sampleStart;
     private int _frames;
+    private readonly FrameTimes _distribution = new();
     private string? _timing;
+    private string? _percentiles;
+    internal string? Percentiles => Volatile.Read(ref _percentiles);
     public string Device { get; } = "D3D11";
     public string? Timing => Volatile.Read(ref _timing);
     private IntPtr _display, _eglDevice, _config, _glContext, _surface, _render;
@@ -473,6 +479,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
     private void ConfigureSurface(PanelSize size)
     {
         int w = size.Width, h = size.Height;
+        _hdrPresented = _rtxPresented = false;
         ReleaseSurface();
         var format = size.Hdr ? Format.R10G10B10A2_UNorm : Format.B8G8R8A8_UNorm;
         SwapChain.ResizeBuffers(2, (uint)w, (uint)h, format, SwapChainFlags.None).CheckError();
@@ -552,11 +559,18 @@ internal sealed unsafe class MpvRenderer : IDisposable
                 scaled.MatrixTransform = System.Numerics.Matrix3x2.CreateScale(1 / size.ScaleX, 1 / size.ScaleY);
         }
         _applied = size;
+        ResetTimings();
+        return true;
+    }
+
+    private void ResetTimings()
+    {
         _sampleStart = Stopwatch.GetTimestamp();
         _frames = 0;
         _renderTicks = _submitTicks = _presentTicks = 0;
+        _distribution.Reset(_player.Dropped);
+        Volatile.Write(ref _percentiles, null);
         Volatile.Write(ref _timing, null);
-        return true;
     }
 
     private void Draw(FrameProbe? probe, Action<long>? present)
@@ -610,9 +624,17 @@ internal sealed unsafe class MpvRenderer : IDisposable
                 MpvTrace.Write($"readback failed: {e.GetType().Name} 0x{e.HResult:X8}");
             }
         }
-        SwapChain.Present(1, PresentFlags.None).CheckError();
-        if (present is not null && ReferenceEquals(Interlocked.CompareExchange(ref _onPresent, null, present), present))
+        var presentation = SwapChain.Present(1, PresentFlags.None);
+        presentation.CheckError();
+        _hdrPresented = presentation.Code == 0 && _applied!.Hdr;
+        _rtxPresented = presentation.Code == 0 && _rtx is not null;
+        if (presentation.Code == 0 && present is not null &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _onPresent, null, present), present))
+        {
+            // Two files can use the same swap chain and resolution.
+            ResetTimings();
             present(Environment.TickCount64);
+        }
         // DXGI unbinds buffer 0 after a flip. Restore the view expected by
         // ANGLE's cached framebuffer state, including on paused redraws.
         if (_backView != null) _context.OMSetRenderTargets(_backView, null);
@@ -628,8 +650,10 @@ internal sealed unsafe class MpvRenderer : IDisposable
         _renderTicks += rendered - start;
         _submitTicks += submitted - rendered;
         _presentTicks += now - submitted;
+        _distribution.Add((now - start) * 1000d / Stopwatch.Frequency);
         _frames++;
         if (now - _sampleStart < Stopwatch.Frequency * 2) return;
+        Volatile.Write(ref _percentiles, _distribution.Finish(_player.Dropped).Describe());
         var ms = 1000.0 / Stopwatch.Frequency / _frames;
         Volatile.Write(ref _timing, $"{_renderTicks * ms:0.0} / {_submitTicks * ms:0.0} / {_presentTicks * ms:0.0} ms");
         _sampleStart = now;

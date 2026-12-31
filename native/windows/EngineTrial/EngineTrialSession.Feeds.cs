@@ -234,7 +234,8 @@ internal sealed partial class EngineTrialSession
     // Allocate the turn before dispatch: a late worker must never overwrite a
     // newer visit. Only page callbacks run on the caller's synchronization context.
     private Task<(T Items, IReadOnlyList<string> Missed)> Everywhere<T>(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
-        Func<ServerItem[], T> project, Action<T>? partial = null, Task<bool>? homeReady = null, string? only = null)
+        Func<ServerItem[], T> project, Action<T>? partial = null, Task<bool>? homeReady = null, string? only = null,
+        bool missedIds = false, IReadOnlySet<string>? retry = null)
     {
         var turn = Interlocked.Increment(ref _feedTurn);
         var login = _loginScope;
@@ -250,11 +251,12 @@ internal sealed partial class EngineTrialSession
             Deliver();
             return Task.CompletedTask;
         }
-        return Task.Run(() => CollectFeed(kind, read, project, partial is null ? null : Publish, homeReady, only, turn, Valid));
+        return Task.Run(() => CollectFeed(kind, read, project, partial is null ? null : Publish, homeReady, only, turn, Valid, missedIds, retry));
     }
 
     private async Task<(T Items, IReadOnlyList<string> Missed)> CollectFeed<T>(FeedKind kind, Func<ServerAccount, Task<MediaItem[]>> read,
-        Func<ServerItem[], T> project, Func<T, Task>? publish, Task<bool>? homeReady, string? only, long turn, Func<bool> valid)
+        Func<ServerItem[], T> project, Func<T, Task>? publish, Task<bool>? homeReady, string? only, long turn, Func<bool> valid,
+        bool missedIds, IReadOnlySet<string>? retry)
     {
         var started = Environment.TickCount64;
         if (!valid()) return (project([]), []);
@@ -270,7 +272,9 @@ internal sealed partial class EngineTrialSession
             return snapshot;
         })).ToArray();
         if (!valid()) return (project([]), []);
-        var offline = records.Where(r => Offline(r.Id)).Select(r => r.Id).ToHashSet();
+        // A manual retry still merges every account's owned snapshot, but only
+        // restores sessions or reads history for the explicitly failed accounts.
+        var offline = records.Where(r => retry is null ? Offline(r.Id) : !retry.Contains(r.Id)).Select(r => r.Id).ToHashSet();
         var ready = homeReady ?? Ready(offline);
         var primary = _primaryId;
         async Task<ServerReply> Fetch(ServerRecord r)
@@ -280,7 +284,8 @@ internal sealed partial class EngineTrialSession
             if (kind != FeedKind.Favorites && Current(reply)) ApplyBookmarks(ScopeOf(r.Id), reply.Items!);
             return reply;
         }
-        var pending = records.Select((r, index) => (Task: Fetch(r), Index: index)).ToDictionary(x => x.Task, x => x.Index);
+        var pending = records.Select((r, index) => (r, index)).Where(p => retry is null || retry.Contains(p.r.Id))
+            .ToDictionary(p => Fetch(p.r), p => p.index);
 
         var saved = await Task.WhenAll(snapshots);
         var replies = new ServerReply?[records.Length];
@@ -304,7 +309,7 @@ internal sealed partial class EngineTrialSession
                 if (replies[i] is { } reply)
                 {
                     if (Current(reply)) sources[i] = reply.Items;
-                    else missed.Add(NameOf(record));
+                    else missed.Add(missedIds ? record.Id : NameOf(record));
                 }
                 if (sources[i] is null && saved[i] is { } old)
                 {
@@ -378,7 +383,7 @@ internal sealed partial class EngineTrialSession
         AppLog.Write($"operation=feed kind={kind} servers={records.Length} missed={result.Missed.Count} batches={batches} firstMs={(firstMs < 0 ? elapsed : firstMs)} elapsedMs={elapsed}");
         // An invalidated account must clear its previously presented cards even
         // when no other server answered. Throwing would leave the old wall up.
-        if (!hadSnapshot && failure is not null && !replies.Any(r => r is not null && Current(r))) throw failure;
+        if (!missedIds && !hadSnapshot && failure is not null && !replies.Any(r => r is not null && Current(r))) throw failure;
         return (result.Items, result.Missed);
     }
 }

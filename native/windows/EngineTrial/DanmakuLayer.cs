@@ -137,8 +137,9 @@ internal sealed class DanmakuLayer : Canvas
 
         // Use one immutable detection for the whole composition pass. Its
         // coordinates include the bars and use the full video panel height.
-        var mask = PersonMask?.Current is { Occupied: true } frame ? frame : null;
-        ulong Blocked(double y) => mask?.Blocked(y, lineHeight, height) ?? 0;
+        var frame = PersonMask?.Current;
+        bool edgeOnly = PersonMask is not null && frame is null;
+        ulong Blocked(double y) => frame is { Occupied: true } ? frame.Blocked(y, lineHeight, height) : 0;
         if (_scrollTail.Length < scrollLanes) Array.Resize(ref _scrollTail, scrollLanes);
         if (_topTail.Length < fixedLanes)
         {
@@ -181,7 +182,9 @@ internal sealed class DanmakuLayer : Canvas
             bool scroll = tails == _scrollTail;
             int? best = null;
             int fewest = 64;
-            for (var lane = 0; lane < (scroll ? scrollLanes : fixedLanes); lane++)
+            int available = scroll ? scrollLanes : fixedLanes;
+            if (edgeOnly) available = Math.Min(available, Math.Max(1, (int)(height * 0.20 / lineHeight)));
+            for (var lane = 0; lane < available; lane++)
             {
                 var tail = tails[lane];
                 if (tail is not null && (!scroll ||

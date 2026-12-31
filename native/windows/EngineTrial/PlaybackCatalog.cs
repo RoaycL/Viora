@@ -26,6 +26,7 @@ internal sealed class EpisodeQueue
     public bool Incomplete { get; }
     private readonly HashSet<QueueEpisode> _ambiguous;
     private readonly HashSet<QueueEpisode> _homeOnly;
+    private readonly Dictionary<QueueEpisode, QueueEpisode[]> _copies;
     private readonly HashSet<int?> _unknownEnds;
 
     // This is one playback queue. Advancing to the next row does not need
@@ -36,6 +37,7 @@ internal sealed class EpisodeQueue
         Items = previous.Items;
         _ambiguous = previous._ambiguous;
         _homeOnly = previous._homeOnly;
+        _copies = previous._copies;
         _unknownEnds = previous._unknownEnds;
         (Previous, Next, AfterGap) = Neighbours();
     }
@@ -71,6 +73,7 @@ internal sealed class EpisodeQueue
         var slots = all.Where(Numbered).GroupBy(x => (x.Item.SeasonNumber, x.Number));
         _ambiguous = [];
         _homeOnly = [];
+        _copies = [];
         var chosen = new List<QueueEpisode>();
         foreach (var group in slots)
         {
@@ -87,12 +90,30 @@ internal sealed class EpisodeQueue
                 }
                 else _ambiguous.Add(first);
             }
+            else if (group.Count() > 1)
+            {
+                // The playing group sorts first. A conflicting report for that
+                // group mustn't let a preferred peer hide the valid local next.
+                if (_homeOnly.Contains(current))
+                    first = group.FirstOrDefault(x => x.ServerId == current.ServerId && x.Owner == current.Owner) ?? first;
+                _copies.Add(first, group.OrderByDescending(x => x == first).ToArray());
+            }
             chosen.Add(first);
         }
         Items = chosen.Concat(all.Where(x => x.ServerId == current.ServerId && !Numbered(x)))
             .OrderBy(x => x.Season == 0 ? int.MaxValue : x.Season).ThenBy(x => x.Number ?? int.MaxValue).ToArray();
         (Previous, Next, AfterGap) = Neighbours();
     }
+
+    // The row is a display choice. Fallback must stay in its exact, verified slot.
+    public QueueEpisode[] CopiesFor(QueueEpisode episode)
+    {
+        if (_homeOnly.Contains(Current) || !_copies.TryGetValue(episode, out var copies)) return [episode];
+        return copies;
+    }
+
+    public bool IsNext(string server, string item, Func<QueueEpisode, bool> allowed) =>
+        Next is { } next && allowed(Current) && CopiesFor(next).Any(e => e.Is(server, item) && allowed(e));
 
     private static bool ConflictingIds(IEnumerable<QueueEpisode> group, QueueEpisode first)
     {

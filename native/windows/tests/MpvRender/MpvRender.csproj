@@ -9,7 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
-    <Compile Include="../../Mpv/MpvRenderer.cs;../../Mpv/MpvNative.cs;../../Mpv/MpvPlayer.cs;../../Mpv/SubtitleSession.cs;../../Mpv/AngleNative.cs;../../Mpv/MpvTrace.cs;../../Mpv/WindowsHdr.cs;../../Mpv/RtxSuperResolution.cs;../../Mpv/MpvFrameSampler.cs;../../Mpv/MpvBlur.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../Mpv/MpvRenderer.cs;../../Mpv/FrameTimes.cs;../../Mpv/PlayerBuffer.cs;../../Mpv/MpvNative.cs;../../Mpv/MpvPlayer.cs;../../Mpv/SubtitleSession.cs;../../Mpv/AngleNative.cs;../../Mpv/MpvTrace.cs;../../Mpv/WindowsHdr.cs;../../Mpv/RtxSuperResolution.cs;../../Mpv/MpvFrameSampler.cs;../../Mpv/MpvBlur.cs" Link="%(Filename)%(Extension)" />
     <Content Condition="'$(VioraMpvDir)' != ''" Include="$(VioraMpvDir)/*.dll" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

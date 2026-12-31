@@ -316,7 +316,11 @@ class EngineBrowserTest {
             browser.settings.danmaku = EngineSettings.Danmaku(true, listOf("$address/dtok/"), false)
             assertEquals(listOf("$address/dtok"), browser.settings.danmaku.servers)
             val version = browser.movie()[0]
-            val (track, shift) = browser.danmaku(browser.playback(version))!!
+            val (report, shift) = browser.danmaku(browser.playback(version))!!
+            val track = report.track!!
+            assertEquals(uniffi.viora_engine.DanmakuOutcome.READY, report.sources.single().outcome)
+            assertEquals(1, report.sources.single().rawCount)
+            assertEquals(0, report.sources.single().filteredCount)
             assertEquals(listOf(1_500L to "开场"), track.comments.map { it.timeMs to it.text })
             assertEquals(0L, shift)
             // 时间偏移 is remembered for the title.
@@ -347,14 +351,14 @@ class EngineBrowserTest {
             val anime = DanmakuAnime(url, 8, "流浪地球", "电影", 1)
             val episode = DanmakuEpisode(url, 78, "手选", 1)
             assertEquals(78L, app.danmakuPick(anime, episode).episodeId)
-            assertEquals(77L, app.danmaku(playback)!!.first.episodeId)
+            assertEquals(77L, app.danmaku(playback)!!.first.track!!.episodeId)
             app.rememberDanmakuPick(target, anime, episode, 0, 1_500L)
-            assertEquals(78L, app.danmaku(playback)!!.first.episodeId)
+            assertEquals(78L, app.danmaku(playback)!!.first.track!!.episodeId)
             val (fresh, shift) = app.danmaku(playback, rematch = true)!!
-            assertEquals(77L, fresh.episodeId)
+            assertEquals(77L, fresh.track!!.episodeId)
             assertEquals(1_500L, shift)
             assertTrue(runCatching { app.danmakuPick(anime, episode.copy(episodeId = 79)) }.exceptionOrNull() is EngineException)
-            assertEquals(78L, app.danmaku(playback)!!.first.episodeId)
+            assertEquals(78L, app.danmaku(playback)!!.first.track!!.episodeId)
         }
     }
 
@@ -819,6 +823,32 @@ class EngineBrowserTest {
     }
 
     @Test
+    fun recentSearchesStayWithTheirAccountsAndProfile() = runBlocking {
+        browser().use { browser ->
+            browser.signIn(ServerKind.JELLYFIN, address, "alice", "secret-pw")
+            val id = browser.serverId!!
+            browser.store.setSetting("search.recent", """["legacy"]""")
+            assertTrue(browser.recentSearches().isEmpty())
+            browser.rememberSearch("Film")
+            browser.rememberSearch("series")
+            browser.rememberSearch("film")
+            browser.forgetSearches("series")
+            assertEquals(listOf("film"), browser.recentSearches())
+            browser.settings.enableParental(12, "1234", false)
+            try {
+                assertTrue(browser.recentSearches().isEmpty())
+                browser.rememberSearch("kids")
+                browser.forgetSearches()
+            } finally { browser.settings.disableParental("1234") }
+            assertEquals(listOf("film"), browser.recentSearches())
+            browser.drop(id)
+            browser.store.saveServer(browser.record(id)!!.copy(username = "another"))
+            assertTrue(browser.recentSearches().isEmpty())
+            assertEquals("""["legacy"]""", browser.store.setting("search.recent"))
+        }
+    }
+
+    @Test
     fun oneLetterSearchStaysLocalAndRejectsChangedAccounts() = runBlocking {
         browser().use { browser ->
             browser.settings.tmdb = EngineSettings.Tmdb("local", false, address)
@@ -1099,8 +1129,30 @@ class EngineBrowserTest {
                 assertEquals(second, peer.server)
                 assertEquals(browser.scopeOf(second), peer.scope)
                 assertEquals("peer", peer.item.seriesId)
+                other.removeContext("/Shows/peer/Episodes")
+                other.createContext("/Shows/peer/Episodes") { it.sendResponseHeaders(503, -1); it.close() }
+                val partial = browser.episodeQueue(now)
+                assertEquals(setOf(second), partial.failures.keys)
+                assertFalse(partial.neighbour(now, 1)!!.follows(now.item))
+                other.removeContext("/Shows/peer/Episodes")
+                val gate = java.util.concurrent.CountDownLatch(1)
+                other.createContext("/Shows/peer/Episodes") {
+                    gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    it.close()
+                }
+                val timed = try { browser.episodeQueue(now, partial, budgetMs = 400) } finally { gate.countDown() }
+                assertEquals("超时", timed.failures[second])
+                assertEquals(listOf(1, 3), timed.map { it.item.episodeNumber })
+                other.removeContext("/Shows/peer/Episodes")
+                other.reply("/Shows/peer/Episodes", """{"Items":[${episode("e1", "peer", 2)}],"TotalRecordCount":1}""")
                 server.removeContext("/Shows/s1/Episodes")
-                server.createContext("/Shows/s1/Episodes") { it.sendResponseHeaders(503, -1); it.close() }
+                val repeated = java.util.concurrent.atomic.AtomicInteger()
+                server.createContext("/Shows/s1/Episodes") { repeated.incrementAndGet(); it.sendResponseHeaders(503, -1); it.close() }
+                val recovered = browser.episodeQueue(now, timed)
+                assertEquals(0, repeated.get())
+                assertEquals(listOf(1, 2, 3), recovered.map { it.item.episodeNumber })
+                assertTrue(recovered.failures.isEmpty())
+                assertTrue(recovered.neighbour(now, 1)!!.follows(now.item))
                 other.removeContext("/Shows/peer/Episodes")
                 val nextSeason = episode("next-season", "peer", 1, season = 2)
                 other.reply("/Shows/peer/Episodes", """{"Items":[$nextSeason],"TotalRecordCount":1}""")

@@ -36,7 +36,12 @@
     <Compile Include="../../EngineTrial/DanmakuLayout.cs" />
     <Compile Include="../../Mpv/SubtitleSession.cs" />
     <Compile Include="../../Mpv/PlaybackSeek.cs" />
+    <Compile Include="../../Mpv/PlayerWindowRules.cs" />
     <Compile Include="../../Mpv/AudioSelection.cs" />
+    <Compile Include="../../Mpv/PlayerBuffer.cs" />
+    <Compile Include="../../Mpv/FrameTimes.cs" />
+    <Compile Include="../../Mpv/PlaybackJournal.cs" />
+    <Compile Include="../../Mpv/PersonMaskGrid.cs" />
     <Compile Include="../../EngineTrial/EngineSettings.cs" />
     <Compile Include="../../EngineTrial/PosterCache.cs" />
   </ItemGroup>

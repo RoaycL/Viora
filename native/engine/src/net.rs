@@ -10,6 +10,23 @@ use crate::error::check_status;
 use crate::log::{self, Level};
 use crate::{ClientIdentity, Error};
 
+// If-Range requires a strong entity tag. Don't put a weak tag, a list of
+// tags, or an unbounded header from the server into a download or stream prefix.
+pub(crate) fn strong_etag(value: &str) -> bool {
+    (3..=1024).contains(&value.len())
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && value[1..value.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"')
+}
+
+pub(crate) fn response_etag(response: &reqwest::Response) -> Option<&str> {
+    let mut tags = response.headers().get_all("etag").iter();
+    let tag = tags.next()?.to_str().ok()?;
+    (tags.next().is_none() && strong_etag(tag)).then_some(tag)
+}
+
 /// Server address → base URL without trailing slash. Credentials, query
 /// and fragment are refused: they would leak into every request and log.
 pub fn base_url(address: &str) -> Result<Url, Error> {

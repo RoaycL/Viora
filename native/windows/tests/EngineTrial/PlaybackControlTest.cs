@@ -4,6 +4,22 @@ internal static class PlaybackControlTest
 {
     public static void Run(Action<bool, string> check)
     {
+        var click = new PauseClick();
+        foreach (var gap in new[] {120, 280, 450})
+        {
+            click.Schedule(0, 500);
+            check(!click.Take(gap), $"a {gap}ms second tap can still be a Windows double click");
+            click.Cancel();
+            check(!click.Take(501), "the second press suppresses a queued pause");
+        }
+        click.Schedule(1000, 450);
+        check(!click.Take(1100) && click.Take(1450) && !click.Take(1450), "one click pauses exactly once after the system interval");
+        var before = new PlayerBounds(-1920, 40, 1600, 900);
+        var tiny = before.Fit(new(-640, 34, 600, 920), 192);
+        check(tiny == new PlayerBounds(-640, 569, 600, 337), "mini window fits a portrait monitor with top and side taskbars");
+        check(before.Fit(new(0, 70, 1366, 698), 96, 192) == new PlayerBounds(0, 70, 800, 450),
+            "unplugging the 200% monitor restores the window inside the remaining work area at 100%");
+        check(before.Fit(new(-1920, 0, 1920, 1040), 144, 144) == before, "unchanged display restores placement exactly");
         var seek = new PlaybackSeek();
         var sent = new List<double>();
         ulong current = 0;

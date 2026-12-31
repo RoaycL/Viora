@@ -27,6 +27,9 @@ internal sealed record SkipModes(SkipMode Intro, SkipMode Recap, SkipMode Credit
 
 internal static class PlayerRules
 {
+    public static (int First, int End) VisibleCards(double offset, double width, double pitch, int count) =>
+        (Math.Clamp((int)(offset / pitch) - 2, 0, count), Math.Clamp((int)((offset + width) / pitch) + 3, 0, count));
+
     // The controls and both subtitle lines share the bottom of the picture.
     // Reserve their union, including the text above the highest baseline.
     public static double CommentHeight(double controls, double baseline, double scale, int lines)
@@ -115,6 +118,24 @@ internal static class PlayerRules
     }
 
     public static MediaStream? Video(MediaSource source) => source.Streams.FirstOrDefault(s => s.Kind == StreamKind.Video);
+
+    // A fresh PlaybackInfo may no longer include the automatically chosen version.
+    // Recheck the item too: a local file ID can be reused after a server rescan.
+    public static string? Replacement(MediaItem previous, MediaSource cut, MediaItem fresh,
+        IReadOnlyList<PlayerSource> choices, SourceOrder order)
+    {
+        if (previous.Id != fresh.Id || previous.Kind != fresh.Kind) return null;
+        var episode = previous.Kind == ItemKind.Episode;
+        if (episode && (previous.SeasonNumber is null || fresh.SeasonNumber != previous.SeasonNumber ||
+                string.IsNullOrEmpty(previous.SeriesId) || previous.SeriesId != fresh.SeriesId)) return null;
+        if (!VioraEngineMethods.SamePlaybackItem(previous, fresh, episode)) return null;
+        var before = cut.RuntimeMs is > 0 ? cut.RuntimeMs : previous.RuntimeMs;
+        if (before is not > 0) return null;
+        var eligible = choices.Where(o => o.Source.ItemId == previous.Id && o.Source.Id != cut.Id &&
+            (o.Source.RuntimeMs is > 0 ? o.Source.RuntimeMs : fresh.RuntimeMs) is > 0 and var after &&
+            VioraEngineMethods.CompatibleResume(0, before, after)).ToArray();
+        return EpisodeSourceId(cut, eligible, order) ?? Rank(eligible, null, order).FirstOrDefault()?.Source.Id;
+    }
 
     // Metadata preferences use the same ranking as the panel, even if a
     // different cut has the previous codec. Otherwise preserve the last

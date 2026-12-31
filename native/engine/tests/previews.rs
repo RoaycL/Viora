@@ -160,3 +160,44 @@ async fn a_subtitle_fetched_by_the_server_is_waited_for() {
         .iter()
         .any(|s| s.method == "POST" && s.target.ends_with("/RemoteSearch/Subtitles/srt%2F42")));
 }
+
+#[tokio::test]
+async fn a_missing_cut_never_borrows_another_timeline_or_requests_its_sheet() {
+    let (base, seen) = serve_raw(Box::new(|r| {
+        if r.target.starts_with("/Users/user1/Items/movie") {
+            let info = |width, interval| json!({"Width":width,"Height":180,"TileWidth":10,"TileHeight":10,"ThumbnailCount":100,"Interval":interval});
+            return answer(
+                200,
+                json!({"Trickplay":{"A":{"320":info(320,10000)},"B":{"640":info(640,5000)}}})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        if r.target.ends_with("MediaSourceId=A") {
+            return answer(200, b"sheet A");
+        }
+        answer(404, b"")
+    }));
+    let client = EmbyClient::new(ServerKind::Jellyfin, &base, "alice", identity())
+        .unwrap()
+        .with_session("user1", "tok");
+    let b = client
+        .previews("movie", "B")
+        .await
+        .unwrap()
+        .unwrap()
+        .cell(30_000);
+    assert_eq!(b.x, 6 * 640);
+    assert!(client.previews("movie", "C").await.unwrap().is_none());
+    let a = client.previews("movie", "A").await.unwrap().unwrap();
+    assert_eq!(a.cell(30_000).x, 3 * 320);
+    assert_eq!(a.sheet(0).await.unwrap(), b"sheet A");
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.target.contains("Trickplay/"))
+            .count(),
+        1
+    );
+}

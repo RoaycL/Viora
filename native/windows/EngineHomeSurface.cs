@@ -50,6 +50,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private readonly string[] _order;
     private readonly Dictionary<string, Grid> _places = [];
     private readonly Dictionary<string, string> _filled = [];
+    private readonly Dictionary<string, Action> _deferred = [];
     internal IReadOnlyDictionary<string, string> Quality { private get; set; } = new Dictionary<string, string>();
     private Border? _heroQuality;
     private readonly string _wide;
@@ -88,6 +89,8 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     public EngineHomeSurface(IReadOnlyList<string> order, string wide) : base(ShellLayout.ContentLeft, 0.45)
     {
         _order = [Top, .. order];
+        Column.SizeChanged += (_, _) => LoadNear();
+        Scroll.SizeChanged += (_, _) => LoadNear();
         _wide = wide;
         foreach (var id in _order)
         {
@@ -189,6 +192,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     private void VisibilityChanged()
     {
         if (!IsLoaded || Visibility != Visibility.Visible) { PauseFeature(); return; }
+        LoadNear();
         if (_preview && _wanted is null) { BackToFeatures(); return; }
         if (_wanted is null && _shown is { } feature)
         {
@@ -327,7 +331,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     }
 
     /// <summary>A row of cards; without any the row goes away.</summary>
-    public void Row(string id, MediaRow row)
+    public void Row(string id, MediaRow row, Action? retry = null)
     {
         if (row.Cards.Count == 0) { Without(id); return; }
         // The same cards again (a refresh that changed nothing) stay as they are; only the heading may differ.
@@ -363,6 +367,59 @@ internal sealed class EngineHomeSurface : EngineRowsPage
         }
         _headings[id].Text = row.Title;
         _counts[id] = $"{row.Title} {row.Cards.Count}";
+        var place = _places[id];
+        if (place.Children.Count > 1) place.Children.RemoveAt(1);
+        if (retry is not null)
+        {
+            var button = Chip("重试未更新的库", false, retry);
+            button.Margin = new Thickness(0, 0, Right, 0);
+            button.HorizontalAlignment = HorizontalAlignment.Right;
+            button.VerticalAlignment = VerticalAlignment.Top;
+            place.Children.Add(button);
+        }
+    }
+
+    // Preserve the real row height so a jump past several rows never fetches
+    // their metadata and doesn't move the destination as responses arrive.
+    public void WhenNear(string id, Action load)
+    {
+        _deferred[id] = load;
+        DispatcherQueue.TryEnqueue(LoadNear);
+    }
+
+    public (string Row, double Offset)? ReadAnchor()
+    {
+        if (Scroll.VerticalOffset < 1 || Column.XamlRoot is not { } root) return null;
+        foreach (var id in _order)
+        {
+            var place = _places[id];
+            if (place.Visibility != Visibility.Visible || !ReferenceEquals(place.XamlRoot, root)) continue;
+            var offset = Scroll.VerticalOffset - place.TransformToVisual(Column).TransformPoint(new Point()).Y;
+            if (offset < place.ActualHeight) return (id, offset);
+        }
+        return null;
+    }
+
+    public void RestoreAnchor((string Row, double Offset) anchor)
+    {
+        var place = _places[anchor.Row];
+        if (place.Visibility != Visibility.Visible || Column.XamlRoot is not { } root || !ReferenceEquals(place.XamlRoot, root)) return;
+        Scroll.UpdateLayout();
+        var y = place.TransformToVisual(Column).TransformPoint(new Point()).Y + anchor.Offset;
+        Scroll.ChangeView(null, Math.Clamp(y, 0, Scroll.ScrollableHeight), null, true);
+    }
+
+    private void LoadNear()
+    {
+        if (_deferred.Count == 0 || !IsLoaded || _covered || Visibility != Visibility.Visible ||
+            _height <= 0 || Column.XamlRoot is not { } root) return;
+        foreach (var id in _deferred.Keys.ToArray())
+        {
+            var place = _places[id];
+            if (place.ActualHeight <= 0 || !ReferenceEquals(place.XamlRoot, root)) continue;
+            var y = place.TransformToVisual(Column).TransformPoint(new Point()).Y - Scroll.VerticalOffset;
+            if (y <= _height + 480 && y + place.ActualHeight >= -480 && _deferred.Remove(id, out var run)) run();
+        }
     }
 
     // Patch just the chip. Rebuilding a row here would discard the current
@@ -408,6 +465,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     /// <summary>A row on its way: the places of its cards, breathing.</summary>
     public void Waiting(string id, string title, MediaCardShape shape)
     {
+        if (_filled.GetValueOrDefault(id) == "waiting") return;
         var (width, height, radius, gap, _) = Size(shape);
         var round = shape == MediaCardShape.Person;
         var items = new StackPanel { Orientation = Orientation.Horizontal, Spacing = gap };
@@ -536,6 +594,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
 
     protected override void Scrolled()
     {
+        LoadNear();
         StopTrailer();
         Arm();
     }
@@ -604,6 +663,7 @@ internal sealed class EngineHomeSurface : EngineRowsPage
     {
         if (_covered == covered) return;
         _covered = covered;
+        if (!covered) LoadNear();
         if (covered) StopTrailer();
         Arm();
     }

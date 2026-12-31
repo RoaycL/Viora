@@ -14,6 +14,9 @@ internal sealed partial class EngineTrialSession
     /// <summary>最近入库's length; every server is sure of its share (the engine's balanced list).</summary>
     private const uint LatestLimit = 24;
 
+    public bool HomeRowVisible(string id) => !Local("hide_home." + id);
+    public void ShowHomeRow(string id, bool show) => SetLocal("hide_home." + id, !show);
+
     public bool HomeTrailersEnabled
     {
         get => Local("home_local_trailers");
@@ -46,11 +49,11 @@ internal sealed partial class EngineTrialSession
     /// <paramref name="partial"/> gets saved rows first, then changes as each server replies.
     /// </summary>
     public async Task<IReadOnlyList<ServerItem>> ContinueWatching(Action<IReadOnlyList<ServerItem>>? partial = null,
-        Task<bool>? homeReady = null, Action<int>? missed = null)
+        Task<bool>? homeReady = null, Action<IReadOnlyList<string>>? missed = null, IReadOnlySet<string>? retry = null)
     {
         IReadOnlyList<ServerItem> Sort(ServerItem[] feed) => PlayerRules.OncePerTitle(Newest(feed), ContinueLimit);
-        var feed = await Everywhere(FeedKind.History, ReadHistory, Sort, partial, homeReady);
-        missed?.Invoke(feed.Missed.Count);
+        var feed = await Everywhere(FeedKind.History, ReadHistory, Sort, partial, homeReady, missedIds: missed is not null, retry: retry);
+        missed?.Invoke(feed.Missed);
         return feed.Items;
     }
 
@@ -59,7 +62,7 @@ internal sealed partial class EngineTrialSession
     /// what is indexed already; the indexes are then brought up to date.
     /// </summary>
     public async Task<IReadOnlyList<ServerItem>> RecentlyAdded(Action<IReadOnlyList<ServerItem>>? partial = null,
-        Task<bool>? homeReady = null)
+        Task<bool>? homeReady = null, Action<string[], long?>? status = null, IReadOnlySet<string>? retry = null)
     {
         ServerItem[] latest = [];
         Dictionary<string, string>? owners = null;
@@ -76,22 +79,58 @@ internal sealed partial class EngineTrialSession
 
         // Join refreshes before the first read. Otherwise a concurrent search
         // can finish in between and report "already current" for a stale row.
-        var offline = OfflineServers();
-        var ready = homeReady ?? Ready(offline);
-        var pending = RefreshIndexes(ready, _primaryId, offline);
+        var applicable = VisibleServers().Where(r => r.IndexEnabled).ToArray();
+        var missed = retry is null ? OfflineServers() : new HashSet<string>();
+        var skip = new HashSet<string>(missed);
+        var ready = homeReady ?? (retry is null ? Ready(skip) : Task.FromResult(false));
+        var primary = _primaryId;
+        var pending = retry is null ? RefreshIndexes(ready, primary, skip, reportStale: true)
+            : applicable.Where(r => retry.Contains(r.Id)).Select(RetryOne).ToArray();
+        async Task<IndexReply> RetryOne(ServerRecord record)
+        {
+            try { await SyncAgain(record.Id, full: false); return new(true); }
+            catch (Exception e) when (e is EngineException or FormException or InvalidOperationException) { return new(false, record); }
+        }
         if (partial is not null && Read(true) && latest.Length > 0) partial(latest);
         EngineException? failure = null;
         var changed = owners is null;
         await foreach (var task in Task.WhenEach(pending))
         {
-            try { changed |= (await task).Changed; }
-            catch (EngineException e) { failure ??= e; continue; }
+            try
+            {
+                var reply = await task;
+                changed |= reply.Changed;
+                if (reply.Missed is { } stale) missed.Add(stale.Id);
+            }
+            catch (EngineException e)
+            {
+                if (primary is not null) missed.Add(primary);
+                failure ??= e;
+                continue;
+            }
             if (!changed || partial is null || !pending.Any(t => !t.IsCompleted)) continue;
             if (Read(true) && latest.Length > 0) partial(latest);
             changed = false;
         }
         Read(changed);
-        if (failure is not null && latest.Length == 0) throw failure;
+        if (status is not null)
+        {
+            long? last = null;
+            foreach (var record in applicable)
+            {
+                if (!owners!.TryGetValue(record.Id, out var scope) || _store.IndexSyncedAt(record.Id) is not long at)
+                {
+                    missed.Add(record.Id);
+                    continue;
+                }
+                if (IndexBackingOff(scope)) missed.Add(record.Id);
+                // When one library is stale, a healthy sibling's newer time
+                // must not imply that the whole row was refreshed just now.
+                if (last is null || at < last.Value) last = at;
+            }
+            status(applicable.Where(r => missed.Contains(r.Id)).Select(r => r.Id).ToArray(), last);
+        }
+        else if (failure is not null && latest.Length == 0) throw failure;
         return latest;
     }
 

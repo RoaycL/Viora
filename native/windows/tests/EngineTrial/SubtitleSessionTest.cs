@@ -55,5 +55,25 @@ internal static class SubtitleSessionTest
         check(session.Restore(tracks, new(6, null), 6) == default, "explicit off follows the same series");
         session.BeginFile(("one", new object(), "show"));
         check(session.Restore(tracks, default, 6) == new SubtitlePair(6, null), "another account starts with its own defaults");
+        session.Remember(null, null);
+        session.BeginFile(("two", new object(), "peer"), verifiedNext: true);
+        check(session.Restore(tracks, new(6, 8), 6) == default, "explicit subtitle off survives a verified cross-library continuation");
+        session.BeginFile(("two", new object(), "peer"), verifiedNext: true);
+        check(session.Restore(tracks, default, 6).Main == 6, "a new login on one server cannot inherit another account's off choice");
+        session.Remember(Sub(1, "chi"), Sub(2, "eng"));
+        session.BeginFile(("three", account, "other"), verifiedNext: true);
+        check(session.Restore(tracks, default, 1) == new SubtitlePair(1, null), "temporary subtitle track choices stay inside one account");
+        var original = new MpvTrack(1, "audio", "Main", "eng", "aac", true, false, 6, "5.1");
+        var commentary = original with { Id = 11, Title = "Director's commentary", Channels = 2, Layout = "stereo" };
+        var nextAudio = original with { Id = 12, Title = "原声", Language = "en" };
+        var wrongLayout = nextAudio with { Id = 13, Layout = "5.1(side)" };
+        var description = nextAudio with { Id = 14, Title = "English", Descriptive = true };
+        session.RememberAudio(original);
+        check(session.AudioFor([commentary, description, wrongLayout, nextAudio]) == 12 &&
+            session.AudioFor([nextAudio, wrongLayout, description, commentary]) == 12 &&
+            session.AudioFor([commentary, description]) is null, "audio role and layout survive renumbered and reordered tracks");
+        session.RememberAudio(commentary);
+        check(session.AudioFor([nextAudio, commentary with { Title = "导演评论", Id = 18 }]) == 18,
+            "an explicit commentary preference follows the role when the title is translated");
     }
 }

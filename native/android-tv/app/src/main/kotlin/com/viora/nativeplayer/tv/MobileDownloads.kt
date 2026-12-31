@@ -29,13 +29,23 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
     }
     val updates = Channel<Unit>(Channel.CONFLATED)
     work {
+        // Only one transfer runs at a time. Its label belongs to this page's UI thread.
+        var active: Pair<DownloadEntry, android.widget.TextView>? = null
         queue.setListener(object : DownloadListener {
+            override fun progress(id: String, received: Long, total: Long?) {
+                entries.post {
+                    val (entry, label) = active ?: return@post
+                    if (entry.id == id && label.isAttachedToWindow)
+                        label.text = downloadLabel(entry.copy(received = received, total = total))
+                }
+            }
             override fun changed() { updates.trySend(Unit) }
         })
         try {
             updates.trySend(Unit)
             for (update in updates) {
                 val shown = browser.downloadsShown(downloadDir)
+                active = null
                 entries.removeAllViews()
                 if (shown.isEmpty()) entries.addView(emptyState(Icon.DOWNLOAD_FOR_OFFLINE,
                     "暂无下载。在影片详情页选择版本后即可下载。"), linear(FILL, top = dp(40)))
@@ -48,7 +58,10 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
                     }
                     entries.addView(row {
                         background = surface()
-                        addView(row(PlayerRules.title(entry.item), downloadLabel(entry), symbol, tint) { act(entry.id) },
+                        val message = downloadLabel(entry)
+                        val status = if (entry.state == DownloadState.DOWNLOADING)
+                            label(message, 13, 0xFFACB5CB.toInt()).also { active = entry to it } else null
+                        addView(rowWithStatus(PlayerRules.title(entry.item), message, symbol, tint, status) { act(entry.id) },
                             linear(0, weight = 1f))
                         addView(tool(Icon.DELETE_OUTLINE, "删除下载") { remove(entry) })
                     }, linear(FILL, bottom = dp(10)))
@@ -56,6 +69,7 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
                 delay(500)
             }
         } finally {
+            active = null
             updates.close()
             queue.setListener(null)
         }

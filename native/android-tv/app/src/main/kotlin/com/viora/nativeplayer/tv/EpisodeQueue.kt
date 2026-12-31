@@ -9,6 +9,15 @@ internal data class EpisodeRef(val server: String, val scope: String, val item: 
     val numbered get() = (item.seasonNumber ?: -1) >= 0 && (item.episodeNumber ?: 0) > 0
 }
 
+// Retain raw identity evidence only when a missing library may rejoin this result.
+internal class EpisodeBatch(
+    slots: List<EpisodeSlot>,
+    val failures: Map<String, String> = emptyMap(),
+    val entries: List<EpisodeRef> = emptyList(),
+    val parent: MediaItem? = null,
+    val origin: EpisodeRef? = null,
+) : List<EpisodeSlot> by slots
+
 internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean, private val canCrossSeason: Boolean, val homeOnly: Boolean = false) {
     val primary get() = copies.first()
     val item get() = primary.item

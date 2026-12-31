@@ -172,6 +172,18 @@ internal static class AggregationTest
             var own = new EpisodeQueue(queue.Current, [foreignNext, homeNext, foreignNow], null, incomplete: true);
             check(own.Items.Length == 2 && own.Next == homeNext && own.AfterGap is null,
                 "this server's episode wins over a contradicting copy elsewhere: one row per episode, auto-play continues");
+            var duplicate = homeNext with { ServerId = "another", Owner = "alternate", Item = homeNext.Item with { Id = "another2" } };
+            var disputed = new EpisodeQueue(queue.Current, [duplicate, homeNext,
+                foreignNow with { Item = foreignNow.Item with { TmdbId = "different" } },
+                queue.Current with { Item = queue.Current.Item with { TmdbId = queue.Current.Item.TmdbId ?? "original" } }], duplicate.ServerId);
+            check(disputed.Next == homeNext && disputed.CopiesFor(homeNext).SequenceEqual([homeNext]),
+                "a disputed current episode restricts the next slot to its matching local file even with a preferred peer");
+            var alternates = new EpisodeQueue(queue.Current, [duplicate, homeNext], duplicate.ServerId);
+            check(alternates.Items.Length == 2 && alternates.Next == duplicate &&
+                alternates.CopiesFor(duplicate).SequenceEqual([duplicate, homeNext]) && own.CopiesFor(homeNext).SequenceEqual([homeNext]),
+                "a missing preferred copy leaves the matching local file available but never a contradictory file");
+            check(alternates.IsNext(a, homeNext.Item.Id, _ => true) && !alternates.IsNext(duplicate.ServerId, duplicate.Item.Id, row => row.Owner != duplicate.Owner),
+                "a fallback episode can carry subtitle off only while the account-bound copy is valid");
             trial.SetAggregate(b, false);
             var gap = await trial.PlaybackQueue(stream);
             check(gap.Next == null && gap.AfterGap?.Is(a, "epA3") == true, "an excluded library leaves a gap and cannot trigger an automatic jump");

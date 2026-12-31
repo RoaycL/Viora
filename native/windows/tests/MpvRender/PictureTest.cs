@@ -42,10 +42,10 @@ internal static class PictureTest
             if ((pixel & 255) is > 70 and < 250 && (pixel >> 16 & 255) is > 70 and < 250 &&
                 (pixel >> 8 & 255) < 40) Interlocked.Increment(ref blended);
         };
-        r.Analyze(new(() => true, (bytes, w, h) =>
+        r.Analyze(new(() => true, () => 1234, (bytes, w, h, captured, position) =>
         {
             var center = (w * (h / 2) + w / 2) * 4;
-            if (w == 192 && h == 192 && bytes[center + 1] < 40 &&
+            if (position == 1234 && captured > 0 && w == 192 && h == 192 && bytes[center + 1] < 40 &&
                 Math.Max(bytes[center], bytes[center + 2]) > 125)
                 Interlocked.Increment(ref samples);
         }, () => { }));

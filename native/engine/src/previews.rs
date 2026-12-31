@@ -41,11 +41,15 @@ pub struct Tiles {
 }
 
 impl Tiles {
-    /// The item's `Trickplay` field, `{source id: {"320": info}}`: the info of
-    /// this source (else the first) whose width is nearest to 320.
+    /// Different cuts can have unrelated timelines. A legacy request without
+    /// a source ID is unambiguous only if the server reports one version.
     pub fn parse(json: &Value, source_id: &str) -> Option<Self> {
         let sources = json.as_object()?;
-        let source = sources.get(source_id).or_else(|| sources.values().next())?;
+        let source = if source_id.is_empty() && sources.len() == 1 {
+            sources.values().next()?
+        } else {
+            sources.get(source_id)?
+        };
         let number = |v: &Value, key: &str| {
             v[key]
                 .as_i64()
@@ -291,7 +295,14 @@ mod tests {
         let field = json!({"other": {"160": info(160)}, "s1": {"640": info(640), "320": info(320), "0": {"Width": 0}}});
         let t = Tiles::parse(&field, "s1").unwrap();
         assert_eq!((t.width, t.height), (320, 180));
-        assert!(Tiles::parse(&field, "gone").is_some());
+        assert!(Tiles::parse(&field, "gone").is_none());
+        assert!(Tiles::parse(&field, "").is_none());
+        assert_eq!(
+            Tiles::parse(&json!({"only": {"160": info(160)}}), "")
+                .unwrap()
+                .width,
+            160
+        );
         for nothing in [
             json!(null),
             json!({}),

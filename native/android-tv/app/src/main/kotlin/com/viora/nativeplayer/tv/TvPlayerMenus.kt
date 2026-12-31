@@ -220,7 +220,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
 
     // ---- 弹幕 ----
 
-    private val danmakuTitle get() = app.danmakuTrack?.let { "弹幕 · ${it.source}" } ?: "弹幕"
+    private val danmakuTitle get() = app.danmakuTrack?.let { "弹幕 · ${it.source} · ${app.danmakuStatus}" } ?: "弹幕 · ${app.danmakuStatus}"
 
     fun danmaku(from: View?) = when {
         app.source == null -> Unit
@@ -235,6 +235,13 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
             choice(name, icon, among, read, "弹幕$name", Icon.CHAT_OUTLINED) { write(it); app.applyDanmakuStyle(); app.showDanmaku(true) }
         return buildList {
             if (app.danmakuTrack != null) add(PlayItem(if (app.danmakuOn) "隐藏弹幕" else "显示弹幕", if (app.danmakuOn) Icon.SPEAKER_NOTES_OFF_OUTLINED else Icon.SPEAKER_NOTES_OUTLINED) { app.danmakuToggle() })
+            val retry = app.danmakuRetry
+            if (retry.isNotEmpty()) add(PlayItem("只重试失败的弹幕源（${retry.size}）", Icon.REFRESH) {
+                if (app.source === o && app.danmakuRetry === retry) {
+                    danmakuLookup?.cancel()
+                    app.playback?.let { p -> app.loadDanmaku(announce = true) { browser.danmaku(p, retry = retry) } }
+                }
+            })
             add(style("显示区域", Icon.HEIGHT, PlaybackOptions.DANMAKU_AREAS, { options.danmakuArea }) { options.danmakuArea = it })
             add(style("字号", Icon.FORMAT_SIZE, PlaybackOptions.DANMAKU_FONTS, { options.danmakuFont }) { options.danmakuFont = it })
             add(style("不透明度", Icon.OPACITY, PlaybackOptions.DANMAKU_OPACITIES, { options.danmakuOpacity }) { options.danmakuOpacity = it })
@@ -297,7 +304,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
                 val episode = episodes[i]
                 app.loadDanmaku(announce = true, remember = { shift ->
                     browser.rememberDanmakuPick(target, anime, episode, i, shift)
-                }) { browser.danmakuPick(anime, episode) to browser.danmakuShift(target) }
+                }) { uniffi.viora_engine.DanmakuReport(browser.danmakuPick(anime, episode), emptyList()) to browser.danmakuShift(target) }
             }
             when (episodes.size) {
                 0 -> stage.toast("这个作品没有可用的集")

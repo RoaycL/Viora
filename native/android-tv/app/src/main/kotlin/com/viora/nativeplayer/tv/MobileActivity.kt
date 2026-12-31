@@ -516,7 +516,10 @@ internal class MobileActivity : ComponentActivity() {
 
     fun row(title: String, subtitle: String = "", action: () -> Unit) = row(title, subtitle, null, action = action)
 
-    fun row(title: String, subtitle: String, symbol: Icon?, tone: Int = Tv.ACCENT, action: () -> Unit): View = row {
+    fun row(title: String, subtitle: String, symbol: Icon?, tone: Int = Tv.ACCENT, action: () -> Unit): View =
+        rowWithStatus(title, subtitle, symbol, tone, null, action)
+
+    fun rowWithStatus(title: String, subtitle: String, symbol: Icon?, tone: Int, status: TextView?, action: () -> Unit): View = row {
         val compact = subtitle.isBlank()
         val side = dp(if (compact) 28 else 34)
         minimumHeight = dp(if (compact) 54 else 64)
@@ -528,7 +531,7 @@ internal class MobileActivity : ComponentActivity() {
         }, linear(side, side, end = dp(12)))
         addView(column {
             addView(label(title, 15, bold = !compact))
-            if (subtitle.isNotBlank()) addView(label(subtitle, 13, 0xFFACB5CB.toInt()), linear(FILL, top = dp(4)))
+            if (subtitle.isNotBlank()) addView(status ?: label(subtitle, 13, 0xFFACB5CB.toInt()), linear(FILL, top = dp(4)))
         }, linear(0, weight = 1f))
         addView(icon(Icon.CHEVRON_RIGHT, dp(18), Tv.TEXT3))
         touch(action)

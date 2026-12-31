@@ -114,6 +114,39 @@ pub struct DanmakuTrack {
     pub source: String,
     pub server: String,
     pub episode_id: i64,
+    /// Valid comments before blocking and random sampling.
+    #[uniffi(default = 0)]
+    pub raw_count: i32,
+    #[uniffi(default = 0)]
+    pub filtered_count: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DanmakuOutcome {
+    Skipped,
+    NoMatch,
+    Empty,
+    Filtered,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuSourceReport {
+    /// An opaque ID valid only in this process. Server URLs may contain access tokens.
+    pub key: String,
+    pub outcome: DanmakuOutcome,
+    pub raw_count: i32,
+    pub filtered_count: i32,
+    pub error_code: Option<String>,
+    pub retryable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct DanmakuReport {
+    /// One winning track only. Sources are in configuration order.
+    pub track: Option<DanmakuTrack>,
+    pub sources: Vec<DanmakuSourceReport>,
 }
 
 /// The episode or movie to find comments for.
@@ -735,14 +768,9 @@ pub async fn danmaku_load(
         },
     )
     .await
-    .map(|(track, _)| track)
 }
 
-// True when the source had comments, even if the viewer blocked every row.
-async fn load_track(
-    config: &DanmakuConfig,
-    candidate: Candidate,
-) -> Result<(DanmakuTrack, bool), Error> {
+async fn load_track(config: &DanmakuConfig, candidate: Candidate) -> Result<DanmakuTrack, Error> {
     let Candidate {
         server,
         episode_id,
@@ -780,10 +808,10 @@ async fn load_track(
     }
     let blocked = split_keywords(&config.block_words);
     let (convert, max_count, color_mode) = (config.convert, config.max_count, config.color_mode);
-    let (comments, parsed, had_rows) = tokio::task::spawn_blocking(move || {
+    let (comments, parsed, raw_count, filtered_count) = tokio::task::spawn_blocking(move || {
         let mut rng = Rng::seeded();
         let mut sample = Sample::new(convert, &blocked, max_count, &mut rng);
-        let mut had_rows = cached.is_some();
+        let mut raw_count = cached.as_ref().map_or(0, |c| c.rows.len());
         let mut parsed = None;
         if let Some((what, bytes)) = response {
             // Account for Vec's spare capacity too. Once over budget this episode
@@ -791,7 +819,7 @@ async fn load_track(
             let mut raw = Vec::new();
             let mut cost = 0;
             decode_comments(&what, &bytes, |row| {
-                had_rows = true;
+                raw_count += 1;
                 sample.push(&row);
                 if cost <= RAW_EPISODE_BYTES {
                     cost += 2 * std::mem::size_of::<DanmakuComment>() + row.text.capacity();
@@ -813,7 +841,13 @@ async fn load_track(
                 sample.push(row);
             }
         }
-        Ok::<_, Error>((sample.finish(color_mode), parsed, had_rows))
+        let filtered = raw_count - sample.seen;
+        Ok::<_, Error>((
+            sample.finish(color_mode),
+            parsed,
+            raw_count as i32,
+            filtered as i32,
+        ))
     })
     .await
     .map_err(|_| Error::Cancelled("danmaku_load: parse worker stopped".into()))??;
@@ -825,15 +859,14 @@ async fn load_track(
             raw.pop_front();
         }
     }
-    Ok((
-        DanmakuTrack {
-            comments,
-            source,
-            server,
-            episode_id,
-        },
-        had_rows,
-    ))
+    Ok(DanmakuTrack {
+        comments,
+        source,
+        server,
+        episode_id,
+        raw_count,
+        filtered_count,
+    })
 }
 
 // ---- resolving one episode ------------------------------------------------
@@ -915,70 +948,302 @@ pub async fn danmaku_rematch(
     resolve(config, target, None).await
 }
 
+fn server_key(server: &str) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    format!("{:016x}", KEYS.hash_one(server))
+}
+
+/// Return partial failures even when another server supplied an empty episode.
+/// Non-empty retry keys restrict the lookup to still-enabled sources.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn danmaku_report(
+    store: Arc<Store>,
+    config: DanmakuConfig,
+    target: DanmakuTarget,
+    rematch: bool,
+    retry_keys: Vec<String>,
+) -> Result<DanmakuReport, Error> {
+    let choice = if rematch {
+        None
+    } else {
+        danmaku_choice(store, target.key.clone())?
+    };
+    Ok(run_resolution(config, target, choice, &retry_keys).await.0)
+}
+
 async fn resolve(
     config: DanmakuConfig,
     target: DanmakuTarget,
     choice: Option<DanmakuChoice>,
 ) -> Result<Option<DanmakuTrack>, Error> {
-    tokio::time::timeout(RESOLVE_TIMEOUT, resolve_sources(&config, &target, choice))
-        .await
-        .map_err(|_| Error::Timeout("danmaku: 匹配和下载超时，请检查弹幕源".into()))?
+    let (report, error) = run_resolution(config, target, choice, &[]).await;
+    match (report.track, error) {
+        (None, Some(e)) => Err(e),
+        (track, _) => Ok(track),
+    }
+}
+
+async fn run_resolution(
+    config: DanmakuConfig,
+    target: DanmakuTarget,
+    choice: Option<DanmakuChoice>,
+    retry: &[String],
+) -> (DanmakuReport, Option<Error>) {
+    let mut servers = servers(&config);
+    servers.retain(|s| retry.is_empty() || retry.contains(&server_key(s)));
+    let mut attempts = Attempts::default();
+    let track = tokio::time::timeout(
+        RESOLVE_TIMEOUT,
+        resolve_sources(&config, &target, choice, &servers, &mut attempts),
+    )
+    .await;
+    let track = match track {
+        Ok(track) => track,
+        Err(_) => {
+            for server in &servers {
+                if attempts
+                    .reports
+                    .get(server)
+                    .is_none_or(|r| r.outcome == DanmakuOutcome::NoMatch)
+                {
+                    attempts.fail(
+                        server,
+                        Error::Timeout("danmaku: 匹配和下载超时，请检查弹幕源".into()),
+                        false,
+                    );
+                }
+            }
+            None
+        }
+    };
+    let sources = servers
+        .iter()
+        .enumerate()
+        .map(|(i,s)| {
+            let report = attempts
+                .reports
+                .remove(s)
+                .unwrap_or_else(|| summary(s, DanmakuOutcome::Skipped));
+            emit(Level::Debug, &format!(
+                "operation=danmaku stage=resolve sourceIndex={i} outcome={:?} raw={} blocked={} retryable={} errorCode={}",
+                report.outcome, report.raw_count, report.filtered_count, report.retryable, report.error_code.as_deref().unwrap_or("none")
+            ));
+            report
+        })
+        .collect();
+    (
+        DanmakuReport {
+            track: track.or(attempts.empty),
+            sources,
+        },
+        attempts.download_failure.or(attempts.lookup_failure),
+    )
+}
+
+fn summary(server: &str, outcome: DanmakuOutcome) -> DanmakuSourceReport {
+    DanmakuSourceReport {
+        key: server_key(server),
+        outcome,
+        raw_count: 0,
+        filtered_count: 0,
+        error_code: None,
+        retryable: false,
+    }
 }
 
 #[derive(Default)]
 struct Attempts {
     downloaded: HashSet<(String, i64)>,
+    reports: HashMap<String, DanmakuSourceReport>,
     empty: Option<DanmakuTrack>,
     lookup_failure: Option<Error>,
     download_failure: Option<Error>,
 }
 
 impl Attempts {
+    fn fail(&mut self, server: &str, e: Error, download: bool) {
+        let stage = if download { "download" } else { "lookup" };
+        emit(
+            Level::Warn,
+            &format!(
+                "operation=danmaku stage={stage} outcome=failed errorCode={}",
+                e.code()
+            ),
+        );
+        let mut report = summary(server, DanmakuOutcome::Failed);
+        report.error_code = Some(e.code().to_owned());
+        report.retryable = matches!(
+            e,
+            Error::Timeout(_)
+                | Error::Transport(_)
+                | Error::ServerError(_)
+                | Error::RateLimited(_)
+                | Error::Cancelled(_)
+        );
+        if download
+            || self
+                .reports
+                .get(server)
+                .is_none_or(|r| r.outcome != DanmakuOutcome::Failed)
+        {
+            self.reports.insert(server.into(), report);
+        }
+        if download {
+            &mut self.download_failure
+        } else {
+            &mut self.lookup_failure
+        }
+        .get_or_insert(e);
+    }
+
+    fn complete(
+        &mut self,
+        server: &str,
+        result: Result<DanmakuTrack, Error>,
+    ) -> Option<DanmakuTrack> {
+        match result {
+            Ok(track) => {
+                let had_rows = track.raw_count > 0;
+                let outcome = if !had_rows {
+                    DanmakuOutcome::Empty
+                } else if track.comments.is_empty() {
+                    DanmakuOutcome::Filtered
+                } else {
+                    DanmakuOutcome::Ready
+                };
+                let mut report = summary(server, outcome);
+                report.raw_count = track.raw_count;
+                report.filtered_count = track.filtered_count;
+                self.reports.insert(server.into(), report);
+                if had_rows {
+                    return Some(track);
+                }
+                self.empty.get_or_insert(track);
+            }
+            Err(e) => self.fail(server, e, true),
+        }
+        None
+    }
+
     // Remembered, matched and searched candidates can all refer to the same episode.
     async fn try_candidate(
         &mut self,
         config: &DanmakuConfig,
+        server: &str,
         candidate: Result<Option<Candidate>, Error>,
     ) -> Option<DanmakuTrack> {
-        let (stage, failure, result) = match candidate {
-            Ok(None) => return None,
-            Ok(Some(c)) => {
-                if !self.downloaded.insert((c.server.clone(), c.episode_id)) {
-                    return None;
-                }
-                (
-                    "download",
-                    &mut self.download_failure,
-                    load_track(config, c).await,
-                )
+        match candidate {
+            Ok(Some(c)) if self.downloaded.insert((c.server.clone(), c.episode_id)) => {
+                self.complete(server, load_track(config, c).await)
             }
-            Err(e) => ("lookup", &mut self.lookup_failure, Err(e)),
-        };
-        match result {
-            Ok((track, true)) => return Some(track),
-            Ok((track, false)) => {
-                self.empty.get_or_insert(track);
+            Ok(_) => {
+                self.reports
+                    .entry(server.into())
+                    .or_insert_with(|| summary(server, DanmakuOutcome::NoMatch));
+                None
             }
             Err(e) => {
-                emit(
-                    Level::Warn,
-                    &format!(
-                        "operation=danmaku stage={stage} outcome=failed errorCode={}",
-                        e.code()
-                    ),
-                );
-                failure.get_or_insert(e);
+                self.fail(server, e, false);
+                None
             }
         }
-        None
     }
+}
+
+// Match concurrently. The first configured source gets an exclusive window
+// for the comments request. If it stalls (during match or download), permit
+// exactly one already validated backup to race it. Dropping the set cancels
+// the other HTTP futures; no lower-priority task can publish a second track.
+async fn match_batch(
+    config: &DanmakuConfig,
+    target: &DanmakuTarget,
+    blocked: &[String],
+    servers: &[String],
+    attempts: &mut Attempts,
+) -> Option<DanmakuTrack> {
+    enum Reply {
+        Match(usize, Result<Option<Candidate>, Error>),
+        Load(usize, Result<DanmakuTrack, Error>),
+    }
+    let mut pending = tokio::task::JoinSet::new();
+    for (i, server) in servers.iter().cloned().enumerate() {
+        let target = target.clone();
+        let blocked = blocked.to_vec();
+        pending
+            .spawn(async move { Reply::Match(i, match_server(&server, &target, &blocked).await) });
+    }
+    let mut ready: Vec<Option<Candidate>> = (0..servers.len()).map(|_| None).collect();
+    let mut done = vec![false; servers.len()];
+    let grace = tokio::time::sleep(Duration::from_millis(200));
+    tokio::pin!(grace);
+    let mut slow = false;
+    let mut backup_started = false;
+    while let Some(first) = done.iter().position(|done| !done) {
+        let eligible = if slow && !backup_started {
+            servers.len()
+        } else {
+            first + 1
+        };
+        // Always consider a ready primary first, even if the timer also fired.
+        if let Some(i) = (first..eligible).find(|&i| ready[i].is_some()) {
+            let candidate = ready[i].take().unwrap();
+            if !attempts
+                .downloaded
+                .insert((candidate.server.clone(), candidate.episode_id))
+            {
+                done[i] = true;
+                continue;
+            }
+            if i != first {
+                backup_started = true;
+                emit(
+                    Level::Info,
+                    "operation=danmaku stage=download outcome=backup reason=slow",
+                );
+            }
+            let config = config.clone();
+            pending.spawn(async move { Reply::Load(i, load_track(&config, candidate).await) });
+            continue;
+        }
+        let result = tokio::select! {
+            biased;
+            result = pending.join_next() => result,
+            _ = &mut grace, if !slow => { slow = true; continue; }
+        };
+        match result {
+            Some(Ok(Reply::Match(i, Ok(Some(c))))) => ready[i] = Some(c),
+            Some(Ok(Reply::Match(i, result))) => {
+                done[i] = true;
+                attempts.try_candidate(config, &servers[i], result).await;
+            }
+            Some(Ok(Reply::Load(i, result))) => {
+                done[i] = true;
+                if let Some(track) = attempts.complete(&servers[i], result) {
+                    return Some(track);
+                }
+            }
+            // A stopped worker must not turn a request into a false “no match”.
+            _ => {
+                attempts.fail(
+                    &servers[first],
+                    Error::Cancelled("danmaku_match: worker stopped".into()),
+                    false,
+                );
+                done[first] = true;
+            }
+        }
+    }
+    None
 }
 
 async fn resolve_sources(
     config: &DanmakuConfig,
     target: &DanmakuTarget,
     choice: Option<DanmakuChoice>,
-) -> Result<Option<DanmakuTrack>, Error> {
+    servers: &[String],
+    attempts: &mut Attempts,
+) -> Option<DanmakuTrack> {
     // The saved choice is a *season* offset, never evidence that an
     // unnumbered item is episode one. Manual search/load stays available.
     if !target.movie && target.episode.is_none_or(|n| n <= 0) {
@@ -986,10 +1251,8 @@ async fn resolve_sources(
             Level::Debug,
             "operation=danmaku stage=resolve outcome=skip reason=unknownEpisode",
         );
-        return Ok(None);
+        return None;
     }
-    let servers = servers(config);
-    let mut attempts = Attempts::default();
     if let Some(DanmakuChoice {
         server: Some(server),
         anime_id: Some(anime_id),
@@ -1000,15 +1263,15 @@ async fn resolve_sources(
     {
         if servers.contains(&server) {
             let anime = DanmakuAnime {
-                server,
+                server: server.clone(),
                 anime_id,
                 title: anime_title.unwrap_or_default(),
                 kind: String::new(),
                 episode_count: None,
             };
             let candidate = episode_of_anime(anime, target, Some(offset)).await;
-            if let Some(track) = attempts.try_candidate(config, candidate).await {
-                return Ok(Some(track));
+            if let Some(track) = attempts.try_candidate(config, &server, candidate).await {
+                return Some(track);
             }
         }
     }
@@ -1017,40 +1280,22 @@ async fn resolve_sources(
     if target.season != Some(0) && !target.title.trim().is_empty() {
         let blocked = split_keywords(&config.search_block_words);
         for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
-            // Match concurrently, download in priority order. Drop the JoinSet (and
-            // cancel outstanding matches) only after a usable episode is available.
-            let mut tasks = tokio::task::JoinSet::new();
-            for (i, server) in batch.iter().cloned().enumerate() {
-                let target = target.clone();
-                let blocked = blocked.clone();
-                tasks.spawn(async move { (i, match_server(&server, &target, &blocked).await) });
-            }
-            let mut replies: Vec<_> = (0..batch.len()).map(|_| None).collect();
-            for i in 0..batch.len() {
-                while replies[i].is_none() {
-                    match tasks.join_next().await {
-                        Some(Ok((index, found))) => replies[index] = Some(found),
-                        Some(Err(_)) => continue,
-                        None => break,
-                    }
-                }
-                let candidate = replies[i].take().unwrap_or_else(|| {
-                    Err(Error::Cancelled("danmaku_match: worker stopped".into()))
-                });
-                if let Some(track) = attempts.try_candidate(config, candidate).await {
-                    return Ok(Some(track));
-                }
+            if let Some(track) = match_batch(config, target, &blocked, batch, attempts).await {
+                return Some(track);
             }
         }
         // Keep one best title per server. The same anime ID from another
         // server may still be playable if the first one cannot deliver it.
         for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
             let mut best = Vec::new();
-            for result in search_servers(batch, &target.title, target.movie_year).await {
+            for (server, result) in batch
+                .iter()
+                .zip(search_servers(batch, &target.title, target.movie_year).await)
+            {
                 let hits = match result {
                     Ok(hits) => hits,
                     Err(e) => {
-                        attempts.lookup_failure.get_or_insert(e);
+                        attempts.fail(server, e, false);
                         continue;
                     }
                 };
@@ -1062,22 +1307,15 @@ async fn resolve_sources(
                 }
             }
             for anime in rank_animes(best, &target.title, target.season, target.movie, &[]) {
+                let server = anime.server.clone();
                 let candidate = episode_of_anime(anime, target, None).await;
-                if let Some(track) = attempts.try_candidate(config, candidate).await {
-                    return Ok(Some(track));
+                if let Some(track) = attempts.try_candidate(config, &server, candidate).await {
+                    return Some(track);
                 }
             }
         }
     }
-    // Prefer an actual download failure over a previous lookup error.
-    match (
-        attempts.empty,
-        attempts.download_failure.or(attempts.lookup_failure),
-    ) {
-        (Some(track), _) => Ok(Some(track)),
-        (None, Some(e)) => Err(e),
-        (None, None) => Ok(None),
-    }
+    None
 }
 
 /// Only a saved manual pick may use positional numbering for an unlabelled episode.

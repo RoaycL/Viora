@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 use crate::log::{self, Level};
 use crate::models::{ItemKind, MediaItem, MediaSource, PlaybackRequest};
-use crate::net::now_ms;
+use crate::net::{now_ms, response_etag, strong_etag};
 use crate::store::{storage, Store};
 use crate::Error;
 
@@ -58,7 +58,7 @@ impl DownloadState {
                     6,
                     rusqlite::types::Type::Text,
                     "unknown download state".into(),
-                ))
+                ));
             }
         })
     }
@@ -187,6 +187,8 @@ impl Store {
 #[uniffi::export(with_foreign)]
 pub trait DownloadListener: Send + Sync {
     fn changed(&self);
+    /// Transfer-only event. The task and its state have not changed.
+    fn progress(&self, id: String, received: i64, total: Option<i64>);
 }
 
 /// `剧名 S1E2 标题 [条目 ID].扩展名`, without characters file systems refuse.
@@ -239,23 +241,6 @@ fn file_len(path: &Path) -> Result<i64, Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(Error::Storage(format!("download metadata: {e}"))),
     }
-}
-
-// If-Range requires a strong entity tag. Don't put a weak tag, a list of
-// tags, or an unbounded header from the server into the saved job.
-fn strong_etag(value: &str) -> bool {
-    (3..=1024).contains(&value.len())
-        && value.starts_with('"')
-        && value.ends_with('"')
-        && value[1..value.len() - 1]
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"')
-}
-
-fn response_etag(response: &reqwest::Response) -> Option<&str> {
-    let mut tags = response.headers().get_all("etag").iter();
-    let tag = tags.next()?.to_str().ok()?;
-    (tags.next().is_none() && strong_etag(tag)).then_some(tag)
 }
 
 fn interrupted(e: reqwest::Error) -> String {
@@ -470,13 +455,15 @@ impl Downloads {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn notify(&self) {
-        let l = self
-            .listener
+    fn listener(&self) -> Option<Arc<dyn DownloadListener>> {
+        self.listener
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(l) = l {
+            .clone()
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Some(l) = self.listener() {
             l.changed();
         }
     }
@@ -848,7 +835,9 @@ impl Downloads {
             }
             if last_notify.elapsed().as_millis() > NOTIFY_EVERY_MS {
                 last_notify = Instant::now();
-                self.notify();
+                if let Some(listener) = self.listener() {
+                    listener.progress(entry.id.clone(), received, total);
+                }
             }
         }
         std::io::Write::flush(&mut file).map_err(|e| format!("写入文件失败：{e}"))?;

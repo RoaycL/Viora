@@ -49,10 +49,19 @@ static async Task Check(string mode, string clip, bool enhanced)
     Environment.SetEnvironmentVariable("VIORA_MPV_PRESENT", mode);
     Console.WriteLine($"Testing requested={mode}");
     using var player = new MpvPlayer("Viora-MpvRender", highQuality: enhanced, mapHdr: enhanced);
-    if (player.FiltersRejected || player.Get("scale") != (enhanced ? "ewa_lanczossharp" : "ewa_lanczos") ||
+    if (player.ScaleRejected || player.MappingRejected || player.Get("scale") != (enhanced ? "ewa_lanczossharp" : "ewa_lanczos") ||
         player.Get("tone-mapping") != (enhanced ? "mobius" : "auto"))
         throw new InvalidOperationException($"mpv did not apply the expected filters, enhanced={enhanced}");
     Console.WriteLine($"scale={player.Get("scale")} tone-mapping={player.Get("tone-mapping")}");
+    if (enhanced)
+    {
+        var disk = PlayerBuffer.Apply(1024, 256, () => PlayerBuffer.WritableDirectory(Path.GetDirectoryName(clip)!), player.Set, player.Get);
+        var memory = PlayerBuffer.Apply(1024, 256, () => throw new UnauthorizedAccessException(), player.Set, player.Get);
+        Console.WriteLine($"buffer disk={disk.Disk} reason={disk.Failure} fallback={memory.Summary}");
+        if (disk.Disk != true || memory is not { Disk: false, Limit: 256 } ||
+            player.GetDouble("demuxer-max-bytes") != (256L << 20) || player.GetDouble("demuxer-max-back-bytes") != (64L << 20))
+            throw new InvalidOperationException("mpv disk buffer or bounded fallback did not take effect");
+    }
     player.Log += Console.WriteLine;
     // The packaged libmpv omits the Y4M demuxer. Use its native raw I420 reader.
     foreach (var (key, value) in new[]

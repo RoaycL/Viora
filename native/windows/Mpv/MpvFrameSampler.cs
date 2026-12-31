@@ -17,7 +17,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
     private readonly ID3D11Texture2D _sample, _staging;
     private readonly ID3D11UnorderedAccessView _output;
     private readonly byte[] _pixels = new byte[Side * Side * 4];
-    private long _pending, _next;
+    private long _pending, _next, _position;
 
     // The shader reads normalized RGB from either BGRA8 or RGB10A2. The PQ
     // adjustment is for recognition only and never touches the displayed image.
@@ -71,7 +71,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
         catch { Dispose(); throw; }
     }
 
-    internal void Capture(bool direct, Action<byte[], int, int> submit)
+    internal void Capture(bool direct, long position, Action<byte[], int, int, long, long> submit)
     {
         long now = Environment.TickCount64;
         if (_pending != 0)
@@ -87,7 +87,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
                         .CopyTo(_pixels.AsSpan(row * Side * 4));
             }
             finally { _context.Unmap(_staging, 0); }
-            if (now - _pending < 250) submit(_pixels, Side, Side);
+            if (now - _pending < 250) submit(_pixels, Side, Side, _pending, _position);
             _pending = 0;
         }
         if (now < _next) return;
@@ -110,6 +110,7 @@ internal sealed unsafe class MpvFrameSampler : IDisposable
         }
         _context.CopyResource(_staging, _sample);
         _pending = now;
+        _position = position;
     }
 
     public void Dispose()

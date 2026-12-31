@@ -456,15 +456,14 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         if (!Settings.Danmaku.Enabled) return null;
         var target = VioraEngineMethods.DanmakuTarget(playback.ServerId, playback.Item);
-        if (await MatchDanmaku(target) is not { Comments.Length: > 0 } track) return null;
+        if ((await MatchDanmaku(target))?.Track is not { Comments.Length: > 0 } track) return null;
         return (track, DanmakuShiftOf(target));
     }
 
-    public async Task<DanmakuTrack?> MatchDanmaku(DanmakuTarget target, bool ignoreChoice = false)
+    public async Task<DanmakuReport?> MatchDanmaku(DanmakuTarget target, bool ignoreChoice = false, string[]? retry = null)
     {
         if (DanmakuSources() is not { } config) return null;
-        return ignoreChoice ? await VioraEngineMethods.DanmakuRematch(config, target)
-                            : await VioraEngineMethods.DanmakuResolve(_store, config, target);
+        return await VioraEngineMethods.DanmakuReport(_store, config, target, ignoreChoice, retry ?? []);
     }
 
     // ---- Online subtitles (OpenSubtitles, 射手网) for what is playing. ----
@@ -506,6 +505,14 @@ internal sealed partial class EngineTrialSession : IDisposable
     // ---- Downloads: one engine downloader per store for the whole process; it keeps going. ----
 
     private static readonly Dictionary<string, Downloads> Downloaders = new();
+    internal (object, object, string) DownloadAudience => (_loginScope, _feedAudience, Settings.ParentalScope);
+
+    internal DownloadEntry? CurrentDownload(string dir, DownloadEntry shown)
+    {
+        var current = Downloads(dir).Find(shown.ServerId, shown.Item.Id, shown.Account, shown.Source.Id);
+        return current?.Id == shown.Id && current.AddedMs == shown.AddedMs &&
+            AllowsDownload(current, Settings.Parental(), new()) ? current : null;
+    }
 
     public Downloads Downloads(string dir)
     {
@@ -1047,7 +1054,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     private sealed record IndexReply(bool Changed, ServerRecord? Missed = null);
 
     // A slow login must not keep another server from refreshing or publishing its index.
-    private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null, HashSet<string>? skipped = null)
+    private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null, HashSet<string>? skipped = null, bool reportStale = false)
     {
         var records = VisibleServers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != (primary ?? ServerId)
             && skipped?.Contains(r.Id) != true && !Offline(r.Id)).ToArray();
@@ -1077,7 +1084,7 @@ internal sealed partial class EngineTrialSession : IDisposable
             }
             catch (TimeoutException) { _ = sync.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); }
             catch (EngineException) { } // Keep showing a previously complete index.
-            return new(opening, at is null ? record : null);
+            return new(opening, reportStale || at is null ? record : null);
         }
         return records.Select(Refresh).ToArray();
     }
@@ -1085,14 +1092,15 @@ internal sealed partial class EngineTrialSession : IDisposable
     private async Task<string[]> PrepareOtherServers() =>
         (await Task.WhenAll(PrepareOtherServers(all: false))).Select(r => r.Missed).OfType<ServerRecord>().Select(NameOf).ToArray();
 
-    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary, HashSet<string>? skipped = null, bool all = true)
+    private Task<IndexReply>[] RefreshIndexes(Task<bool> ready, string? primary, HashSet<string>? skipped = null, bool all = true, bool reportStale = false)
     {
         async Task<IndexReply> Primary()
         {
-            if (primary is not null && skipped?.Contains(primary) == true || !await ready || ServerId != primary || !all && (primary is null || Record(primary)?.Aggregate != true)) return new(false);
+            if (primary is not null && skipped?.Contains(primary) == true || !await ready || ServerId != primary || !all && (primary is null || Record(primary)?.Aggregate != true))
+                return new(false, reportStale && primary is not null ? Record(primary) : null);
             return new(await EnsureIndex());
         }
-        return [Primary(), .. PrepareOtherServers(all, primary, skipped)];
+        return [Primary(), .. PrepareOtherServers(all, primary, skipped, reportStale)];
     }
 
     /// <summary>

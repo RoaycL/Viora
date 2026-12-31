@@ -34,6 +34,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.viora_engine.DanmakuTrack
+import uniffi.viora_engine.DanmakuOutcome
+import uniffi.viora_engine.DanmakuReport
 import uniffi.viora_engine.DownloadEntry
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
@@ -103,7 +105,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     // Around it.
     private var series: Triple<String, String?, Boolean>? = null
-    private var episodes: Deferred<List<EpisodeSlot>>? = null
+    private var episodes: Deferred<EpisodeBatch>? = null
+    private var episodeBatch: EpisodeBatch? = null
     private var next: EpisodeSlot? = null
     private var previous: EpisodeSlot? = null
     private val refreshed = HashSet<PlayerSource.Version>()
@@ -136,6 +139,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     var danmakuTrack: DanmakuTrack? = null
         private set
     var danmakuLoading = false
+        private set
+    var danmakuRetry: List<String> = emptyList()
         private set
     private var danmakuMessage: String? = null
     private var danmakuWanted = true
@@ -384,10 +389,12 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         next = null
         previous = null
         neighboursPending = o.item.kind == ItemKind.EPISODE
+        episodeBatch = null
         danmakuJob?.cancel()
         danmakuJob = null
         danmakuLoading = false
         danmakuTrack = null
+        danmakuRetry = emptyList()
         danmakuMessage = null
         danmaku.comments = emptyList()
         danmaku.shiftMs = 0
@@ -728,8 +735,21 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (o == null || !isEpisode) return finish()
         opening = scope.launch {
             // The next episode may already be known from this server's own list.
-            if (next == null) quietly { withTimeoutOrNull(OTHERS_MS) { neighbours(o) } }
-            if (progress != null || checkSleep(ended = true)) return@launch
+            if (next?.follows(o.item) != true) quietly {
+                withTimeoutOrNull(OTHERS_MS) {
+                    neighbours(o)
+                    if (o.sameItem(source) && next?.follows(o.item) != true) {
+                        episodeBatch?.takeIf { it.failures.isNotEmpty() }?.let { neighbours(o, it, 3_000) }
+                    }
+                }
+            }
+            if (!o.sameItem(source) || progress != null || checkSleep(ended = true)) return@launch
+            if (next?.follows(o.item) != true && episodeBatch?.failures?.isEmpty() != true) {
+                goingOn = false
+                episodes()
+                stage.toast("部分分集暂不可用，请在选集中重试")
+                return@launch
+            }
             if (next == null) finish() else {
                 goingOn = true
                 goTo(1)
@@ -1017,26 +1037,28 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     private fun seriesKey(o: PlayerSource, offline: Boolean) = Triple(o.accountScope, o.item.seriesId, offline)
 
-    private fun episodeList(o: PlayerSource): Deferred<List<EpisodeSlot>> {
+    private fun episodeList(o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS): Deferred<EpisodeBatch> {
         val local = playback?.takeIf { it.offline && it.accountScope == o.accountScope && it.item?.id == o.item.id }
         val id = seriesKey(o, local != null)
-        episodes?.takeIf { id == series && !it.isCancelled }?.let { return it }
+        episodes?.takeIf { id == series && !it.isCancelled && (retry == null || !it.isCompleted) }?.let { return it }
         episodes?.cancel()
         series = id
         return scope.async {
             val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
-            if (local == null) return@async browser.episodeQueue(o)
+            if (local == null) return@async browser.episodeQueue(o, retry, budgetMs)
             val remote = quietly { withTimeoutOrNull(3_000) { browser.playbackAccount(local)?.episodes(seriesId, null) } }
             browser.playbackAccount(local)
             val listed = remote?.takeIf { all -> all.any { it.id == o.item.id } }
                 ?: withContext(Dispatchers.IO) { browser.store.downloadedEpisodes(o.serverId, o.accountScope, seriesId) }
-            episodeSlots(o, listed.map { EpisodeRef(o.serverId, o.accountScope, it) }, complete = listed === remote)
+            EpisodeBatch(episodeSlots(o, listed.map { EpisodeRef(o.serverId, o.accountScope, it) }, complete = listed === remote))
         }.also { episodes = it }
     }
 
-    private suspend fun neighbours(o: PlayerSource) {
-        val all = episodeList(o).await()
-        if (!o.sameItem(source)) return
+    private suspend fun neighbours(o: PlayerSource, retry: EpisodeBatch? = null, budgetMs: Long = SIDE_TIMEOUT_MS) {
+        val request = episodeList(o, retry, budgetMs)
+        val all = request.await()
+        if (!o.sameItem(source) || request !== episodes) return
+        episodeBatch = all
         next = all.neighbour(o, 1)
         previous = all.neighbour(o, -1)
         showButtons()
@@ -1060,7 +1082,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         }
     }
 
-    private fun showButtons() = osd.title(source?.let { PlayerRules.resolution(it.source).takeIf { r -> r != "未知" } ?: "资源" }, isEpisode, next != null)
+    private fun showButtons() = osd.title(source?.let { PlayerRules.resolution(it.source).takeIf { r -> r != "未知" } ?: "资源" },
+        isEpisode, next != null || episodeBatch?.failures?.isNotEmpty() == true)
 
     /** Selection, preloading and autoplay all use the same account-bound slot. */
     private suspend fun versionOf(o: PlayerSource, episode: EpisodeSlot): PlayerSource {
@@ -1088,6 +1111,11 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         val o = source ?: return
         val episode = if (step > 0) next else previous
         if (episode == null) {
+            if (isEpisode && !neighboursPending && episodeBatch?.failures?.isEmpty() != true) {
+                episodes()
+                stage.toast("分集列表未加载完整，请重试")
+                return
+            }
             if (isEpisode) stage.toast(if (neighboursPending) "正在获取分集…" else if (step > 0) "已经是最后一集" else "已经是第一集")
             return
         }
@@ -1269,7 +1297,13 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     override fun episodes() {
         val o = source ?: return
-        panel(EpisodesPanel(this, o, scope, episodeList(o), images, { e -> still(e.server, e.item) }) { episode ->
+        panel(EpisodesPanel(this, o, scope, episodeList(o), images, { e -> still(e.server, e.item) }, { partial ->
+            if (o.sameItem(source)) {
+                episodeList(o, partial)
+                scope.launch { quietly { neighbours(o) } }
+                episodes()
+            }
+        }) { episode ->
             closePanel()
             if (!episode.contains(o) && o.sameItem(source)) play(episode)
         }, 310)
@@ -1283,16 +1317,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     val danmakuStatus: String
         get() = when {
             danmakuLoading -> danmakuMessage ?: "加载中…"
-            danmakuTrack != null -> "${if (danmakuOn) "开" else "关"} · ${danmakuTrack!!.comments.size} 条"
+            danmakuTrack != null -> "${if (danmakuOn) "开" else "关"} · ${danmakuTrack!!.comments.size} 条" +
+                (danmakuMessage?.let { " · $it" } ?: "")
             browser.danmakuConfig() == null -> "未配置服务器"
             else -> danmakuMessage ?: "未加载"
         }
 
-    fun loadDanmaku(announce: Boolean, remember: ((Long) -> Unit)? = null, load: suspend () -> Pair<DanmakuTrack, Long>?) {
+    fun loadDanmaku(announce: Boolean, remember: ((Long) -> Unit)? = null, load: suspend () -> Pair<DanmakuReport, Long>?) {
         val o = source ?: return
         if (browser.danmakuConfig() == null) return showDanmaku()
         danmakuJob?.cancel()
         danmakuLoading = true
+        danmakuRetry = emptyList()
         danmakuMessage = if (remember == null) "正在匹配弹幕…" else "正在下载弹幕…"
         lateinit var mine: Job
         mine = scope.launch(start = CoroutineStart.LAZY) {
@@ -1300,14 +1336,28 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
             try {
                 val result = load()
                 if (!current()) return@launch
-                if (result == null || result.first.comments.isEmpty()) {
-                    val message = if (result == null) "未匹配到弹幕" else "弹幕内容为空"
+                val sources = result?.first?.sources.orEmpty()
+                danmakuRetry = sources.filter { it.retryable }.map { it.key }
+                val failed = sources.count { it.outcome == DanmakuOutcome.FAILED }
+                val track = result?.first?.track
+                val partial = if (failed > 0) "有 $failed 个弹幕源失败" else null
+                if (result == null || track == null || track.comments.isEmpty()) {
+                    val message = if (failed > 0 && failed == sources.size) {
+                        if (sources.any { it.errorCode == "AuthRejected" }) "弹幕源验证失败，请检查设置" else "弹幕源全部加载失败"
+                    } else {
+                        val why = when {
+                            track == null -> "未匹配到弹幕"
+                            track.rawCount == 0 -> "弹幕内容为空"
+                            else -> "已过滤全部 ${track.filteredCount} 条弹幕"
+                        }
+                        if (partial == null) why else "$why · $partial"
+                    }
                     danmakuMessage = message
                     if (announce) stage.toast(message)
                     return@launch
                 }
-                val (track, shiftMs) = result
-                danmakuMessage = null
+                val shiftMs = result.second
+                danmakuMessage = partial
                 danmakuTrack = track
                 danmaku.shiftMs = shiftMs
                 danmaku.comments = track.comments
