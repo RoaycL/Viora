@@ -9,10 +9,11 @@ internal data class EpisodeRef(val server: String, val scope: String, val item: 
     val numbered get() = (item.seasonNumber ?: -1) >= 0 && (item.episodeNumber ?: 0) > 0
 }
 
-internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean, private val canCrossSeason: Boolean) {
+internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean, private val canCrossSeason: Boolean, val homeOnly: Boolean = false) {
     val primary get() = copies.first()
     val item get() = primary.item
     fun contains(o: PlayerSource) = copies.any { it.matches(o) }
+    fun restrict(local: List<EpisodeRef>) = EpisodeSlot(local, ambiguous, canCrossSeason, true)
 
     /** Gaps and unnumbered or contradictory entries need an explicit choice before jumping. */
     fun follows(current: MediaItem): Boolean {
@@ -53,14 +54,24 @@ internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: 
     val canCrossSeason = complete && entries.any { it.matches(o) } &&
         unknown.none { (it.item.seasonNumber ?: -1) < 0 }
     val unknownEnds = unknown.mapTo(mutableSetOf()) { it.item.seasonNumber }
-    val slots = numbered.groupBy { it.item.seasonNumber to it.item.episodeNumber }.flatMap { (key, candidates) ->
+    val slots = numbered.groupBy { it.item.seasonNumber to it.item.episodeNumber }.map { (key, candidates) ->
         val observed = if (candidates.size == 1) reports.getValue(fileKey(candidates.first()))
             else candidates.flatMap { reports.getValue(fileKey(it)) }
         val conflict = observed.size > 1 && (observed.any {
             it.item.seasonNumber != key.first || it.item.episodeNumber != key.second
         } || observed.conflictingId { it.tmdbId } || observed.conflictingId { it.imdbId } || observed.conflictingId { it.tvdbId })
-        if (conflict) candidates.map { EpisodeSlot(listOf(it), true, false) }
-        else listOf(EpisodeSlot(candidates, false, canCrossSeason && key.first?.minus(1) !in unknownEnds))
+        val boundary = canCrossSeason && key.first?.minus(1) !in unknownEnds
+        if (!conflict) EpisodeSlot(candidates, false, boundary)
+        else {
+            // A disagreement between libraries must never enable a cross-library jump.
+            // Local consecutive episodes remain usable when the local listing itself agrees.
+            val home = candidates.singleOrNull { it.server == o.serverId && it.scope == o.accountScope }
+            val local = home?.let { reports.getValue(fileKey(it)) }
+            val valid = local != null && local.none {
+                it.item.seasonNumber != key.first || it.item.episodeNumber != key.second
+            } && !local.conflictingId { it.tmdbId } && !local.conflictingId { it.imdbId } && !local.conflictingId { it.tvdbId }
+            EpisodeSlot(listOf(home ?: candidates.first()), !valid, boundary, homeOnly = true)
+        }
     }
     val unnamed = unknown.filter { it.server == o.serverId }.map { EpisodeSlot(listOf(it), true, false) }
     return (slots + unnamed).sortedWith(compareBy(
@@ -73,10 +84,17 @@ internal fun List<EpisodeSlot>.neighbour(o: PlayerSource, step: Int): EpisodeSlo
     val current = indexOfFirst { it.contains(o) }
     if (current < 0 || step == 0) return null
     var index = current + step
-    // Keep conflicting copies in the panel, but never treat one as another episode.
+    // Do not confuse unnumbered rows with another episode.
     while (index in indices && this[index].item.seasonNumber == o.item.seasonNumber &&
         this[index].item.episodeNumber == o.item.episodeNumber) index += step
     val target = getOrNull(index)?.takeIf { (it.item.seasonNumber == 0) == (o.item.seasonNumber == 0) } ?: return null
     // A conflict at either end requires confirmation, including on queue reuse.
-    return if (this[current].ambiguous) EpisodeSlot(target.copies, true, false) else target
+    val from = this[current]
+    if (from.ambiguous) return EpisodeSlot(target.copies, true, false)
+    if (from.homeOnly || target.homeOnly) {
+        val local = target.copies.filter { it.server == o.serverId && it.scope == o.accountScope }
+        return if (local.isEmpty()) EpisodeSlot(target.copies, true, false)
+            else target.restrict(local)
+    }
+    return target
 }

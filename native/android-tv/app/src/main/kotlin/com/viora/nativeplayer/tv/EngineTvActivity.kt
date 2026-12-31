@@ -224,6 +224,8 @@ class EngineTvActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         TvEngine.speaker = speak
+        // Back from the lock screen or another app: servers left out as unreachable may be back.
+        if (::browser.isInitialized) browser.recheckOffline()
     }
 
     override fun onPause() {

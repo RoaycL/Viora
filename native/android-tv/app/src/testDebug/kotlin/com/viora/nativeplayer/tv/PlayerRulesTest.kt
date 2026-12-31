@@ -190,6 +190,20 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun ownEpisodeWinsOverAContradictingCopyOnAnotherServer() {
+        val first = item(ItemKind.EPISODE, 1, 1, id = "a1").copy(seriesId = "parent-a", tmdbId = "1")
+        val now = version("a", 1920, item = first)
+        val second = EpisodeRef("a", now.accountScope, first.copy(id = "a2", episodeNumber = 2, tmdbId = "2"))
+        val peer = EpisodeRef("b", "scope-b", second.item.copy(id = "b2", seriesId = "parent-b", tmdbId = "99"))
+        val slots = episodeSlots(now, listOf(second, peer))
+        val next = slots.neighbour(now, 1)!!
+        assertEquals(second, next.primary)
+        assertEquals(false, next.ambiguous)
+        assertEquals(true, next.follows(first))
+        assertEquals(1, slots.count { it.item.episodeNumber == 2 })
+    }
+
+    @Test
     fun onlyACompleteListCanEstablishTheEndOfASeason() {
         val first = item(ItemKind.EPISODE, 1, 1).copy(seriesId = "parent")
         val now = version("a", 1920, item = first)
@@ -219,7 +233,7 @@ class PlayerRulesTest {
             val target = queue.neighbour(now, 1)!!
             assertEquals(next, target.primary)
             assertEquals(false, target.follows(first))
-            assertEquals(rows.toSet(), queue.flatMap { it.copies }.toSet())
+            assertEquals(listOf(own, next), queue.flatMap { it.copies })
         }
         val conflict = next.copy(server = "c", item = next.item.copy(tmdbId = "309"))
         assertEquals(false, episodeSlots(now, listOf(own, next, conflict)).neighbour(now, 1)!!.follows(first))
@@ -241,9 +255,9 @@ class PlayerRulesTest {
         for (input in listOf(listOf(own, bridge, peer, next), listOf(next, peer, bridge, own))) {
             val queue = episodeSlots(now, input)
             assertEquals(false, queue.neighbour(now, 1)!!.follows(now.item))
-            assertEquals(4, queue.size)
+            assertEquals(2, queue.size)
             assertEquals(1, queue.count { it.contains(now) })
-            assertEquals(true, queue.any { it.primary == peer })
+            assertEquals(false, queue.any { it.primary == peer })
         }
         val changed = now.copy(item = sparse.copy(tmdbId = "201"))
         val listing = listOf(own, next)

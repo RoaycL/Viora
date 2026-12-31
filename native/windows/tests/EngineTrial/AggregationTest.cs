@@ -164,8 +164,14 @@ internal static class AggregationTest
                 ServerId = name, Item = missingId.Item with { TmdbId = name },
             };
             var conflictQueue = new EpisodeQueue(queue.Current, [missingId, Copy("100"), Copy("101")], b);
-            check(conflictQueue.Next is null && conflictQueue.AfterGap is not null && conflictQueue.Items.Length == 4,
-                "an ID-less preferred episode cannot hide conflict between two explicit IDs");
+            check(conflictQueue.Next is null && conflictQueue.AfterGap is not null && conflictQueue.Items.Length == 2,
+                "an ID-less preferred episode cannot hide conflict between two explicit IDs (shown once)");
+            var homeNext = queue.Current with { Item = queue.Current.Item with { Id = "epA2own", EpisodeNumber = 2, TmdbId = "own2" } };
+            var foreignNow = queue.Current with { ServerId = "z", Item = queue.Current.Item with { Id = "z1" } };
+            var foreignNext = foreignNow with { Item = foreignNow.Item with { Id = "z2", EpisodeNumber = 2, TmdbId = "other2" } };
+            var own = new EpisodeQueue(queue.Current, [foreignNext, homeNext, foreignNow], null, incomplete: true);
+            check(own.Items.Length == 2 && own.Next == homeNext && own.AfterGap is null,
+                "this server's episode wins over a contradicting copy elsewhere: one row per episode, auto-play continues");
             trial.SetAggregate(b, false);
             var gap = await trial.PlaybackQueue(stream);
             check(gap.Next == null && gap.AfterGap?.Is(a, "epA3") == true, "an excluded library leaves a gap and cannot trigger an automatic jump");

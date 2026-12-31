@@ -27,6 +27,7 @@ pub mod plex;
 pub mod previews;
 pub mod qr;
 pub mod ratings;
+pub mod reachability;
 pub mod segments;
 pub mod settings_sync;
 pub mod store;

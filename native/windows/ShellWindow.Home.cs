@@ -181,6 +181,10 @@ internal sealed partial class ShellWindow
             _mouseFocusedRail = null;
             _lastRailMouse = null;
             _lastShellMouse = e.WindowActivationState == WindowActivationState.Deactivated ? null : CurrentMouseScreen();
+#if VIORA_ENGINE
+            // Back from another app or the lock screen: servers left out as unreachable may be back.
+            if (e.WindowActivationState != WindowActivationState.Deactivated && !_exiting) _engine?.RecheckOffline();
+#endif
         };
         // Flutter v0.17.8 art.dart/backdrop.dart; no images, account state or network.
         var angle = 150 * Math.PI / 180;

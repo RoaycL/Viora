@@ -128,10 +128,14 @@ private suspend fun EngineBrowser.everywhere(
             val account = quietly { signedIn(record.id) }
             try {
                 val items = account?.let { withTimeoutOrNull(SIDE_TIMEOUT_MS * 2) { read(record.id, it) } }
+                if (account != null) {
+                    if (items != null) reached(record.id, "read") else unreached(record.id, EngineException.Timeout("read"), "read")
+                }
                 ServerReply(record.id, account, items)
             } catch (_: EngineException.Unsupported) {
                 ServerReply(record.id, account, emptyList()) // Plex has no favorites
             } catch (e: EngineException) {
+                unreached(record.id, e, "read")
                 ServerReply(record.id, account, null, e)
             }
         }
@@ -193,7 +197,15 @@ private suspend fun EngineBrowser.bindIndexes() = withContext(Dispatchers.IO) {
     readable
 }
 
-private suspend fun EngineBrowser.signedIn(id: String) = withTimeoutOrNull(SIDE_TIMEOUT_MS) { open(id) }
+// A server that stopped answering is skipped until a background check finds it again.
+// A sign-in that outlasts the wait goes on; pages stop waiting for it meanwhile.
+private suspend fun EngineBrowser.signedIn(id: String): ServerAccount? {
+    accountOf(id)?.let { return it }
+    if (unreachable(id)) return null
+    val opened = withTimeoutOrNull(SIDE_TIMEOUT_MS) { listOf(open(id)) }
+    if (opened == null) unreached(id, EngineException.Timeout("sign-in"), "signIn")
+    return opened?.single()
+}
 
 private enum class IndexState { CURRENT, UPDATED, MISSED }
 
@@ -539,6 +551,8 @@ internal suspend fun EngineBrowser.sourcesEverywhere(
     suspend fun fetch(copy: ServerItem) {
         val id = copy.serverId
         if (only != null && id !in only) return
+        // Another server that stopped answering is skipped until a background check finds it.
+        if (copy !== home && unreachable(id)) return
         try {
             val sources = withTimeoutOrNull(SIDE_TIMEOUT_MS) {
                 val account = on(id)
@@ -551,6 +565,7 @@ internal suspend fun EngineBrowser.sourcesEverywhere(
                 targets.flatMap { sourcesOf(id, it) }.also { requireOwner(id, scope, account) }
             } ?: throw EngineException.Timeout("获取播放资源超时")
             completed += id
+            reached(id, "sources")
             if (sources.isNotEmpty()) {
                 replies.addAll(sources)
                 partial(current())
@@ -559,6 +574,7 @@ internal suspend fun EngineBrowser.sourcesEverywhere(
             throw cancelled
         } catch (failure: Exception) {
             AppLog.write("operation=playback_sources outcome=failed primary=${copy === home} errorCode=${failure.javaClass.simpleName}")
+            unreached(id, failure, "sources")
             errors.add(failure)
             failed.add(id)
         }
@@ -607,6 +623,22 @@ internal suspend fun EngineBrowser.fallbackSource(
     try { ready.await() } finally { lookup.cancel() }
 }
 
+/**
+ * This server's own episodes only, as the stable app used them: enough to know the next
+ * episode in the same season without waiting for every other library. Never complete, so
+ * it cannot bridge seasons on its own.
+ */
+internal suspend fun EngineBrowser.ownEpisodeSlots(o: PlayerSource): List<EpisodeSlot> = withContext(Dispatchers.IO) {
+    val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+    val account = on(o.serverId)
+    requireOwner(o.serverId, o.accountScope, account)
+    val refs = account.episodes(seriesId, null).also { requireOwner(o.serverId, o.accountScope, account) }.mapNotNull {
+        if (it.kind != ItemKind.EPISODE || !it.seriesId.isNullOrBlank() && it.seriesId != seriesId) null
+        else EpisodeRef(o.serverId, o.accountScope, it.copy(seriesId = seriesId))
+    }
+    episodeSlots(o, refs, complete = false)
+}
+
 /** Include the current server even when the parent metadata is unavailable or aggregation is off. */
 internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSlot> = withContext(Dispatchers.IO) {
     val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
@@ -614,6 +646,8 @@ internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSl
     val missed = ConcurrentLinkedQueue<String>()
     val home = ServerItem(o.serverId, o.item)
     suspend fun load(id: String, parent: String) {
+        // Another server that stopped answering is skipped until a background check finds it.
+        if (id != o.serverId && unreachable(id)) return
         val items = quietly {
             val account = on(id)
             val scope = scopeOf(id)

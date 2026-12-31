@@ -232,7 +232,7 @@ internal static class AppLog
                     "sessionId" => value.Length == 16 && value.All(char.IsAsciiHexDigit) && fields.GetValueOrDefault("operation") == "playback",
                     "mode" => value is "Auto" or "Upload" or "Download",
                     "retry" => value is "true" or "false" or "proxy",
-                    "snapshotBytes" or "page" or "attempt" or "serverIndex" or "received" or "hop" or "expected" =>
+                    "snapshotBytes" or "page" or "pages" or "attempt" or "serverIndex" or "received" or "hop" or "expected" =>
                         (key == "expected" && value is "-1" or "None") ||
                         long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out _),
                     "operation" or "provider" or "stage" or "outcome" or "errorCode" or "elapsedMs" or "status" or "method"
@@ -246,8 +246,8 @@ internal static class AppLog
             }
             Record("engine", fields);
             if (fields.GetValueOrDefault("operation") == "sync_index" &&
-                fields.GetValueOrDefault("stage") == "prepared" && fields.TryGetValue("syncId", out var id))
-                Sample("sync_prepared", id);
+                fields.GetValueOrDefault("stage") == "page" && fields.TryGetValue("syncId", out var id))
+                Sample("sync_page", id);
         }
     }
 

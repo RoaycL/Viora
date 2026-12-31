@@ -25,6 +25,7 @@ internal sealed class EpisodeQueue
     public QueueEpisode? AfterGap { get; }
     public bool Incomplete { get; }
     private readonly HashSet<QueueEpisode> _ambiguous;
+    private readonly HashSet<QueueEpisode> _homeOnly;
     private readonly HashSet<int?> _unknownEnds;
 
     // This is one playback queue. Advancing to the next row does not need
@@ -34,6 +35,7 @@ internal sealed class EpisodeQueue
         Current = current;
         Items = previous.Items;
         _ambiguous = previous._ambiguous;
+        _homeOnly = previous._homeOnly;
         _unknownEnds = previous._unknownEnds;
         (Previous, Next, AfterGap) = Neighbours();
     }
@@ -68,18 +70,24 @@ internal sealed class EpisodeQueue
             .Select(e => e.Item.SeasonNumber is >= 0 ? e.Item.SeasonNumber : null).ToHashSet();
         var slots = all.Where(Numbered).GroupBy(x => (x.Item.SeasonNumber, x.Number));
         _ambiguous = [];
+        _homeOnly = [];
         var chosen = new List<QueueEpisode>();
         foreach (var group in slots)
         {
             var first = group.First();
-            // All members already have the same season and episode. An
-            // ID-less row must not bridge incompatible provider IDs.
             if (ConflictingIds(group.SelectMany(row => reports[FileKey(row)]), first))
             {
-                _ambiguous.UnionWith(group);
-                chosen.AddRange(group);
+                // Conflicting peer data may not override a sound local listing. Never
+                // follow those peers or bridge incompatible IDs through an unknown ID.
+                var local = group.Where(x => x.ServerId == current.ServerId && x.Owner == current.Owner).ToArray();
+                if (local.Length == 1 && !ConflictingIds(reports[FileKey(local[0])], local[0]))
+                {
+                    first = local[0];
+                    _homeOnly.Add(first);
+                }
+                else _ambiguous.Add(first);
             }
-            else chosen.Add(first);
+            chosen.Add(first);
         }
         Items = chosen.Concat(all.Where(x => x.ServerId == current.ServerId && !Numbered(x)))
             .OrderBy(x => x.Season == 0 ? int.MaxValue : x.Season).ThenBy(x => x.Number ?? int.MaxValue).ToArray();
@@ -120,6 +128,8 @@ internal sealed class EpisodeQueue
     {
         if (a.Item.SeasonNumber is not int from || b.Item.SeasonNumber is not int to ||
             a.Number is not > 0 || b.Number is not > 0) return false;
+        if ((_homeOnly.Contains(a) || _homeOnly.Contains(b)) &&
+            (a.ServerId != b.ServerId || a.Owner != b.Owner)) return false;
         if (from == to) return (long?)a.Number + 1 == b.Number;
         return !Incomplete && from > 0 && (long)from + 1 == to && b.Number == 1
             && !_unknownEnds.Contains(null) && !_unknownEnds.Contains(from);
@@ -261,8 +271,9 @@ internal sealed partial class EngineTrialSession
         if (string.IsNullOrWhiteSpace(title.Item.TmdbId) && string.IsNullOrWhiteSpace(title.Item.TvdbId)
             && string.IsNullOrWhiteSpace(title.Item.ImdbId)) return;
         var probe = DetailProbe(title, queue || playback.Item.Kind == ItemKind.Episode, null, null, null);
+        // Other servers that stopped answering are skipped until a background check finds them.
         var visible = VisibleServers().Where(s => (s.Aggregate || s.Id == title.ServerId)
-            && (only is null || only.Contains(s.Id))).ToArray();
+            && (only is null || only.Contains(s.Id)) && (s.Id == title.ServerId || only is not null || !Offline(s.Id))).ToArray();
         var (owners, indexed) = await Task.Run(() => (BoundVisibleIndexes(), _store.IndexCopies(probe)), stop);
         indexed = VioraEngineMethods.ConfirmedCopies(probe, indexed.Where(x => owners.ContainsKey(x.ServerId)
             && visible.Any(s => s.Id == x.ServerId)).ToArray());
@@ -275,10 +286,13 @@ internal sealed partial class EngineTrialSession
             {
                 var matches = owners.GetValueOrDefault(server.Id) == ScopeOf(server.Id) ? indexed : [];
                 var reply = await ReadPlaybackLibrary(server, title, probe, matches, playback.Item, queue, limit.Token);
+                if (server.Id != title.ServerId) Reached(server.Id, "sources");
                 return (server.Id, reply);
             }
             catch (Exception e) when (e is EngineException or InvalidOperationException or OperationCanceledException or TimeoutException or FormException)
             {
+                if (server.Id != title.ServerId && !stop.IsCancellationRequested)
+                    Unreached(server.Id, e is OperationCanceledException ? new TimeoutException() : e, "sources");
                 if (!stop.IsCancellationRequested)
                     AppLog.Write($"operation=playback_sources stage={(queue ? "episodes" : "versions")} serverId={server.Id} elapsedMs={Environment.TickCount64 - started} errorCode={e.GetType().Name}");
                 return (server.Id, null);

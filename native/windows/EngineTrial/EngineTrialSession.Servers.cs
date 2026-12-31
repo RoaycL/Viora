@@ -83,12 +83,14 @@ internal sealed partial class EngineTrialSession
         run.Server.Kind == current.Kind && run.Server.Username == current.Username &&
         run.Server.Lines.SequenceEqual(current.Lines) && run.Proxy == Settings.ProxyBase && run.Identity == IdentityFor(current);
 
-    /// <summary>Only explicit probes suppress requests. A new search retries after a minute.</summary>
+    /// <summary>Left out of Home, search and aggregation: a speed test found no line in the last
+    /// minute, or a request timed out / couldn't connect and the background check hasn't found it again.</summary>
     public bool Offline(string id)
     {
         lock (_probes)
-            return _probes.TryGetValue(id, out var run) && run.OfflineUntil > Environment.TickCount64
-                && Record(id) is { } current && SameTarget(run, current);
+            if (_probes.TryGetValue(id, out var run) && run.OfflineUntil > Environment.TickCount64
+                && Record(id) is { } current && SameTarget(run, current)) return true;
+        return Unreachable(id);
     }
 
     public bool HasPassword(string id) => _secrets.Get(Pw + id) is { Length: > 0 };
@@ -123,7 +125,12 @@ internal sealed partial class EngineTrialSession
         if (_sideRetryAt.TryGetValue(record.Id, out var at) && at > Environment.TickCount64) return false;
         var opening = _opening.GetOrAdd(record.Id, id => Opening(id, OpenMode.Side));
         try { return await opening.Value.WaitAsync(SideTimeout); }
-        catch (TimeoutException) { return false; }
+        catch (TimeoutException e)
+        {
+            // The login goes on and may still land; until then pages stop waiting for it.
+            Unreached(record.Id, e, "signIn");
+            return false;
+        }
     }
 
     private enum OpenMode { Side, Primary, Reconnect }
@@ -227,14 +234,24 @@ internal sealed partial class EngineTrialSession
         catch (EngineException e) { return new(record.Id, null, null, e); }
         if (AccountOf(record.Id) is not { } account) return new(record.Id, null, null);
         var asking = read(account);
-        try { return new(record.Id, account, await asking.WaitAsync(timeout)); }
-        catch (TimeoutException)
+        try
+        {
+            var items = await asking.WaitAsync(timeout);
+            Reached(record.Id, "read");
+            return new(record.Id, account, items);
+        }
+        catch (TimeoutException e)
         {
             _ = asking.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+            Unreached(record.Id, e, "read");
             return new(record.Id, account, null);
         }
         catch (EngineException.Unsupported) { return new(record.Id, account, []); } // Plex has no favorites
-        catch (EngineException e) { return new(record.Id, account, null, e); }
+        catch (EngineException e)
+        {
+            Unreached(record.Id, e, "read");
+            return new(record.Id, account, null, e);
+        }
     }
 
     private bool Current(ServerReply reply) => reply.Items is not null && ReferenceEquals(reply.Owner, AccountOf(reply.Id));
@@ -525,6 +542,8 @@ internal sealed partial class EngineTrialSession
                 return current;
             if (down) _probes[id] = run with { Server = current with { Lines = lines }, OfflineUntil = Environment.TickCount64 + 60_000 };
             else _probes.Remove(id);
+            if (down) Unreached(id, new TimeoutException(), "probe");
+            else Reached(id, "probe");
             Change(id, r => r with { Lines = lines, Name = r.Name.Length == 0 ? name ?? "" : r.Name });
             Count(id);
             return Record(id);
@@ -648,6 +667,7 @@ internal sealed partial class EngineTrialSession
             _store.RemoveServer(id);
             _feedAudience = new();
             _probes.Remove(id);
+            _reach.Forget(id);
             Drop(id);
             _secrets.Put(Pw + id, null);
             _secrets.Put(SessionKey + id, null);

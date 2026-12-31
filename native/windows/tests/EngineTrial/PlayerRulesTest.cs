@@ -55,7 +55,7 @@ internal static class PlayerRulesTest
         foreach (var input in new[] { new[] { current, bridge, conflict, third }, new[] { third, conflict, bridge, current } })
         {
             var refreshed = new EpisodeQueue(sparse, input, "b");
-            check(refreshed.Next is null && refreshed.Items.Length == 4 && refreshed.Items.Contains(conflict)
+            check(refreshed.Next is null && refreshed.Items.Length == 2 && !refreshed.Items.Contains(conflict)
                 && refreshed.Items.Count(e => e.Is("a", sparse.Item.Id)) == 1,
                 "a sparse playing snapshot cannot hide the listing's provider ID behind another unknown copy");
         }

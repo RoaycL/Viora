@@ -666,6 +666,14 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_closed || !ReferenceEquals(_context, context)) return;
         _episodesSoFar = sofar;
         if (_panel is PlayerEpisodesPanel panel) panel.Early(sofar);
+        // Like the stable app, the next episode on this server is enough to continue:
+        // credits skip and auto-play don't wait for every other library to answer.
+        if (_neighboursPending && sofar.Next is { } next)
+        {
+            (_next, _previous) = (next, sofar.Previous);
+            _nextButton.View.IsEnabled = true;
+            _neighboursPending = false;
+        }
     });
 
     private async Task FindNeighbours(PlayerContext context)
@@ -1064,7 +1072,8 @@ internal sealed partial class MpvPlayerPage : Grid
             return true;
         }
         if (Sleeping()) return;
-        if (context is not null && IsEpisode) await FindNeighbours(context);
+        // The next episode may already be known from this server's own list.
+        if (context is not null && IsEpisode && _next is null) await FindNeighbours(context);
         if (_closed || _switching || !_finished || !ReferenceEquals(_context, context) || Sleeping()) return;
         if (_next is { } next) { _goingOn = true; await GoTo(next); }
         else if (_afterGap is not null) ConfirmGap();

@@ -1011,6 +1011,7 @@ internal sealed partial class EngineTrialSession : IDisposable
             {
                 next.Dispose();
                 AppLog.Write($"operation=signIn stage=restore provider={record.Kind} outcome=failed errorCode={error.GetType().Name}");
+                Unreached(record.Id, error, "restore");
                 if (primary) throw;
                 _sideRetryAt[record.Id] = Environment.TickCount64 + SideRetryMs;
                 return null; // A temporary outage must not trigger a password login.
@@ -1037,6 +1038,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         {
             fresh.Dispose();
             AppLog.Write($"operation=signIn stage=login provider={record.Kind} outcome=failed errorCode={error.GetType().Name}");
+            Unreached(record.Id, error, "login");
             if (primary) throw;
             return null;
         }
@@ -1048,7 +1050,7 @@ internal sealed partial class EngineTrialSession : IDisposable
     private Task<IndexReply>[] PrepareOtherServers(bool all, string? primary = null, HashSet<string>? skipped = null)
     {
         var records = VisibleServers().Where(r => r.IndexEnabled && (all || r.Aggregate) && r.Id != (primary ?? ServerId)
-            && skipped?.Contains(r.Id) != true).ToArray();
+            && skipped?.Contains(r.Id) != true && !Offline(r.Id)).ToArray();
         if (records.Length == 0) return [];
         var scopes = IndexScopes();
         _store.BindIndexAccounts(scopes);
@@ -1380,6 +1382,7 @@ internal sealed partial class EngineTrialSession : IDisposable
 
     public void Dispose()
     {
+        StopRechecks();
         StopAutoSync();
         SignOut();
         _store.Dispose();
@@ -1428,9 +1431,7 @@ internal sealed partial class EngineTrialSession : IDisposable
         EngineException.InvalidResponse e when e.Message.Contains("reason=body_too_large", StringComparison.Ordinal) && e.Message.Contains("danmaku", StringComparison.OrdinalIgnoreCase) =>
             "弹幕源返回的数据超过 64 MiB，请换一个弹幕源或减少服务端合并的平台",
         EngineException.InvalidResponse e when e.Message.Contains("reason=catalog_too_large", StringComparison.Ordinal) =>
-            "媒体库数据量或单条标题过大，已停止读取并保留原索引。请检查异常条目或关闭此服务器的本地索引",
-        EngineException.Storage e when e.Message.Contains("reason=wal_limit", StringComparison.Ordinal) =>
-            "索引写入量过大，已回滚并保留原索引。请检查磁盘空间及媒体库数据，暂勿反复同步",
+            "媒体库数据量过大或有异常条目，已停止读取。请检查服务器上的异常条目",
         EngineException.InvalidResponse e when e.Message.Contains("stage=page", StringComparison.Ordinal) =>
             e.Message switch
             {
