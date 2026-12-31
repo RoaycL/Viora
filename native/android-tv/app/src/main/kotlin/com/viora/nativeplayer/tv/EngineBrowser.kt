@@ -142,6 +142,7 @@ internal class EngineBrowser(
         val transcoded: Boolean = false,
         val item: MediaItem? = null,
         val downloadId: String? = null,
+        val downloadedCommentsAt: Long? = null,
         val restored: ServerAccount? = null,
     ) {
         val offline get() = downloadId != null
@@ -828,7 +829,16 @@ internal class EngineBrowser(
         startMs = entry.positionMs.takeUnless { entry.played } ?: 0L,
         source = entry.source,
         playSessionId = null,
-        subtitles = emptyList(),
+        subtitles = entry.attachments.filter { it.state == uniffi.viora_engine.AttachmentState.READY }
+            .sortedBy { it.role.ordinal }.mapNotNull { saved ->
+                val mime = subtitleMime(saved.codec) ?: return@mapNotNull null
+                val path = saved.localPath ?: return@mapNotNull null
+                val main = saved.role == uniffi.viora_engine.AttachmentRole.PRIMARY
+                Subtitle(java.io.File(path).toURI().toString(), mime, saved.language, if (main) "离线主字幕" else "离线副字幕", main)
+            },
+        downloadedCommentsAt = entry.addedMs.takeIf { entry.attachments.any { a ->
+            a.role == uniffi.viora_engine.AttachmentRole.DANMAKU && a.state == uniffi.viora_engine.AttachmentState.READY
+        } },
         item = entry.item,
         serverId = entry.serverId,
         accountScope = entry.account,
@@ -982,11 +992,18 @@ internal class EngineBrowser(
     }
 
     /** Keep source outcomes even without a playable track. Null means off or unavailable. */
-    suspend fun danmaku(playback: Playback, rematch: Boolean = false, retry: List<String> = emptyList()): Pair<DanmakuReport, Long>? {
+    suspend fun danmaku(playback: Playback, rematch: Boolean = false, retry: List<String> = emptyList(),
+        manual: Boolean = false): Pair<DanmakuReport, Long>? {
         val item = playback.item ?: return null
-        val config = danmakuConfig() ?: return null
-        if (!rematch && retry.isEmpty() && !settings.danmaku.enabled) return null
         val target = danmakuTarget(playback.serverId, item)
+        if (!rematch && retry.isEmpty()) {
+            if (!manual && !settings.danmaku.enabled) return null
+            if (playback.downloadId != null && playback.downloadedCommentsAt != null) {
+                val track = store.downloadComments(playback.downloadId, playback.downloadedCommentsAt)
+                return DanmakuReport(track, emptyList()) to (danmakuChoice(store, target.key)?.shiftMs ?: 0L)
+            }
+        }
+        val config = danmakuConfig() ?: return null
         val report = danmakuReport(store, config, target, rematch, retry)
         return report to (danmakuChoice(store, target.key)?.shiftMs ?: 0L)
     }

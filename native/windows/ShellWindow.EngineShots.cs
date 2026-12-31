@@ -7,6 +7,8 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
@@ -14,6 +16,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
 using Windows.Graphics.Imaging;
+using Windows.System;
 
 namespace Viora.WinUI;
 
@@ -152,6 +155,133 @@ internal sealed partial class ShellWindow
             }
         }
         finally { _root.Children.Remove(home); }
+    }
+
+    // Four hours of synthetic timeline addresses, real WinUI decoder and surfaces.
+    private sealed class ShotPreviews(byte[] sheet) : IPreviews
+    {
+        public int Reads, Busy, Peak;
+        public uint Last;
+        public PreviewCell Cell(long positionMs) => new((uint)Math.Clamp(positionMs / 10000, 0, 1439), 0, 0, 0, 0);
+        public async Task<byte[]> Sheet(uint id)
+        {
+            Reads++;
+            Last = id;
+            Peak = Math.Max(Peak, ++Busy);
+            await Task.Delay(id % 2 == 0 ? 20 : 5);
+            Busy--;
+            return sheet;
+        }
+    }
+
+    private async Task VerifyPreviewLifetime(Action<string> note)
+    {
+        var fixture = new ShotPreviews(await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "Images", "app_icon.png")));
+        using var source = new Mpv.PlayerPreview(fixture);
+        var thumb = new Mpv.PreviewThumb(240) { Source = source };
+        var keys = new Mpv.PreviewThumb(240) { Source = source };
+        _root.Children.Add(thumb);
+        _root.Children.Add(keys);
+        void Sample(string stage)
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            note($"seek previews: {stage} pixels={source.Pixels} reads={fixture.Reads} peakReads={fixture.Peak} handles={process.HandleCount} private={process.PrivateMemorySize64}");
+        }
+        async Task Wait(Func<bool> condition)
+        {
+            for (int i = 0; i < 100 && !condition(); i++) await Task.Delay(25);
+            if (!condition()) throw new InvalidOperationException($"Preview state timed out, pixels={source.Pixels}, last={fixture.Last}");
+        }
+        try
+        {
+            Sample("before");
+            thumb.Show(0);
+            keys.Show(0);
+            await Wait(() => keys.Visibility == Visibility.Visible && thumb.Visibility == Visibility.Visible);
+            var single = source.Pixels;
+            keys.Hide();
+            if (single == 0 || source.Pixels != single || fixture.Reads != 1) throw new InvalidOperationException("Shared sheet released too early");
+            for (int round = 0; round < 4; round++)
+            {
+                for (int i = 0; i < 1440; i++)
+                {
+                    thumb.Show((round % 2 == 0 ? i : 1439 - i) * 10);
+                    if (i % 64 == 0) await Task.Delay(15);
+                    if (source.Pixels > Mpv.PlayerPreview.MaxPixels) throw new InvalidOperationException("Seek surface budget exceeded");
+                }
+                await Wait(() => thumb.Visibility == Visibility.Visible && fixture.Busy == 0);
+                Sample($"round={round + 1}");
+            }
+            if (fixture.Peak > 2 || fixture.Reads >= 1000) throw new InvalidOperationException("Excessive requests during rapid drag");
+            thumb.Show(300);
+            await Wait(() => fixture.Last == 31 && source.Pixels == single * 2 && thumb.Visibility == Visibility.Visible);
+            thumb.Show(280);
+            await Wait(() => fixture.Last == 27 && source.Pixels == single * 2 && thumb.Visibility == Visibility.Visible);
+            // Force contention with a current frame and cancel while the neighbour is still loading.
+            source.Budget = single;
+            thumb.Show(500);
+            await Wait(() => fixture.Last == 51 && fixture.Busy == 0 && thumb.Visibility == Visibility.Visible);
+            if (source.Pixels > single) throw new InvalidOperationException("Neighbour displaced current frame");
+            thumb.Show(640);
+            var start = Environment.TickCount64;
+            source.Clear();
+            await Wait(() => fixture.Busy == 0 && source.Pixels == 0);
+            if (thumb.Visibility == Visibility.Visible) throw new InvalidOperationException("Stale seek image appeared after release");
+            Sample($"releasedMs={Environment.TickCount64 - start}");
+        }
+        finally
+        {
+            keys.Source = thumb.Source = null;
+            _root.Children.Remove(thumb);
+            _root.Children.Remove(keys);
+        }
+    }
+
+    private async Task CheckPlayerKeys(Mpv.MpvPlayerPage player, Func<Task> capture)
+    {
+        async Task Key(VirtualKey key)
+        {
+            SendOwnedHomeInput([FixtureKey(key, 0), FixtureKey(key, 2)], [FixtureKey(key, 2)]);
+            await Task.Delay(200);
+        }
+        IRangeValueProvider Range(string name)
+        {
+            if (FocusManager.GetFocusedElement(_root.XamlRoot) is not FrameworkElement bar ||
+                FrameworkElementAutomationPeer.CreatePeerForElement(bar) is not { } peer ||
+                !peer.GetName().Contains(name, StringComparison.Ordinal) ||
+                peer.GetPattern(PatternInterface.RangeValue) is not IRangeValueProvider range ||
+                range.IsReadOnly || range.Maximum <= 0 || range.Value < 0 || range.Value > range.Maximum)
+                throw new InvalidOperationException($"Missing accessible player range for {name}");
+            return range;
+        }
+        player.Focus(FocusState.Programmatic);
+        await Key(VirtualKey.F6);
+        _ = Range("播放进度");
+        await Key(VirtualKey.F6);
+        var volume = Range("音量");
+        var original = volume.Value;
+        var target = original < 50 ? 55 : 45;
+        volume.SetValue(target);
+        if (volume.Value != target) throw new InvalidOperationException("Volume range ignored SetValue");
+        volume.SetValue(original);
+        await Key(VirtualKey.Escape);
+        if (!ReferenceEquals(FocusManager.GetFocusedElement(_root.XamlRoot), player))
+            throw new InvalidOperationException("Esc failed to return focus from volume");
+        var slash = (VirtualKey)0xBF;
+        SendOwnedHomeInput([FixtureKey(VirtualKey.Shift, 0), FixtureKey(slash, 0), FixtureKey(slash, 2), FixtureKey(VirtualKey.Shift, 2)],
+            [FixtureKey(slash, 2), FixtureKey(VirtualKey.Shift, 2)]);
+        for (int i = 0; i < 40 && FocusManager.GetFocusedElement(_root.XamlRoot) is not TextBox; i++) await Task.Delay(50);
+        if (!player.Editing || FocusManager.GetFocusedElement(_root.XamlRoot) is not TextBox input)
+            throw new InvalidOperationException("Shift+/ did not open shortcut settings");
+        input.SelectAll();
+        var paused = player.ShotPaused;
+        await Key(VirtualKey.K);
+        if (!input.Text.Equals("K", StringComparison.OrdinalIgnoreCase) || player.ShotPaused != paused)
+            throw new InvalidOperationException("Typing in shortcut settings triggered playback");
+        await capture();
+        await Key(VirtualKey.Escape);
+        for (int i = 0; i < 40 && player.Editing; i++) await Task.Delay(50);
+        if (player.Editing) throw new InvalidOperationException("Cannot leave shortcut settings by keyboard");
     }
 
     private void StartEngineShots()
@@ -415,8 +545,13 @@ internal sealed partial class ShellWindow
                                 mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv);
                                 Note($"player state: {mpv.ShotState}");
+                                if (testInput)
+                                {
+                                    await CheckPlayerKeys(mpv, () => Shot("5b-player-shortcuts", 1, includePopup: true));
+                                    Note("player keyboard: accessible ranges, shortcut help and typing passed");
+                                }
                                 foreach (var view in new[] { "more", "picture", "subtitles", "audio", "danmaku", "sources", "info", "seek", "slider", "subtitle-position",
-                                    "more>音轨", "more>字幕", "more>弹幕", "more>倍速", "more>倍速>1.5x", "more>画面比例" })
+                                    "more>音轨", "more>字幕", "more>弹幕", "more>倍速", "more>倍速>1.5x", "more>画面比例", "more>定位与复看" })
                                 {
                                     mpv.ShotOpen(view);
                                     await Shot($"5b-player-{view.Replace('>', '-')}", 2, mpv);
@@ -473,8 +608,10 @@ internal sealed partial class ShellWindow
                 SelectPage(ShellPage.History);
                 await Shot("6-history", 6);
                 CheckCaption(false);
+                await VerifyCalendar("6b-calendar-week");
                 SelectPage(ShellPage.Favorites);
                 await Shot("7-favorites", 6);
+                await VerifyCalendar("7b-calendar-pending");
                 if (testInput) await Slash();
                 else SelectPage(ShellPage.Search);
                 await Shot("8-search-start", 3);
@@ -668,6 +805,7 @@ internal sealed partial class ShellWindow
                 if (testInput)
                 {
                     await VerifyWallLifetime(Note, Path.Combine(dir, "1-home.png"));
+                    await VerifyPreviewLifetime(Note);
                     await VerifyRowNavigation();
                     await VerifyHomeHover();
                 }
@@ -682,6 +820,34 @@ internal sealed partial class ShellWindow
             finally
             {
                 Close();
+            }
+
+            async Task VerifyCalendar(string name)
+            {
+                var collection = _enginePage as CollectionPage ?? throw new InvalidOperationException("Collection not mounted");
+                Invoke(Find<Button>(collection, b => AutomationProperties.GetName(b) == "追更日历")
+                    ?? throw new InvalidOperationException("Missing calendar entry"));
+                for (var i = 0; i < 50 && _enginePage is not CalendarPage; i++) await Task.Delay(50);
+                var calendar = _enginePage as CalendarPage ?? throw new InvalidOperationException("Calendar not mounted");
+                CheckCaption(true);
+                Button? ActionButton(string label) => Find<Button>(calendar, b => AutomationProperties.GetName(b) == label && b.IsLoaded);
+                for (var i = 0; i < 80 && ActionButton("本周入库") is null; i++) await Task.Delay(50);
+                if (ActionButton("本周入库") is null || ActionButton("批量已看") is null ||
+                    ActionButton("更新剧集")?.IsEnabled != true) throw new InvalidOperationException("Calendar did not load local records");
+                if (collection is FavoritesPage)
+                    Invoke(ActionButton("全部待看") ?? throw new InvalidOperationException("Missing pending episodes filter"));
+                await Shot(name, 1);
+                if (collection is FavoritesPage && ActionButton("批量已看") is { IsEnabled: true } mark)
+                {
+                    Invoke(mark);
+                    for (var i = 0; i < 40 && !calendar.HasDialog; i++) await Task.Delay(50);
+                    if (!calendar.HasDialog) throw new InvalidOperationException("Calendar batch has no confirmation");
+                    await Shot("7c-calendar-confirm", 1);
+                    calendar.Dismiss();
+                }
+                NavigateBack(false);
+                if (!ReferenceEquals(_enginePage, collection)) throw new InvalidOperationException("Calendar lost collection on Back");
+                CheckCaption(false);
             }
 
             async Task VerifyRowNavigation()

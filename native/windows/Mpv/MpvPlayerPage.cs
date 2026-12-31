@@ -296,6 +296,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _durationText.TextAlignment = TextAlignment.Right;
         Line(time, 1, _positionText, _seekBar, _durationText);
         _volumeSlider.VerticalAlignment = VerticalAlignment.Center;
+        _volumeSlider.EnableVolumeKeys();
         Line(_row, 4, _playButton.View, _nextButton.View, _muteButton.View, _volumeSlider, new Grid(), _qualityButton.View, _episodesButton.View, _rateButton.View);
         _panelHost.Margin = _row.Margin = new Thickness(0, 14, 0, 0);
         var column = new StackPanel { Children = { time, _row, _panelHost } };
@@ -307,6 +308,9 @@ internal sealed partial class MpvPlayerPage : Grid
         _osd.Children.Add(_bar);
 
         _seekBar.DragStarted += CancelPreviewSeek;
+        _seekBar.KeyboardStep = Math.Max(1, _host.SeekSeconds());
+        _seekBar.GotFocus += (_, _) => ShowOsd();
+        _volumeSlider.GotFocus += (_, _) => ShowOsd();
         _seekBar.Seek += SeekTo;
         _volumeSlider.Moved += f => SetVolume(f, unmute: true);
         _volumeSlider.Wheel += way => SetVolume((_muted ? 0 : _volume) + way * 0.05, unmute: true);
@@ -419,6 +423,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _scale.ScaleX = _scale.ScaleY = k;
         _design.Width = ActualWidth / k;
         _design.Height = ActualHeight / k;
+        _toastText.MaxWidth = Math.Max(0, _design.Width - 2 * PlayerUi.SafeH - 100);
         _info.MaxWidth = Math.Max(0, _design.Width - 2 * PlayerUi.SafeH);
         _toast.Margin = new Thickness(0, 0, 0, Math.Max(0, (_design.Height - 58) * 0.07));
         _menu.CloseAll();
@@ -458,9 +463,12 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void Adopt(ServerStream stream, bool transcoded)
     {
-        CancelSingleClick();
+        CancelGestures();
         CancelPreload();
         var newViewing = !ReferenceEquals(_stream?.Recorder, stream.Recorder);
+        _review.Clear();
+        if (!newViewing) UpdateReviewMarks();
+        stream.Recorder.Looping = false;
         _stream = stream;
         _transcoded = transcoded;
         _loaded = _clockReady = _finished = _buffering = false;
@@ -514,6 +522,9 @@ internal sealed partial class MpvPlayerPage : Grid
         DisableMask();
         StopTranslation();
         ResetSecondLine(mpv);
+        ApplyGraphic(mpv, 1, null);
+        _graphicRejected = false;
+        _decoderWarning = false;
         _renderer?.OnNextPresentation(null);
         MpvTrace.Write("loading");
         if (_engine.Local(SystemProxy.Key)) SystemProxy.Apply(true);
@@ -566,6 +577,15 @@ internal sealed partial class MpvPlayerPage : Grid
         var pick = SubtitlePick.Pick(tracks.Select(t => (t.Id, t.Title, t.Language, t.External)), _engine.Options.Subtitle);
         var current = mpv.Subtitles;
         var next = _subtitles.Restore(tracks, current, pick.Change ? pick.Id : current.Main);
+        if (_engine.Options.Subtitle != SubtitleDefault.Off && _context?.Playback is { Offline: true, Subtitles: { Count: > 0 } saved })
+        {
+            // libmpv can add the two files in separate track-list notifications.
+            long? Local(bool primary) => saved.FirstOrDefault(s => s.IsDefault == primary) is { } file
+                ? mpv.ExternalSubtitle(new Uri(file.Url).LocalPath) : null;
+            var main = Local(true);
+            var second = Local(false);
+            if (main.HasValue || second.HasValue) next = new(main, second);
+        }
         if (current == next) return;
         if (next.Apply(() => mpv.Subtitles, mpv.Set)) StopTranslation();
         else AppLog.Write("operation=playback stage=subtitleSelection outcome=failed reason=unconfirmed");
@@ -585,6 +605,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private void AskStillWatching()
     {
         if (_streak < StreakAsks || _still is not null || !_engine.Options.AskStillWatching) return;
+        CancelGestures();
         if (_mpv is { } mpv) mpv.Paused = true;
         var title = PlayerUi.Text(32, bold: true);
         title.Text = "还在观看吗？";
@@ -620,6 +641,7 @@ internal sealed partial class MpvPlayerPage : Grid
     /// <summary>The window went to the notification area.</summary>
     public void PauseHidden()
     {
+        CancelGestures();
         if (_mpv is { } mpv && _loaded)
         {
             mpv.Paused = true;
@@ -682,10 +704,10 @@ internal sealed partial class MpvPlayerPage : Grid
         _qualityLabel = resolution == "未知" ? "" : resolution;
         _qualityButton.Set("", _qualityLabel.Length > 0 ? $"切换资源（当前 {_qualityLabel}）" : "切换资源");
         _qualityButton.Draw();
-        if (_danmakuWanted && _engine.DanmakuReady)
+        if (_danmakuWanted && (_engine.DanmakuReady || EngineTrialSession.HasComments(context.Playback)))
         {
             var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
-            _ = LoadDanmaku(context, target, () => _engine.MatchDanmaku(target), announce: false);
+            _ = LoadDanmaku(context, target, () => _engine.InitialDanmaku(context.Playback, target), announce: false);
         }
         if (IsEpisode)
         {
@@ -900,7 +922,7 @@ internal sealed partial class MpvPlayerPage : Grid
             }));
         };
         mpv.VideoChanged += () => Ui(VideoChanged);
-        mpv.TracksChanged += () => Ui(() => { PickSubtitle(); PlaceSubtitles(); });
+        mpv.TracksChanged += () => Ui(() => { PickSubtitle(); if (_loaded) StyleSubtitles(); });
         mpv.SecondTextChanged += text => Ui(() =>
         {
             if (!_loaded || !_watchingSecond) return;
@@ -911,6 +933,11 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.Finished += () => Ui(() =>
         {
             if (!_loaded || _finished || mpv.Get("eof-reached") != "yes") return;
+            if (_review.Wrap(null, eof: true) is long start)
+            {
+                if (SubmitSeek(start / 1000d, exact: true)) mpv.Paused = false;
+                return;
+            }
             _finished = true;
             StopOutput();
             _ = OnFinished();
@@ -918,9 +945,25 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.Log += message =>
         {
             MpvTrace.Write(message);
+            if (message.Contains("Could not find subtitle decoder for format", StringComparison.Ordinal))
+                Ui(() =>
+                {
+                    if (_decoderWarning) return;
+                    _decoderWarning = true;
+                    AppLog.Write("operation=playback stage=subtitleDecode outcome=unsupported");
+                    Toast("当前播放内核无法解码这条字幕，请切换文字字幕或导入本地字幕", 5);
+                });
             if (message.StartsWith("libmpv_render", StringComparison.Ordinal) &&
                 (message.Contains("shader compile log (status=0)") || message.Contains("shader link log (status=0)")))
-                Ui(() => ResetPicture(mpv));
+                Ui(() =>
+                {
+                    if (_graphicGain >= 1) { ResetPicture(mpv); return; }
+                    _graphicRejected = true;
+                    StyleSubtitles();
+                    _menu.RefreshPanel(SubtitlePanel);
+                    AppLog.Write("operation=playback stage=subtitleExposure outcome=fallback reason=shader");
+                    Toast("字幕亮度调节未能生效，本次播放已恢复原样");
+                });
         };
         mpv.FileLoaded += () => MpvTrace.Write("file loaded");
         mpv.EndFile += (reason, error) => MpvTrace.Write($"end file {reason} {error}");
@@ -960,8 +1003,8 @@ internal sealed partial class MpvPlayerPage : Grid
         bool Same() => !_closed && ReferenceEquals(context, _context);
         async Task Pictures()
         {
-            if (context.Previews is null || await context.Previews() is not { } found) return;
-            if (!Same()) { found.Dispose(); return; }
+            if (PlayerPreview.UnderPressure() || context.Previews is null || await context.Previews() is not { } found) return;
+            if (!Same() || PlayerPreview.UnderPressure()) { found.Dispose(); return; }
             DropPreview();
             _seekBar.Preview = _seekThumb.Source = _preview = new PlayerPreview(found);
             MpvTrace.Write("previews: ready");
@@ -1188,7 +1231,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_closed || _switching || _stream is not { } old) return false;
         _switching = true;
-        CancelSingleClick();
+        CancelGestures();
         CancelPreviewSeek();
         ClosePanel();
         StopCountdown();
@@ -1487,7 +1530,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private async void PreloadNext()
     {
         var now = Environment.TickCount64;
-        if (!_loaded || _buffering || _switching || _finished || _paused || _nextWarm.Local ||
+        if (!_loaded || _buffering || _switching || _finished || _paused || _review.Active || _nextWarm.Local ||
             now < _preloadAfter || _durationS <= 0 || _context is not { } context || _next is not { } next) return;
         var credits = _segments.FirstOrDefault(s => s.Kind == SegmentType.Credits)?.StartMs / 1000.0;
         var state = _nextWarm;
@@ -1524,7 +1567,18 @@ internal sealed partial class MpvPlayerPage : Grid
     private void Tick()
     {
         var now = DateTime.UtcNow;
+        if (_boost.Active && !Down(_boostKey)) ReleaseBoost();
+        // libmpv can disarm a native wrap after a frame step past B. Only
+        // intervene on a confirmed overrun, never while the decoder is seeking.
+        if (_review.B is long end && !_paused && !_switching && _seek.Preview is null &&
+            _positionS > end / 1000d + .25 && _review.Wrap(ActualPosition(), eof: false) is long start)
+            SubmitSeek(start / 1000d, exact: true);
         CheckAudioSelection();
+        if (_loaded && _subtitleHdr != OutputIsHdr)
+        {
+            StyleSubtitles();
+            _menu.RefreshPanel(SubtitlePanel);
+        }
         if (_loaded && _seek.NeedsClockCheck(Environment.TickCount64) && _mpv is { } player &&
             player.Get("seeking") == "no" && player.GetDouble("time-pos") is >= 0)
         {
@@ -1539,6 +1593,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_osdShown || _mini) ShowTimes();
         if (now >= _slowTick)
         {
+            if (_preview is not null && PlayerPreview.UnderPressure()) DropPreview();
             ObserveMonitor();
             CheckDisplay();
             PreloadNext();
@@ -1549,7 +1604,7 @@ internal sealed partial class MpvPlayerPage : Grid
         }
         if (PlayerSleep.Due) Sleep();
         // Paused, a panel, a menu or the pointer on the controls keep them on screen.
-        if (_osdShown && now >= _osdUntil && _loaded && !_paused && _panel is null && !_menu.IsOpen && !_hoverControls) HideOsd();
+        if (_osdShown && now >= _osdUntil && _loaded && !_paused && _panel is null && !_menu.IsOpen && !_hoverControls && !BarFocused) HideOsd();
         WatchSegments();
     }
 
@@ -1605,7 +1660,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void WatchSegments()
     {
-        if (_durationS <= 0 || _switching || _finished || _segmentSession is not { } session ||
+        if (_durationS <= 0 || _switching || _finished || _review.A.HasValue || _segmentSession is not { } session ||
             _seek.Preview is not null || _countdown is not null || _error.Visibility == Visibility.Visible ||
             ActualPosition() is not long actual) { ShowSkip(null); return; }
         if (!_segmentsAsked && _context is { } context)
@@ -1652,7 +1707,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         _segments = _mark.Over(_found, (long)(_durationS * 1000));
         _segmentSession?.SetSegments(_segments.ToArray());
-        _seekBar.Mark(_segments.SelectMany(s => new[] { s.StartMs / 1000.0, s.EndMs / 1000.0 }).ToList());
+        UpdateReviewMarks();
     }
 
     private bool DoSkip(SkipAction action)
@@ -1666,13 +1721,14 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private bool SeekChecked(long targetMs) => SubmitSeek(targetMs / 1000.0);
 
-    private bool SubmitSeek(double seconds)
+    private bool SubmitSeek(double seconds, bool exact = false)
     {
         CancelPreviewSeek();
+        if (_review.Outside(seconds) && !ClearReview()) return false;
         try
         {
             var issued = Environment.TickCount64;
-            if (_mpv is { } player && _seek.Submit(seconds, issued, player.Seek))
+            if (_mpv is { } player && _seek.Submit(seconds, issued, exact ? player.SeekExact : player.Seek))
             {
                 _seekStarted = issued;
                 _journal.Record(PlayStep.Seek, PlayResult.Start);
@@ -1687,6 +1743,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void SeekFailed(int? code)
     {
+        if (_review.Active && _mpv is { } player) player.Paused = true;
         AppLog.Write($"operation=playback stage=seek outcome=rejected errorCode={code?.ToString() ?? "submit"}");
         _journal.Record(PlayStep.Seek, PlayResult.Rejected, code.HasValue ? Environment.TickCount64 - _seekStarted : 0, code);
         _segmentSession?.SeekFailed();
@@ -1758,7 +1815,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void StartCountdown()
     {
-        if (_next is null || _countdown is not null) return;
+        if (_next is null || _countdown is not null || _review.Active) return;
         _skip = null;
         _countdown = CountdownSeconds;
         ShowCountdown();
@@ -1855,6 +1912,12 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void ToggleDanmaku()
     {
+        if (_context is { } context && CanLoadSavedComments && !_comments.Loading)
+        {
+            var target = VioraEngineMethods.DanmakuTarget(context.ServerId, context.Item);
+            _ = LoadDanmaku(context, target, () => _engine.InitialDanmaku(context.Playback, target), announce: true);
+            return;
+        }
         if (_danmakuTrack is null && !_comments.Loading) { OpenDanmakuMenu(); return; }
         ShowDanmaku(_danmaku.Visibility != Visibility.Visible);
         Toast(_danmaku.Visibility == Visibility.Visible ? "弹幕：开" : "弹幕：关");
@@ -1918,17 +1981,17 @@ internal sealed partial class MpvPlayerPage : Grid
         _prefs.Muted = _muted;
     }
 
-    private void SeekTo(double seconds)
+    private void SeekTo(double seconds, bool exact = false)
     {
         if (_mpv is null || !_loaded) return;
-        if (_durationS > 0) seconds = Math.Clamp(seconds, 0, Math.Max(0, _durationS - 1));
+        if (_durationS > 0) seconds = Math.Clamp(seconds, 0, Math.Max(0, _durationS - (exact ? .001 : 1)));
         if (_finished && _stream is { } stream)
         {
             CancelPreviewSeek();
             _ = HandOver(() => stream.Replay((long)(seconds * 1000)), notice: "正在重新播放…");
             return;
         }
-        if (SubmitSeek(seconds)) _segmentSession?.ManualSeek();
+        if (SubmitSeek(seconds, exact)) _segmentSession?.ManualSeek();
         ShowTimes();
     }
 
@@ -1953,6 +2016,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         _seekTimer.Stop();
         _seek.CancelPreview();
+        _seekThumb.Hide();
         _seekGlass.Visibility = Visibility.Collapsed;
     }
 
@@ -1969,7 +2033,8 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void SetRate(double rate)
     {
-        _mpv?.SetSpeed(rate);
+        ReleaseBoost();
+        if (_mpv?.SetSpeed(rate) != true) { Toast("倍速设置失败"); return; }
         Toast($"倍速 {PlayerRules.Rate(rate)}x", 1.2);
     }
 
@@ -2040,7 +2105,7 @@ internal sealed partial class MpvPlayerPage : Grid
         var place = Math.Min(_subtitlePosition, 100 - Math.Max(0, BarFraction * 100 - margin));
         var (main, second) = mpv.Subtitles;
         var translation = TranslationText;
-        var overlay = second is not null && (_secondScale != _subtitleScale || translation is not null);
+        var overlay = second is not null && (_secondScale != _subtitleScale || translation is not null || _graphicGain < 1);
         if (_watchingSecond && !overlay) ResetSecondLine(mpv);
         if (overlay && !_watchingSecond)
         {
@@ -2067,6 +2132,26 @@ internal sealed partial class MpvPlayerPage : Grid
             main is null ? 0 : _subtitleScale, main is null && height == 0 ? 0 : 1);
     }
 
+    private bool _subtitleHdr, _graphicRejected, _decoderWarning;
+    private double _graphicGain = 1;
+    private string? _graphicTransfer;
+    private bool OutputIsHdr => _renderer is { HdrRequested: true, HdrActive: true, HdrPresented: true, HdrRejected: false };
+
+    private void ApplyGraphic(MpvPlayer mpv, double gain, string? transfer)
+    {
+        if (gain == _graphicGain && transfer == _graphicTransfer) return;
+        if (!mpv.SubtitleShader.SetGraphic(mpv.Set, gain, transfer))
+        {
+            _graphicRejected = true;
+            AppLog.Write("operation=playback stage=subtitleExposure outcome=fallback reason=renderer");
+            Toast("当前渲染器无法调整图形字幕亮度，已恢复原样");
+            gain = 1;
+            transfer = null;
+        }
+        _graphicGain = gain;
+        _graphicTransfer = transfer;
+    }
+
     private void StyleSubtitles()
     {
         if (_mpv is not { } mpv) return;
@@ -2075,9 +2160,22 @@ internal sealed partial class MpvPlayerPage : Grid
         _secondScale = _prefs.SecondSubtitleScale;
         _subtitleGap = _prefs.SubtitleGap;
         _subtitlePosition = _prefs.SubtitlePosition;
-        // HDR pictures make plain white glare: dim it there only.
-        var light = _context is { } c && PlayerRules.Range(c.Source) != "SDR" ? _prefs.HdrSubtitleBrightness : 1;
-        uint Dim(int shift) => (uint)Math.Round((look.Color >> shift & 0xFF) * light);
+        var r = _renderer;
+        var light = SubtitleExposure.ForOutput(r?.HdrRequested == true, r?.HdrActive == true,
+            r?.HdrPresented == true, r?.HdrRejected == true,
+            _prefs.HdrSubtitleBrightness, _prefs.HdrGraphicBrightness, _prefs.HdrTranslationBrightness);
+        _subtitleHdr = light.Hdr;
+        var graphic = 1.0;
+        if (light.Hdr && !_graphicRejected && _loaded && mpv.Subtitles.Main is { } selected)
+        {
+            var track = mpv.Tracks().FirstOrDefault(t => t.Type == "sub" && t.Id == selected);
+            // Styled ASS/SSA can carry a color per glyph. Preserve typesetting.
+            if (track is { IsText: false }) graphic = light.Graphic;
+            else if (track?.Codec is "ass" or "ssa") graphic = light.Text;
+        }
+        ApplyGraphic(mpv, graphic, graphic < 1 ? mpv.Get("video-params/gamma") : null);
+        uint mainColor = SubtitleExposure.Tint(look.Color, _graphicGain < 1 ? 1 : light.Text);
+        uint secondColor = SubtitleExposure.Tint(look.Color, TranslationText is null ? light.Text : light.Translation);
         // 32 px on a 1080 picture in the stable app; mpv counts on 720 lines and by line height.
         mpv.Set("sub-fonts-dir", System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts"));
         mpv.Set("sub-font", "MiSans");
@@ -2086,7 +2184,7 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.Set("sub-scale", Number(_subtitleScale));
         mpv.Set("sub-delay", Number(_subtitleDelay));
         mpv.Set("secondary-sub-delay", Number(_secondDelay));
-        mpv.Set("sub-color", $"#FF{Dim(16):X2}{Dim(8):X2}{Dim(0):X2}");
+        mpv.Set("sub-color", $"#{mainColor:X8}");
         mpv.Set("sub-border-color", "#E6000000");
         mpv.Set("sub-back-color", "#99000000");
         var (style, border, shadow) = look.Edge switch
@@ -2098,7 +2196,7 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.Set("sub-border-style", style);
         mpv.Set("sub-border-size", Number(border));
         mpv.Set("sub-shadow-offset", Number(shadow));
-        _secondLine.ApplyStyle(0xFF000000u | (Dim(16) << 16) | (Dim(8) << 8) | Dim(0), look.Edge == "box", border, shadow);
+        _secondLine.ApplyStyle(secondColor, look.Edge == "box", border, shadow);
         PlaceSubtitles();
     }
 
@@ -2212,7 +2310,7 @@ internal sealed partial class MpvPlayerPage : Grid
     public void Shutdown()
     {
         if (_closed) return;
-        CancelSingleClick();
+        CancelGestures();
         StopReporting(ended: false);
         if (_volumeTimer.IsRunning) SaveVolume();
         _journal.Record(PlayStep.Stop, PlayResult.Done);
@@ -2236,6 +2334,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void ReleasePlayer(bool clear)
     {
+        ReleaseBoost();
         StopTranslation();
         _displayEpoch++;
         _ = _display.UpdateAsync(0, false);
@@ -2244,6 +2343,9 @@ internal sealed partial class MpvPlayerPage : Grid
         var mpv = _mpv;
         _renderer = null;
         _mpv = null;
+        _graphicGain = 1;
+        _graphicTransfer = null;
+        _subtitleHdr = false;
         // The panel owns a separate COM reference, even if it has already
         // left the visual tree. Release it on its dispatcher before teardown.
         if (renderer != null)
@@ -2261,6 +2363,7 @@ internal sealed partial class MpvPlayerPage : Grid
     }
 
 #if DEBUG
+    internal bool ShotPaused => _paused;
     internal void ShotShowChrome() => ShowOsd();
 
     /// <summary>Opens a player view for a screenshot without changing saved settings.</summary>
@@ -2269,6 +2372,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _menu.CloseAll();
         ClosePanel();
         _seekBar.ShotHover(null);
+        _seekThumb.Hide();
         _seekGlass.Visibility = Visibility.Collapsed;
         if (what != "small" && _info.Visibility == Visibility.Visible) ToggleInfo();
         ShowOsd();

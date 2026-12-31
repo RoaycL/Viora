@@ -410,7 +410,8 @@ private class MobileDetail(
             null -> Icon.DOWNLOAD to "下载此版本"
         }
         detailAction(icon, label, if (state == DownloadState.DONE) Tv.OK else Tv.TEXT2) {
-            if (!updatingDownload) work {
+            if (updatingDownload) return@detailAction
+            fun start(selection: uniffi.viora_engine.DownloadSelection?) = work {
                 updatingDownload = true
                 try {
                     if (state == DownloadState.DONE) {
@@ -419,7 +420,7 @@ private class MobileDetail(
                         else play(EnginePlayerActivity.offline(app, entry))
                     } else {
                         downloadDir.mkdirs()
-                        toast(browser.toggleDownload(o, downloadDir))
+                        toast(browser.toggleDownload(o, downloadDir, selection))
                     }
                 } finally {
                     updatingDownload = false
@@ -427,6 +428,8 @@ private class MobileDetail(
                     render()
                 }
             }
+            if (state == null) browser.chooseDownload(o.source, this@MobileDetail::select) { start(it) }
+            else start(null)
         }.apply { isEnabled = !updatingDownload }
     }
 

@@ -481,12 +481,12 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
             DownloadState.PAUSED -> "已暂停 · ${PlayerRules.size(e.received)} / $size"
             DownloadState.FAILED -> "下载失败：${e.error ?: "未知错误"}"
         }
-        block.status.text = "${PlayerRules.resolution(e.source)} · $status"
+        block.status.text = listOf(PlayerRules.resolution(e.source), status, e.attachmentStatus).filter { it.isNotEmpty() }.joinToString(" · ")
         block.status.setTextColor(if (e.state == DownloadState.FAILED) Tv.BAD else Tv.TEXT3)
         block.track.visibility = if (e.state != DownloadState.DONE && part != null) View.VISIBLE else View.GONE
         block.bar.layoutParams = block.bar.layoutParams.apply { width = (640 * (part ?: 0.0)).toInt() }
         val goes = e.positionMs > 0 && !e.played
-        val drawn = "${e.addedMs} ${e.state} $goes"
+        val drawn = "${e.addedMs} ${e.state} $goes ${e.canRetryAttachments}"
         if (block.drawn == drawn) return
         block.drawn = drawn
         val had = block.buttons.hasFocus()
@@ -511,6 +511,9 @@ internal class DownloadsPage(app: EngineTvActivity) : TvPage(app) {
             DownloadState.FAILED -> PillButton(app, "重试", Icon.REFRESH) { go() }
         }
         block.buttons.addView(main)
+        if (e.canRetryAttachments) block.buttons.addView(PillButton(app, "补下失败附件", Icon.REFRESH) {
+            now { browser.saveAttachments(it, app.downloadDir, null) }
+        }, linear(start = 16))
         block.buttons.addView(CircleButton(app, Icon.DELETE_OUTLINE, if (e.state == DownloadState.DONE) "删除下载的文件" else "取消下载") {
             fun remove() = now(remove = true) { browser.removeDownload(e, app.downloadDir) }
             if (e.state == DownloadState.DONE) stage.confirm("删除下载的文件？", "《${PlayerRules.title(e.item)}》会从这台设备上删除，要看的话得重新下载。", "删除", Icon.DELETE_FOREVER, danger = true) { remove() }

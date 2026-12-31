@@ -102,6 +102,8 @@ const SCHEMA: &[&str] = &[
     "ALTER TABLE play_history ADD COLUMN played INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE index_items ADD COLUMN original_norm TEXT;
      CREATE INDEX index_items_original ON index_items(original_norm) WHERE original_norm IS NOT NULL;",
+    // 12: paths are derived locally. No resumable URL or request headers here.
+    "ALTER TABLE downloads ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
 ];
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]

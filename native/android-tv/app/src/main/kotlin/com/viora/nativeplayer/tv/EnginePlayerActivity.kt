@@ -773,6 +773,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private fun pickSubtitle() {
         val one = player ?: return
         if (subtitleChosen) return
+        if (options.subtitle != SubtitleDefault.OFF && playback?.offline == true && !playback?.subtitles.isNullOrEmpty()) {
+            if (one.chooseOfflineSubtitles()) subtitleChosen = true
+            return
+        }
         when (val wanted = options.subtitle) {
             SubtitleDefault.AUTO -> return
             SubtitleDefault.OFF -> if (defaultSubtitle != "off") {
@@ -1316,18 +1320,20 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     // ---- 弹幕 ----
 
     val danmakuOn get() = danmakuWanted && danmakuTrack != null
+    val canLoadSavedComments get() = danmakuTrack == null && playback?.downloadedCommentsAt != null
     val danmakuStatus: String
         get() = when {
             danmakuLoading -> danmakuMessage ?: "加载中…"
             danmakuTrack != null -> "${if (danmakuOn) "开" else "关"} · ${danmakuTrack!!.comments.size} 条" +
                 (danmakuMessage?.let { " · $it" } ?: "")
+            canLoadSavedComments -> "离线弹幕 · 关"
             browser.danmakuConfig() == null -> "未配置服务器"
             else -> danmakuMessage ?: "未加载"
         }
 
     fun loadDanmaku(announce: Boolean, remember: ((Long) -> Unit)? = null, load: suspend () -> Pair<DanmakuReport, Long>?) {
         val o = source ?: return
-        if (browser.danmakuConfig() == null) return showDanmaku()
+        if (browser.danmakuConfig() == null && playback?.downloadedCommentsAt == null) return showDanmaku()
         danmakuJob?.cancel()
         danmakuLoading = true
         danmakuRetry = emptyList()
@@ -1406,6 +1412,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     override fun danmakuToggle() {
+        if (canLoadSavedComments && !danmakuLoading) {
+            val what = playback ?: return
+            return loadDanmaku(announce = true) { browser.danmaku(what, manual = true) }
+        }
         if (danmakuTrack == null) return danmakuMenu(osd.danmaku)
         showDanmaku(!danmakuWanted)
         stage.toast(if (danmakuOn) "弹幕：开" else "弹幕：关")

@@ -140,7 +140,7 @@ internal sealed partial class ShellWindow
     /// One open 详情: it shows what the card already knew, and each answer (the server, TMDB, the other
     /// servers, the ratings) fills in its own part when it comes. Everything runs on the UI thread.
     /// </summary>
-    private sealed class EngineDetail
+    private sealed partial class EngineDetail
     {
         private readonly ShellWindow _shell;
         private readonly TmdbCard? _card;
@@ -653,6 +653,8 @@ internal sealed partial class ShellWindow
                 {
                     DownloadState.Done => PlayerIcons.DownloadDone, DownloadState.Downloading or DownloadState.Queued => PlayerIcons.Downloading, _ => PlayerIcons.Download,
                 }, () => Download(chosen), Round: true));
+                if (chosen.Item is { Kind: ItemKind.Episode, SeriesId: { Length: > 0 }, EpisodeNumber: not null })
+                    buttons.Add(new("batchDownload", "批量下载", PlayerIcons.CloudDownloadOutlined, () => BatchDownload(chosen), Round: true));
             }
             ServerItem? library = null;
             if (_home is null && _copies.Count > 0)
@@ -703,10 +705,19 @@ internal sealed partial class ShellWindow
 
         private async void Download(PlayerSource o)
         {
+            if (_downloadDialog || !CanDownload) return;
+            _downloadDialog = true;
             try
             {
                 System.IO.Directory.CreateDirectory(EnginePlaces.DownloadDir);
-                switch (await Engine.ToggleDownload(o, EnginePlaces.DownloadDir))
+                DownloadSelection? selection = null;
+                if (Engine.DownloadOf(o, EnginePlaces.DownloadDir) is null)
+                {
+                    selection = await ChooseDownload(o.Source);
+                    if (selection is null || !CanDownload) return;
+                    if (selection is { Primary: null, Secondary: null, Danmaku: false }) selection = null;
+                }
+                switch (await Engine.ToggleDownload(o, EnginePlaces.DownloadDir, selection))
                 {
                     case DownloadAction.OpenDownloads:
                         if (_open && _shell.TopDetail == this) _shell.SelectPage(ShellPage.Downloads);
@@ -714,9 +725,11 @@ internal sealed partial class ShellWindow
                     case DownloadAction.Paused: _shell.SayOnHome("已暂停下载"); break;
                     case DownloadAction.Resumed: _shell.SayOnHome("继续下载"); break;
                     case DownloadAction.Started: _shell.SayOnHome("已开始下载，可在「下载」页查看进度"); break;
+                    case DownloadAction.VideoOnly: _shell.SayOnHome("视频已加入下载，附件保存失败"); break;
                 }
             }
             catch (Exception e) { _shell.SayOnHome("下载失败：" + EngineTrialSession.Describe(e)); }
+            finally { _downloadDialog = false; }
             ShowButtons();
         }
 

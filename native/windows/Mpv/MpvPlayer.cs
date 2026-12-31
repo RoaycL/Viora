@@ -25,10 +25,11 @@ internal sealed unsafe class MpvPlayer : IDisposable
     private readonly Thread _events;
     private volatile bool _closing;
     private volatile bool _awaitingStart;
+    private bool _loopSet;
     private double? _pendingStart;
     private string[] _pendingSubtitles = [];
-    private sealed record SubtitleCommand(ulong Id, TaskCompletionSource<bool> Result);
-    private SubtitleCommand? _subtitleCommand;
+    private sealed record PendingCommand(ulong Id, TaskCompletionSource<bool> Result);
+    private PendingCommand? _subtitleCommand, _reviewCommand;
     private ulong _commandId;
 
     public IntPtr Handle => _ctx;
@@ -57,6 +58,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     // place. Install picture options before the renderer sees the first frame.
     public bool ScaleRejected { get; }
     public bool MappingRejected { get; }
+    public SubtitleShader SubtitleShader { get; } = new();
     public MpvPlayer(string userAgent, bool highQuality = false, bool mapHdr = false)
     {
         _ctx = MpvNative.Create();
@@ -105,6 +107,9 @@ internal sealed unsafe class MpvPlayer : IDisposable
     /// <returns>The monotonic tick at which loadfile was issued.</returns>
     public long Load(string url, IReadOnlyDictionary<string, string>? headers, long startMs, IEnumerable<string>? subtitles = null, bool paused = false)
     {
+        // A/B options survive loadfile, including loads after the page has
+        // already switched to a new recorder and discarded its old markers.
+        if (_loopSet && !ClearLoop()) throw new InvalidOperationException("无法清除上一段视频的循环标记");
         // Header values go in one comma-separated list; a value with a comma would split, so it is left out.
         var fields = (headers ?? new Dictionary<string, string>())
             .Where(h => !h.Key.Equals("User-Agent", StringComparison.OrdinalIgnoreCase) && !h.Value.Contains(','))
@@ -200,7 +205,40 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public bool Seek(double seconds, ulong request = 0) =>
         Send(SeekTag | request, "seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute");
 
-    public void SetSpeed(double speed) => Set("speed", speed.ToString("0.##", CultureInfo.InvariantCulture));
+    public bool SeekExact(double seconds, ulong request = 0) =>
+        Send(SeekTag | request, "seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute+exact");
+
+    public bool SetSpeed(double speed) => Set("speed", speed.ToString("0.###", CultureInfo.InvariantCulture));
+    public bool ClearLoop()
+    {
+        if (!(Set("ab-loop-b", "no") & Set("ab-loop-a", "no"))) return false;
+        _loopSet = false;
+        return true;
+    }
+
+    public bool SetLoop(long startMs, long endMs)
+    {
+        if (startMs < 0 || endMs <= startMs) return false;
+        static string Time(long ms) => (ms / 1000m).ToString("0.000", CultureInfo.InvariantCulture);
+        if (!Set("ab-loop-a", Time(startMs))) return false;
+        _loopSet = true;
+        if (Set("ab-loop-b", Time(endMs))) return true;
+        ClearLoop();
+        return false;
+    }
+
+    // A queued command may still fail in the decoder or on disk. Do not
+    // acknowledge it until the corresponding mpv reply has arrived.
+    public Task<bool> StepFrame(bool back) => Paused
+        ? ReviewCommand(back ? "frame-back-step" : "frame-step") : Task.FromResult(false);
+    public Task<bool> CaptureVideo(string path) => ReviewCommand("screenshot-to-file", path, "video");
+    private Task<bool> ReviewCommand(params string[] args)
+    {
+        var pending = new PendingCommand(Interlocked.Increment(ref _commandId), new(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (Interlocked.CompareExchange(ref _reviewCommand, pending, null) is not null) return Task.FromResult(false);
+        if (!Send(pending.Id, args)) Complete(ref _reviewCommand, pending.Id, false);
+        return pending.Result.Task;
+    }
     /// <summary>In percent; past 100 is mpv's boost.</summary>
     public void SetVolume(double volume) => Set("volume", Math.Clamp(volume, 0, 200).ToString("0", CultureInfo.InvariantCulture));
 
@@ -257,17 +295,17 @@ internal sealed unsafe class MpvPlayer : IDisposable
     /// <summary>Load without changing sid. The reply confirms decoding, not just queueing.</summary>
     public Task<bool> AddSubtitle(string path, string title, string language)
     {
-        var pending = new SubtitleCommand(++_commandId, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        var pending = new PendingCommand(Interlocked.Increment(ref _commandId), new(TaskCreationOptions.RunContinuationsAsynchronously));
         Interlocked.Exchange(ref _subtitleCommand, pending)?.Result.TrySetResult(false);
         if (!Send(pending.Id, "sub-add", path, "auto", title, language))
-            CompleteSubtitle(pending.Id, false);
+            Complete(ref _subtitleCommand, pending.Id, false);
         return pending.Result.Task;
     }
 
-    private void CompleteSubtitle(ulong id, bool accepted)
+    private static void Complete(ref PendingCommand? slot, ulong id, bool accepted)
     {
-        var pending = Volatile.Read(ref _subtitleCommand);
-        if (pending?.Id == id && ReferenceEquals(pending, Interlocked.CompareExchange(ref _subtitleCommand, null, pending)))
+        var pending = Volatile.Read(ref slot);
+        if (pending?.Id == id && ReferenceEquals(pending, Interlocked.CompareExchange(ref slot, null, pending)))
             pending.Result.TrySetResult(accepted);
     }
 
@@ -293,7 +331,11 @@ internal sealed unsafe class MpvPlayer : IDisposable
                 {
                     if (e->Error < 0) SeekRejected?.Invoke(e->ReplyUserdata & ~SeekTag, e->Error);
                 }
-                else CompleteSubtitle(e->ReplyUserdata, e->Error >= 0);
+                else
+                {
+                    Complete(ref _subtitleCommand, e->ReplyUserdata, e->Error >= 0);
+                    Complete(ref _reviewCommand, e->ReplyUserdata, e->Error >= 0);
+                }
                 continue;
             }
             // loadfile replace queues the outgoing file's end and sometimes
@@ -305,6 +347,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
                 case MpvNative.EventNone:
                     continue;
                 case MpvNative.EventShutdown:
+                    Interlocked.Exchange(ref _reviewCommand, null)?.Result.TrySetResult(false);
                     return;
                 case MpvNative.EventPropertyChange:
                     OnProperty(e->ReplyUserdata, (MpvNative.EventProperty*)e->Data);
@@ -379,6 +422,8 @@ internal sealed unsafe class MpvPlayer : IDisposable
         var ctx = _ctx;
         _ctx = IntPtr.Zero;
         MpvNative.TerminateDestroy(ctx);
+        SubtitleShader.Dispose();
+        Interlocked.Exchange(ref _reviewCommand, null)?.Result.TrySetResult(false);
     }
 }
 #endif

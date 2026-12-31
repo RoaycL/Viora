@@ -278,6 +278,15 @@ internal abstract class EngineRowsPage : Grid
 
         public override string? KeyAt(int stop) => stop >= 0 && stop < _count ? _key(stop) : null;
 
+        // Virtualized cells are not in Line.Stops. Anchor the source menu
+        // only to a live button without realizing any off-screen cards.
+        public override Control? AtKey(string key)
+        {
+            foreach (var (index, cell) in _placed)
+                if (index < _count && _key(index) == key && cell.Button.IsLoaded) return cell.Button;
+            return null;
+        }
+
         public override Control? Next(int stop, VirtualKey key)
         {
             var to = key switch

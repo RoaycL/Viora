@@ -562,23 +562,22 @@ impl TmdbClient {
         serde_json::from_str(&text).ok().map(|v| (at, v))
     }
 
-    fn cache_put(&self, key: &str, body: &Value) {
+    fn cache_put(&self, key: &str, body: &Value) -> Result<(), Error> {
+        let json = body.to_string();
         let db = self.store.conn();
-        let done = db
-            .execute(
-                "INSERT OR REPLACE INTO tmdb_cache (key, fetched_ms, body) VALUES (?1, ?2, ?3)",
-                rusqlite::params![key, now_ms(), body.to_string()],
-            )
-            .and_then(|_| {
-                db.execute(
-                    "DELETE FROM tmdb_cache WHERE key NOT IN
+        db.execute(
+            "INSERT OR REPLACE INTO tmdb_cache (key, fetched_ms, body) VALUES (?1, ?2, ?3)",
+            rusqlite::params![key, now_ms(), json],
+        )
+        .and_then(|_| {
+            db.execute(
+                "DELETE FROM tmdb_cache WHERE key NOT IN
                      (SELECT key FROM tmdb_cache ORDER BY fetched_ms DESC LIMIT ?1)",
-                    [CACHE_LIMIT],
-                )
-            });
-        if let Err(e) = done {
-            log::emit(Level::Warn, &format!("tmdb cache write: {e}"));
-        }
+                [CACHE_LIMIT],
+            )
+        })
+        .map(|_| ())
+        .map_err(|e| Error::Storage(e.to_string()))
     }
 
     async fn fetch(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Error> {
@@ -641,7 +640,9 @@ impl TmdbClient {
         }
         match self.fetch(path, query).await {
             Ok(v) => {
-                self.cache_put(&key, &v);
+                if let Err(e) = self.cache_put(&key, &v) {
+                    log::emit(Level::Warn, &format!("tmdb cache write: {e}"));
+                }
                 Ok(v)
             }
             Err(e) => match hit {
@@ -896,6 +897,77 @@ impl TmdbClient {
         }
         parse_detail(&j, is_tv)
             .ok_or_else(|| Error::InvalidResponse(format!("tmdb GET /{kind}/{id}: no title")))
+    }
+
+    /// Calendar dates already seen for this show. No network requests or
+    /// guessed release days. Read one cached season at a time outside the lock.
+    pub fn known_episodes(&self, tv_id: i64) -> Result<Vec<TmdbEpisode>, Error> {
+        if tv_id <= 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = format!("/tv/{tv_id}/season/");
+        let storage = |e: rusqlite::Error| Error::Storage(e.to_string());
+        let keys = {
+            let db = self.store.conn();
+            let mut stmt = db
+                .prepare("SELECT key FROM tmdb_cache WHERE key GLOB ?1")
+                .map_err(storage)?;
+            let rows = stmt
+                .query_map([format!("{prefix}[0-9]*[?]language=zh-CN")], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(storage)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(storage)?
+        };
+        let mut known = Vec::new();
+        for key in keys {
+            let Some(season) = key
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix("?language=zh-CN"))
+                .and_then(|s| s.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Some((_, body)) = self.cache_get(&key) else {
+                continue;
+            };
+            for entry in body["episodes"].as_array().into_iter().flatten() {
+                if json_i32(&entry["season_number"]) != Some(season) {
+                    continue;
+                }
+                let mut episode = parse_episode(entry);
+                if episode.number > 0 {
+                    episode.overview = String::new();
+                    episode.still_path = None;
+                    known.push(episode);
+                }
+            }
+        }
+        known.sort_by_key(|e| (e.season, e.number));
+        Ok(known)
+    }
+
+    /// An explicit calendar refresh must see same-day postponements even
+    /// inside the normal season TTL. Failed replies keep the prior schedule.
+    pub async fn refresh_calendar_season(&self, tv_id: i64, season: i32) -> Result<(), Error> {
+        if tv_id <= 0 || season <= 0 {
+            return Err(Error::InvalidArgument(
+                "expected a TV ID and season number".into(),
+            ));
+        }
+        let path = format!("/tv/{tv_id}/season/{season}");
+        let body = self.fetch(&path, &[]).await?;
+        if !body["episodes"].as_array().is_some_and(|rows| {
+            rows.iter().all(|e| {
+                json_i32(&e["season_number"]) == Some(season)
+                    && json_i32(&e["episode_number"]).is_some_and(|n| n > 0)
+            })
+        }) {
+            return Err(Error::InvalidResponse(format!(
+                "tmdb GET {path}: invalid episode list"
+            )));
+        }
+        self.cache_put(&format!("{path}?language=zh-CN"), &body)
     }
 
     /// Every episode of a season, by number.

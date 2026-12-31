@@ -479,8 +479,18 @@ internal sealed partial class EngineTrialSession : IDisposable
     {
         if (!Settings.Danmaku.Enabled) return null;
         var target = VioraEngineMethods.DanmakuTarget(playback.ServerId, playback.Item);
-        if ((await MatchDanmaku(target))?.Track is not { Comments.Length: > 0 } track) return null;
+        if ((await InitialDanmaku(playback, target))?.Track is not { Comments.Length: > 0 } track) return null;
         return (track, DanmakuShiftOf(target));
+    }
+
+    public static bool HasComments(TrialPlayback playback) =>
+        playback.Download?.Attachments.Any(a => a is { Role: AttachmentRole.Danmaku, State: AttachmentState.Ready }) == true;
+
+    public async Task<DanmakuReport?> InitialDanmaku(TrialPlayback playback, DanmakuTarget target)
+    {
+        if (playback.Download is { } file && HasComments(playback))
+            return new DanmakuReport(await _store.DownloadComments(file.Id, file.AddedMs), []);
+        return await MatchDanmaku(target);
     }
 
     public async Task<DanmakuReport?> MatchDanmaku(DanmakuTarget target, bool ignoreChoice = false, string[]? retry = null)
@@ -627,7 +637,10 @@ internal sealed partial class EngineTrialSession : IDisposable
     /// <summary>A local file keeps the original server, item and version for reporting.</summary>
     public static TrialPlayback Offline(DownloadEntry entry) => new(
         Caption(entry.Item) + " · 已下载", new Uri(entry.Path).AbsoluteUri, new Dictionary<string, string>(),
-        entry.Played ? 0 : entry.PositionMs, entry.Source, null, entry.Item, Session: null, Download: entry);
+        entry.Played ? 0 : entry.PositionMs, entry.Source, null, entry.Item, Session: null, Download: entry,
+        Subtitles: entry.Attachments.Where(a => a is { State: AttachmentState.Ready, LocalPath: not null } && a.Role != AttachmentRole.Danmaku)
+            .OrderBy(a => a.Role).Select(a => new ServerSubtitle(new Uri(a.LocalPath!).AbsoluteUri, new Dictionary<string, string>(),
+                a.Language, a.Role == AttachmentRole.Primary ? "离线主字幕" : "离线副字幕", a.Role == AttachmentRole.Primary)).ToArray());
 
     public static string DownloadCaption(DownloadEntry entry)
     {

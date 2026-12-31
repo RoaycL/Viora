@@ -24,14 +24,21 @@ internal sealed partial class MpvPlayerPage
     private readonly PauseClick _pauseClick = new();
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _pauseTimer;
 
-    public void CancelSingleClick()
+    public void CancelGestures()
     {
+        ReleaseBoost();
         _pauseClick.Cancel();
         _pauseTimer?.Stop();
     }
 
     private void WireInput()
     {
+        LoadBoostKey();
+        AddHandler(KeyUpEvent, new KeyEventHandler((_, e) =>
+        {
+            if (e.Key == _boostKey && _boost.Active) { ReleaseBoost(); e.Handled = true; }
+        }), true);
+        LostFocus += (_, _) => ReleaseBoost();
         // A first click waits a moment: a double click must not pause.
         var click = _pauseTimer = DispatcherQueue.CreateTimer();
         click.IsRepeating = false;
@@ -48,7 +55,7 @@ internal sealed partial class MpvPlayerPage
             click.Interval = TimeSpan.FromMilliseconds(delay);
             click.Start();
         };
-        _hit.DoubleTapped += (_, _) => { CancelSingleClick(); ToggleFullscreen(); };
+        _hit.DoubleTapped += (_, _) => { CancelGestures(); ToggleFullscreen(); };
         _hit.RightTapped += (_, e) =>
         {
             var at = e.GetPosition(_design);
@@ -70,7 +77,7 @@ internal sealed partial class MpvPlayerPage
             _lastPointer = at;
             if (!first) ShowOsd();
         }), true);
-        AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => { CancelSingleClick(); SomebodyThere(); }), true);
+        AddHandler(PointerPressedEvent, new PointerEventHandler((_, _) => { CancelGestures(); SomebodyThere(); }), true);
         PointerExited += (_, _) => { _lastPointer = null; ShowPointer(true); };
     }
 
@@ -110,10 +117,13 @@ internal sealed partial class MpvPlayerPage
     private static bool Down(VirtualKey key) =>
         InputKeyboardSource.GetKeyStateForCurrentThread(key).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
 
+    public bool Editing => _dialog || XamlRoot is { } root &&
+        FocusManager.GetFocusedElement(root) is TextBox or PasswordBox or RichEditBox;
+
     /// <summary>Every key of the window comes here while the player is open.</summary>
     public void OnKey(KeyRoutedEventArgs e)
     {
-        if (_closed || _dialog || e.KeyStatus.IsMenuKeyDown) return;
+        if (_closed || Editing || e.KeyStatus.IsMenuKeyDown) return;
         e.Handled = Press(e.Key, e.KeyStatus.WasKeyDown);
     }
 
@@ -142,6 +152,7 @@ internal sealed partial class MpvPlayerPage
             else SeekBy(way * 60);
             return true;
         }
+        if (ReviewKey(key, repeat, shift, control)) return true;
         if (control) return false;
         switch (key)
         {
@@ -188,6 +199,7 @@ internal sealed partial class MpvPlayerPage
         else if (_countdown is not null) { StopCountdown(); Toast("已取消自动播放下一集"); }
         else if (_panel is not null) { ClosePanel(); HideOsd(); }
         else if (_info.Visibility == Visibility.Visible) ToggleInfo();
+        else if (BarFocused) Focus(FocusState.Programmatic);
         else if (_mini) ToggleMini();
         else if (Fullscreen) ToggleFullscreen();
         else if (_osdShown && _loaded && !_paused) HideOsd();
@@ -217,7 +229,7 @@ internal sealed partial class MpvPlayerPage
 
     private void SetFullscreen(bool on)
     {
-        CancelSingleClick();
+        CancelGestures();
         _host.Window.SetPresenter(on ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Overlapped);
         _fullButton.Set(on ? PlayerIcons.FullscreenExit : PlayerIcons.Fullscreen, on ? "退出全屏" : "全屏");
     }
@@ -313,7 +325,7 @@ internal sealed partial class MpvPlayerPage
 
     private void ToggleMini()
     {
-        CancelSingleClick();
+        CancelGestures();
         if (_mini) { LeaveMini(); return; }
         if (_error.Visibility == Visibility.Visible || _still is not null) return;
         _menu.CloseAll();

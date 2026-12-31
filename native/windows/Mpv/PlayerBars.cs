@@ -3,12 +3,37 @@ using System;
 using System.Collections.Generic;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using Viora.WinUI.EngineTrial;
 
 namespace Viora.WinUI.Mpv;
+
+internal sealed class PlayerRangePeer(FrameworkElement owner, Func<double> maximum, Func<double> value,
+    Action<double> set, double step, double largeStep) : FrameworkElementAutomationPeer(owner), IRangeValueProvider
+{
+    protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Slider;
+    protected override string GetClassNameCore() => "Slider";
+    protected override object GetPatternCore(PatternInterface pattern) =>
+        pattern == PatternInterface.RangeValue ? this : base.GetPatternCore(pattern);
+    public bool IsReadOnly => Maximum <= Minimum;
+    public double Minimum => 0;
+    public double Maximum => Math.Max(0, maximum());
+    public double Value => Math.Clamp(value(), Minimum, Maximum);
+    public double SmallChange => step;
+    public double LargeChange => largeStep;
+    public void SetValue(double target)
+    {
+        if (IsReadOnly) throw new InvalidOperationException("当前不可调整");
+        if (!double.IsFinite(target) || target < Minimum || target > Maximum) throw new ArgumentOutOfRangeException(nameof(target));
+        set(target);
+    }
+}
 
 /// <summary>
 /// The stable player's timeline: a 6 px rail that grows to 10 under the pointer, buffered and
@@ -32,7 +57,8 @@ internal sealed class PlayerSeekBar : Grid
     private IReadOnlyList<double> _markSeconds = [];
 
     public event Action? DragStarted;
-    public event Action<double>? Seek;
+    public event Action<double, bool>? Seek;
+    public double KeyboardStep { get; set; } = 10;
     private FrameworkElement? _infoPanel;
     internal FrameworkElement? InfoPanel
     {
@@ -53,6 +79,8 @@ internal sealed class PlayerSeekBar : Grid
 
     public PlayerSeekBar()
     {
+        IsTabStop = UseSystemFocusVisuals = true;
+        AutomationProperties.SetName(this, "播放进度（秒）");
         Height = 44;
         Background = PlayerUi.Brush(0);
         ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.Hand);
@@ -88,7 +116,7 @@ internal sealed class PlayerSeekBar : Grid
             if (_length <= 0) { Draw(); return; }
             _position = f * _length;
             Draw();
-            Seek?.Invoke(_position);
+            Seek?.Invoke(_position, e.KeyModifiers.HasFlag(Windows.System.VirtualKeyModifiers.Shift));
         };
         PointerCaptureLost += (_, _) => { if (_drag is null) return; _drag = null; Draw(); };
     }
@@ -108,11 +136,22 @@ internal sealed class PlayerSeekBar : Grid
     public void Show(double position, double length, double cache)
     {
         if (position == _position && length == _length && cache == _cache) return;
+        var previous = _position;
+        var durationChanged = length != _length;
         _position = position;
         _length = length;
         _cache = cache;
+        if ((long)position != (long)previous || durationChanged)
+        {
+            AutomationProperties.SetHelpText(this, $"当前 {PlayerRules.Clock(position)}，总时长 {PlayerRules.Clock(length)}。左右键跳转，Ctrl+G 精确定位，F6 调节音量，Esc 返回");
+            if (FocusState == FocusState.Keyboard)
+                FrameworkElementAutomationPeer.FromElement(this)?.RaisePropertyChangedEvent(RangeValuePatternIdentifiers.ValueProperty, previous, position);
+        }
         Draw();
     }
+
+    protected override AutomationPeer OnCreateAutomationPeer() =>
+        new PlayerRangePeer(this, () => _length, () => _position, at => Seek?.Invoke(at, true), KeyboardStep, 60);
 
     /// <summary>Pictures over the pointer; null: only the time.</summary>
     public PlayerPreview? Preview
@@ -139,7 +178,7 @@ internal sealed class PlayerSeekBar : Grid
     private void Draw()
     {
         var width = ActualWidth;
-        if (width <= 0) return;
+        if (width <= 0) { _thumb.Hide(); _shown = null; return; }
         double F(double s) => _length > 0 ? Math.Clamp(s / _length, 0, 1) : 0;
         var thick = _length > 0 && (_drag ?? _hover) is not null;
         var h = thick ? 10.0 : 6.0;
@@ -163,7 +202,7 @@ internal sealed class PlayerSeekBar : Grid
             Canvas.SetTop(_marks[i], (44 - h) / 2);
         }
         _knob.Visibility = _tip.Visibility = thick ? Visibility.Visible : Visibility.Collapsed;
-        if (!thick) { _thumb.Visibility = Visibility.Collapsed; _shown = null; return; }
+        if (!thick) { _thumb.Hide(); _shown = null; return; }
         Canvas.SetLeft(_knob, played * width - _knob.Width / 2);
         Canvas.SetTop(_knob, (44 - _knob.Height) / 2);
         var over = _drag ?? _hover!.Value;
@@ -183,11 +222,11 @@ internal sealed class PlayerSeekBar : Grid
         }
         if (_thumb.Source is null || space < _thumb.Width)
         {
-            _thumb.Visibility = Visibility.Collapsed;
+            _thumb.Hide();
+            _shown = null;
             Canvas.SetLeft(_tip, Math.Clamp(over * width - 60, 0, Math.Max(0, space - 120)));
             return;
         }
-        _thumb.Visibility = Visibility.Visible;
         var left = Math.Clamp(over * width - _thumb.Width / 2, 0, space - _thumb.Width);
         Canvas.SetLeft(_thumb, left);
         Canvas.SetTop(_thumb, previewTop);
@@ -210,6 +249,18 @@ internal sealed class PlayerSeekBar : Grid
 /// </summary>
 internal sealed class PlayerSlider : Grid
 {
+    private double _volumePercent;
+    public void EnableVolumeKeys()
+    {
+        IsTabStop = UseSystemFocusVisuals = true;
+        AutomationProperties.SetName(this, "音量（百分比）");
+        AutomationProperties.SetHelpText(this, "方向键每次调节 5%，Home 静音，End 恢复 100%，Esc 返回");
+    }
+
+    protected override AutomationPeer OnCreateAutomationPeer() => IsTabStop
+        ? new PlayerRangePeer(this, () => PlayerRules.MaxVolume * 100, () => _volumePercent, v => Moved?.Invoke(v / 100), 5, 10)
+        : base.OnCreateAutomationPeer();
+
     private readonly Rectangle _rail, _fill;
     private readonly Ellipse _knob;
     private readonly double _width, _knobSize;
@@ -262,6 +313,10 @@ internal sealed class PlayerSlider : Grid
 
     public void Show(double fraction, uint fill, uint knob)
     {
+        var previous = _volumePercent;
+        _volumePercent = Math.Round(fraction * 100);
+        if (IsLoaded && IsTabStop && previous != _volumePercent)
+            FrameworkElementAutomationPeer.FromElement(this)?.RaisePropertyChangedEvent(RangeValuePatternIdentifiers.ValueProperty, previous, _volumePercent);
         fraction = Math.Clamp(fraction, 0, 1);
         double from = Math.Min(fraction, _zero), to = Math.Max(fraction, _zero);
         _fill.Margin = new Thickness(_width * from, 0, 0, 0);

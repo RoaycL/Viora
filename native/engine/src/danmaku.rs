@@ -57,7 +57,7 @@ pub enum DanmakuColorMode {
     All,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum DanmakuMode {
     Scroll,
     Top,
@@ -80,7 +80,7 @@ pub struct DanmakuConfig {
     pub max_count: i32,
 }
 
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, uniffi::Record)]
 pub struct DanmakuComment {
     /// From the start of the video.
     pub time_ms: i64,

@@ -20,6 +20,9 @@ use crate::net::{now_ms, response_etag, strong_etag};
 use crate::store::{storage, Store};
 use crate::Error;
 
+mod attachments;
+pub use attachments::{AttachmentRole, AttachmentState, DownloadAttachment, DownloadSelection};
+
 /// Speed limit choices (MB/s); 0 = unlimited.
 pub const SPEED_LIMITS: [u32; 5] = [0, 2, 5, 10, 20];
 const SAVE_EVERY_MS: u128 = 5000;
@@ -87,6 +90,7 @@ pub struct DownloadEntry {
     pub added_ms: i64,
     /// Only meaningful while Downloading. Orders live callbacks and async list snapshots.
     pub progress_seq: u64,
+    pub attachments: Vec<DownloadAttachment>,
 }
 
 impl DownloadEntry {
@@ -149,6 +153,12 @@ impl Store {
             .ok()?
             .into_iter()
             .find(|e| source_id.as_ref().is_none_or(|s| *s == e.source.id) && e.playable())
+            .map(|mut e| {
+                if e.validate_attachments(false) {
+                    self.mark_corrupt(&e);
+                }
+                e
+            })
     }
 
     /// Local fallback when the server cannot list this series. Check files outside the DB lock.
@@ -158,19 +168,32 @@ impl Store {
         account: String,
         series_id: String,
     ) -> Result<Vec<MediaItem>, Error> {
+        self.downloaded_for_series(server_id, account, vec![series_id])
+    }
+
+    /// The calendar can cover hundreds of series. Filter the download table
+    /// once per account, instead of scanning its JSON once per series.
+    pub fn downloaded_for_series(
+        &self,
+        server_id: String,
+        account: String,
+        series_ids: Vec<String>,
+    ) -> Result<Vec<MediaItem>, Error> {
+        if series_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = serde_json::to_string(&series_ids).map_err(|e| Error::Storage(e.to_string()))?;
         let rows = {
             let db = self.conn();
             let mut stmt = db
                 .prepare(
                     "SELECT * FROM downloads WHERE server_id=?1 AND account=?2 AND state='done'
-                AND json_extract(item,'$.series_id')=?3 ORDER BY added_ms, id",
+                AND json_extract(item,'$.series_id') IN (SELECT value FROM json_each(?3))
+                ORDER BY progress_ms DESC, added_ms, id",
                 )
                 .map_err(storage)?;
             let entries = stmt
-                .query_map(
-                    rusqlite::params![server_id, account, series_id],
-                    Downloads::row,
-                )
+                .query_map(rusqlite::params![server_id, account, keys], Downloads::row)
                 .map_err(storage)?;
             entries.collect::<Result<Vec<_>, _>>().map_err(storage)?
         };
@@ -180,7 +203,22 @@ impl Store {
             .filter(|e| {
                 e.item.kind == ItemKind::Episode && e.playable() && seen.insert(e.item.id.clone())
             })
-            .map(|e| e.item)
+            .map(|mut e| {
+                if let Some(at) = e.progress_ms {
+                    let data = e.item.user_data.get_or_insert(crate::models::UserData {
+                        position_ms: 0,
+                        played: false,
+                        favorite: false,
+                        last_played_ms: None,
+                    });
+                    if data.last_played_ms.is_none_or(|last| last <= at) {
+                        data.played = e.played;
+                        data.position_ms = e.position_ms;
+                        data.last_played_ms = Some(at);
+                    }
+                }
+                e.item
+            })
             .collect())
     }
 }
@@ -487,7 +525,7 @@ impl Downloads {
             rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
         };
         let state: String = r.get("state")?;
-        Ok(DownloadEntry {
+        let mut entry = DownloadEntry {
             id: r.get("id")?,
             server_id: r.get("server_id")?,
             account: r.get("account")?,
@@ -503,7 +541,12 @@ impl Downloads {
             progress_ms: r.get("progress_ms")?,
             added_ms: r.get("added_ms")?,
             progress_seq: 0,
-        })
+            // A damaged optional manifest must never prevent playing the video.
+            attachments: serde_json::from_str(&r.get::<_, String>("attachments")?)
+                .unwrap_or_default(),
+        };
+        entry.attachment_paths();
+        Ok(entry)
     }
 
     fn all(&self) -> Result<Vec<DownloadEntry>, Error> {
@@ -887,6 +930,118 @@ impl Downloads {
         Ok(())
     }
 
+    fn enqueue(
+        self: Arc<Self>,
+        server_id: String,
+        account: String,
+        item: MediaItem,
+        source: MediaSource,
+        request: PlaybackRequest,
+        only_new: bool,
+    ) -> Result<Option<DownloadEntry>, Error> {
+        if [&server_id, &account, &item.id, &source.id]
+            .iter()
+            .any(|id| id.trim().is_empty())
+            || source.item_id != item.id
+        {
+            return Err(Error::InvalidArgument(
+                "download needs a server, account, item and a source belonging to that item".into(),
+            ));
+        }
+        validate_request(&request)?;
+        let id = format!("{account}/{}/{}", item.id, source.id);
+        let mut inner = self.lock();
+        if only_new && !Self::copies(&self.store, &server_id, &account, &item.id)?.is_empty() {
+            return Ok(None);
+        }
+        if let Some(mut existing) = self.get(&id)? {
+            if existing.server_id != server_id
+                || existing.item.id != item.id
+                || existing.source.id != source.id
+                || existing.account != account
+            {
+                return Err(Error::InvalidArgument(
+                    "download ID belongs to another account, item or source".into(),
+                ));
+            }
+            if !matches!(
+                existing.state,
+                DownloadState::Done | DownloadState::Downloading
+            ) {
+                self.set_state(&id, DownloadState::Queued)?;
+                inner.requests.insert(id, request);
+                existing.state = DownloadState::Queued;
+                existing.error = None;
+                drop(inner);
+                self.start_next()?;
+                self.notify();
+            }
+            return Ok(Some(existing));
+        }
+        let total = source.size.filter(|&s| s > 0);
+        let mut stored = source;
+        // External subtitle addresses can carry tokens and don't work offline.
+        stored.streams.retain(|s| !s.is_external);
+        for stream in &mut stored.streams {
+            stream.delivery_url = None;
+        }
+        if stored
+            .stream_key
+            .as_ref()
+            .is_some_and(|s| s.contains("://") || s.contains('?'))
+        {
+            stored.stream_key = None;
+        }
+        let path = self.unique_path(&file_name(&item, &stored))?;
+        // A removed job can be re-added with the same ID within one clock tick.
+        inner.last_added_ms = now_ms().max(inner.last_added_ms.saturating_add(1));
+        let entry = DownloadEntry {
+            id: id.clone(),
+            server_id,
+            account,
+            item,
+            source: stored,
+            path,
+            state: DownloadState::Queued,
+            received: 0,
+            total,
+            error: None,
+            position_ms: 0,
+            played: false,
+            progress_ms: None,
+            added_ms: inner.last_added_ms,
+            progress_seq: 0,
+            attachments: Vec::new(),
+        };
+        let item_json =
+            serde_json::to_string(&entry.item).map_err(|e| Error::Storage(e.to_string()))?;
+        let source_json =
+            serde_json::to_string(&entry.source).map_err(|e| Error::Storage(e.to_string()))?;
+        self.store
+            .conn()
+            .execute(
+                "INSERT INTO downloads (id, server_id, account, item, source, path, state, received,
+                 total, error, position_ms, played, progress_ms, added_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, ?7, NULL, 0, 0, NULL, ?8)",
+                rusqlite::params![
+                    entry.id,
+                    entry.server_id,
+                    entry.account,
+                    item_json,
+                    source_json,
+                    entry.path,
+                    entry.total,
+                    entry.added_ms
+                ],
+            )
+            .map_err(storage)?;
+        inner.requests.insert(id, request);
+        drop(inner);
+        self.start_next()?;
+        self.notify();
+        Ok(Some(entry))
+    }
+
     fn remove_checked(
         &self,
         id: String,
@@ -908,7 +1063,7 @@ impl Downloads {
         }
         inner.requests.remove(&id);
         let path = if e.state == DownloadState::Done {
-            PathBuf::from(e.path)
+            PathBuf::from(&e.path)
         } else {
             part(&e.path)
         };
@@ -919,6 +1074,7 @@ impl Downloads {
             _ => Ok(()),
         };
         drop(inner);
+        e.delete_attachments();
         self.notify();
         result.map(|_| true)
     }
@@ -990,7 +1146,10 @@ impl Downloads {
         });
         let existing = this.all()?;
         this.lock().last_added_ms = existing.last().map_or(0, |row| row.added_ms);
-        for e in existing {
+        for mut e in existing {
+            if e.validate_attachments(true) {
+                this.persist_attachments(&e)?;
+            }
             if e.state == DownloadState::Done {
                 if !Path::new(&e.path)
                     .try_exists()
@@ -1000,6 +1159,7 @@ impl Downloads {
                         .conn()
                         .execute("DELETE FROM downloads WHERE id = ?1", [&e.id])
                         .map_err(storage)?;
+                    e.delete_attachments();
                 }
             } else {
                 this.set_progress(&e.id, file_len(&part(&e.path))?, e.total)?;
@@ -1038,93 +1198,23 @@ impl Downloads {
         source: MediaSource,
         request: PlaybackRequest,
     ) -> Result<DownloadEntry, Error> {
-        if [&server_id, &account, &item.id, &source.id]
-            .iter()
-            .any(|id| id.trim().is_empty())
-            || source.item_id != item.id
-        {
-            return Err(Error::InvalidArgument(
-                "download needs a server, account, item and a source belonging to that item".into(),
-            ));
-        }
-        validate_request(&request)?;
-        let id = format!("{account}/{}/{}", item.id, source.id);
-        let mut inner = self.lock();
-        if let Some(mut existing) = self.get(&id)? {
-            if existing.server_id != server_id
-                || existing.item.id != item.id
-                || existing.source.id != source.id
-                || existing.account != account
-            {
-                return Err(Error::InvalidArgument(
-                    "download ID belongs to another account, item or source".into(),
-                ));
-            }
-            if !matches!(
-                existing.state,
-                DownloadState::Done | DownloadState::Downloading
-            ) {
-                self.set_state(&id, DownloadState::Queued)?;
-                inner.requests.insert(id, request);
-                existing.state = DownloadState::Queued;
-                existing.error = None;
-                drop(inner);
-                self.start_next()?;
-                self.notify();
-            }
-            return Ok(existing);
-        }
-        let total = source.size.filter(|&s| s > 0);
-        let mut stored = source;
-        // External subtitle addresses can carry tokens and don't work offline.
-        stored.streams.retain(|s| !s.is_external);
-        let path = self.unique_path(&file_name(&item, &stored))?;
-        // A removed job can be re-added with the same ID within one clock tick.
-        inner.last_added_ms = now_ms().max(inner.last_added_ms.saturating_add(1));
-        let entry = DownloadEntry {
-            id: id.clone(),
-            server_id,
-            account,
-            item,
-            source: stored,
-            path,
-            state: DownloadState::Queued,
-            received: 0,
-            total,
-            error: None,
-            position_ms: 0,
-            played: false,
-            progress_ms: None,
-            added_ms: inner.last_added_ms,
-            progress_seq: 0,
-        };
-        let item_json =
-            serde_json::to_string(&entry.item).map_err(|e| Error::Storage(e.to_string()))?;
-        let source_json =
-            serde_json::to_string(&entry.source).map_err(|e| Error::Storage(e.to_string()))?;
-        self.store
-            .conn()
-            .execute(
-                "INSERT INTO downloads (id, server_id, account, item, source, path, state, received,
-                 total, error, position_ms, played, progress_ms, added_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, ?7, NULL, 0, 0, NULL, ?8)",
-                rusqlite::params![
-                    entry.id,
-                    entry.server_id,
-                    entry.account,
-                    item_json,
-                    source_json,
-                    entry.path,
-                    entry.total,
-                    entry.added_ms
-                ],
-            )
-            .map_err(storage)?;
-        inner.requests.insert(id, request);
-        drop(inner);
-        self.start_next()?;
-        self.notify();
-        Ok(entry)
+        self.enqueue(server_id, account, item, source, request, false)?
+            .ok_or_else(|| Error::ItemUnavailable("下载任务已更改".into()))
+    }
+
+    /// A bulk selection never resumes, pauses or replaces an existing job,
+    /// even when it arrived after the preview was confirmed.
+    pub async fn add_new(
+        self: Arc<Self>,
+        server_id: String,
+        account: String,
+        item: MediaItem,
+        source: MediaSource,
+        request: PlaybackRequest,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .enqueue(server_id, account, item, source, request, true)?
+            .is_some())
     }
 
     pub fn pause(&self, id: String) {

@@ -563,7 +563,7 @@ internal sealed partial class ShellWindow
                 try
                 {
                     if (Cancelled()) return null;
-                    var disk = BuildStream(engine, local, new Uri(local.Url), [], started);
+                    var disk = BuildStream(engine, local, new Uri(local.Url), (local.Subtitles ?? []).Select(s => new Uri(s.Url)).ToList(), started);
                     local = null; // The recorder owns any restored account.
                     return disk;
                 }

@@ -503,10 +503,16 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             if (state == DownloadState.DONE) {
                 app.select(EngineTvActivity.Tab.DOWNLOADS)
                 app.focusContent()
-            } else run("下载失败：") {
-                app.downloadDir.mkdirs()
-                stage.toast(browser.toggleDownload(download, app.downloadDir))
-                showButtons()
+            } else {
+                fun start(selection: uniffi.viora_engine.DownloadSelection?) = run("下载失败：") {
+                    app.downloadDir.mkdirs()
+                    stage.toast(browser.toggleDownload(download, app.downloadDir, selection))
+                    showButtons()
+                }
+                if (state != null) start(null)
+                else browser.chooseDownload(download.source, { title, rows, index, pick ->
+                    stage.choose(title, rows.mapIndexed { i, label -> i to label }, index, pick = pick)
+                }) { start(it) }
             }
         })
         if (libraryCopy != null) {

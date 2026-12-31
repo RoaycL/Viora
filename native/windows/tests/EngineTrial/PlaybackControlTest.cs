@@ -2,8 +2,58 @@ using Viora.WinUI.Mpv;
 
 internal static class PlaybackControlTest
 {
+    public static async Task Screenshots(Action<bool, string> check)
+    {
+        var directory = Directory.CreateTempSubdirectory("viora-截图-");
+        var chosen = Path.Combine(directory.FullName, "画面 01.png");
+        try
+        {
+            await File.WriteAllTextAsync(chosen, "existing");
+            async Task<bool> BadFrame(string path)
+            {
+                await File.WriteAllTextAsync(path, "bad data");
+                return true;
+            }
+            var invalid = false;
+            try { await VideoScreenshot.Save(chosen, BadFrame, () => true); }
+            catch (InvalidDataException) { invalid = true; }
+            check(invalid && await File.ReadAllTextAsync(chosen) == "existing" && directory.GetFiles().Length == 1,
+                "encoder success without a PNG cannot overwrite the chosen file or leave temporary data");
+            await VideoScreenshot.Save(chosen, BadFrame, () => false);
+            check(await File.ReadAllTextAsync(chosen) == "existing" && directory.GetFiles().Length == 1,
+                "changing episode while capturing discards the old frame without altering the selected path");
+        }
+        finally { directory.Delete(true); }
+    }
+
     public static void Run(Action<bool, string> check)
     {
+        check(PlaybackReview.Timestamp("１：０２：０３．１２５", 3724) == 3723.125 &&
+            PlaybackReview.Timestamp("62:03.125", 3724) == 3723.125 &&
+            PlaybackReview.Timestamp("3723.125", 3724) == 3723.125 &&
+            new[] { "3724", "1:60", "1:02:60", "01::03", "1.5:01", "00:00.1234", "-1", "NaN", "∞", "1e2" }
+                .All(text => PlaybackReview.Timestamp(text, 3724) is null),
+            "exact seek rejects invalid clock fields, unsupported precision and the end boundary");
+        var review = new PlaybackReview();
+        check(review.Mark(1001, 2000) && !review.Mark(1250, 2000) && !review.Mark(980, 2000) &&
+            review.Wrap(null, true) is null && review.Mark(1999, 2000) && review.Wrap(1998, false) is null &&
+            review.Wrap(1999, false) == 1001 && review.Wrap(null, true) == 1001 && !review.Outside(1001 / 1000d) &&
+            review.Outside(1.999), "A alone cannot wrap; B and EOF return to A without losing a millisecond to rounding");
+        review.Clear();
+        check(!review.Active && review.A is null && review.Wrap(null, true) is null && !review.Outside(2.1),
+            "clearing a loop or changing episode restores completion and unrestricted seeking");
+        var boost = new TemporarySpeed();
+        var speeds = new List<double>();
+        bool SetSpeed(double speed) { speeds.Add(speed); return true; }
+        check(boost.Begin(1.25, SetSpeed) && !boost.Begin(2.5, SetSpeed) && boost.End(SetSpeed) &&
+            boost.End(SetSpeed) && speeds.SequenceEqual([2.5, 1.25]) && !boost.Active &&
+            !boost.Begin(1, _ => false) && !boost.Active,
+            "auto-repeat, focus loss and a late key-up restore the original speed just once");
+        check("JKLMNISACFPDB0123456789".All(key => TemporarySpeed.Conflict(key.ToString()) != null) &&
+            TemporarySpeed.Conflict("H") is null && TemporarySpeed.Conflict("") is null &&
+            TemporarySpeed.Conflict(PlaybackReview.Input("ｋ")) is not null && PlaybackReview.Input("ｈ") == "H" &&
+            TemporarySpeed.Conflict("HH") != null,
+            "a custom boost key cannot steal playback shortcuts, percentages or A/B controls");
         var click = new PauseClick();
         foreach (var gap in new[] {120, 280, 450})
         {

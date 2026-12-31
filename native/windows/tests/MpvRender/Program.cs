@@ -11,6 +11,7 @@ try
     RtxTest.Run();
     await PictureTest.Run(clip);
     WriteClip(clip);
+    await ExposureTest.Run(clip);
     foreach (var mode in new[] { "finish", "copy", "direct" })
         await Check(mode, clip, false);
     await Check("direct", clip, true);
@@ -185,7 +186,11 @@ static async Task Check(string mode, string clip, bool enhanced)
         throw new InvalidOperationException($"Popup blur wrong: mixed rows sharp={sharp} blurred={soft} outside={outside} cleared={cleared}");
     Console.WriteLine($"PASS popup blur requested={mode} mixed rows {sharp} → {soft} → {outside} → {cleared}");
 
-    if (mode == "finish") await SubtitleTrackTest.Run(player, clip);
+    if (mode == "finish")
+    {
+        await ReviewTest.Run(player, clip);
+        await SubtitleTrackTest.Run(player, clip);
+    }
     if (mode == "direct" && enhanced)
     {
         // A retained DXGI reference makes ResizeBuffers fail on both paths.

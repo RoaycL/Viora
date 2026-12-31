@@ -54,7 +54,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
             add(if (audio == 0) PlayItem("音轨 · 0 条", Icon.AUDIOTRACK) { stage.toast("没有可选的音轨") } else sub("音轨 · $audio 条", Icon.AUDIOTRACK, "音轨", items = ::audioItems))
             add(sub("字幕 · ${player?.subtitles?.size ?: 0} 条", Icon.SUBTITLES, "字幕", items = ::subtitleItems))
             if (app.source != null) {
-                add(if (browser.danmakuConfig() != null) sub("弹幕 · ${app.danmakuStatus}", Icon.CHAT_OUTLINED, danmakuTitle, items = ::danmakuItems)
+                add(if (browser.danmakuConfig() != null || app.danmakuTrack != null || app.canLoadSavedComments) sub("弹幕 · ${app.danmakuStatus}", Icon.CHAT_OUTLINED, danmakuTitle, items = ::danmakuItems)
                     else PlayItem("弹幕 · ${app.danmakuStatus}", Icon.CHAT_OUTLINED) { danmaku(null) })
                 add(last("切换资源（所有服务器）", Icon.SWAP_HORIZ, app::sources))
                 if (app.isEpisode) add(last("选集", Icon.VIDEO_LIBRARY_OUTLINED, app::episodes))
@@ -224,7 +224,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
 
     fun danmaku(from: View?) = when {
         app.source == null -> Unit
-        browser.danmakuConfig() == null -> stage.toast("还没有配置弹幕服务器：设置 → 弹幕")
+        browser.danmakuConfig() == null && app.danmakuTrack == null && !app.canLoadSavedComments -> stage.toast("还没有配置弹幕服务器：设置 → 弹幕")
         else -> menus.open(danmakuTitle, from, items = ::danmakuItems)
     }
 
@@ -235,6 +235,7 @@ internal class PlayerMenus(private val app: EnginePlayerActivity) {
             choice(name, icon, among, read, "弹幕$name", Icon.CHAT_OUTLINED) { write(it); app.applyDanmakuStyle(); app.showDanmaku(true) }
         return buildList {
             if (app.danmakuTrack != null) add(PlayItem(if (app.danmakuOn) "隐藏弹幕" else "显示弹幕", if (app.danmakuOn) Icon.SPEAKER_NOTES_OFF_OUTLINED else Icon.SPEAKER_NOTES_OUTLINED) { app.danmakuToggle() })
+            else if (app.canLoadSavedComments) add(PlayItem("显示离线弹幕", Icon.SPEAKER_NOTES_OUTLINED) { app.danmakuToggle() })
             val retry = app.danmakuRetry
             if (retry.isNotEmpty()) add(PlayItem("只重试失败的弹幕源（${retry.size}）", Icon.REFRESH) {
                 if (app.source === o && app.danmakuRetry === retry) {

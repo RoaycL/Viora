@@ -15,7 +15,7 @@ namespace Viora.WinUI.EngineTrial;
 
 internal sealed partial class EngineTrialSession
 {
-    private enum FeedKind { History, Favorites, Resume }
+    private enum FeedKind { History, Favorites, Resume, Calendar }
     private sealed record Snapshot(string Owner, MediaItem[] Items);
     // Only successful replies advance Accepted. An unsuccessful visit to
     // History must not cancel a successful Home refresh already in flight.

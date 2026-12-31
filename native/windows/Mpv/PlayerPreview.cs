@@ -1,6 +1,7 @@
 #if VIORA_ENGINE
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,85 +16,206 @@ using Windows.Storage.Streams;
 
 namespace Viora.WinUI.Mpv;
 
-/// <summary>The frames of one file, ready for the screen; the last few JPEGs stay decoded.</summary>
-internal sealed class PlayerPreview(Previews source) : IDisposable
+/// <summary>UI-thread owner of decoded sheets. Only the latest pointer and key targets can request work.</summary>
+internal sealed class PlayerPreview(IPreviews source) : IDisposable
 {
-    private readonly SemaphoreSlim _reads = new(2, 2);
-    private readonly Dictionary<uint, Task<BitmapImage?>> _sheets = [];
-    private readonly List<uint> _recent = [];
+    // Count in-flight decodes as well as displayed images. This is a pixel cap, not a measurement of GPU bytes.
+    internal const ulong MaxPixels = 24UL * 1024 * 1024;
+#if DEBUG
+    internal ulong Budget { get; set; } = MaxPixels;
+#else
+    private const ulong Budget = MaxPixels;
+#endif
+    private sealed record Sheet(SoftwareBitmapSource Image, uint Width, uint Height);
+    private readonly Dictionary<uint, Sheet> _ready = [];
+    private readonly HashSet<uint> _reading = [];
+    private readonly Dictionary<PreviewThumb, PreviewCell> _wanted = [];
+    private uint? _ahead;
     private bool _gone;
-
-    /// <summary>The picture at a time and the part of it to show; null while it can't be read. On the UI thread.</summary>
-    public async Task<(BitmapImage Sheet, PreviewCell Cell)?> At(double seconds)
+    private long _retryAfter;
+    private static long _total;
+    public static long ActivePixels => Interlocked.Read(ref _total);
+    internal ulong Pixels { get; private set; }
+    private void Account(long delta)
     {
-        if (_gone) return null;
-        var cell = source.Cell((long)(seconds * 1000));
-        _recent.Remove(cell.Sheet);
-        _recent.Add(cell.Sheet);
-        if (!_sheets.TryGetValue(cell.Sheet, out var asked)) _sheets[cell.Sheet] = asked = Decode(cell.Sheet);
-        // One Jellyfin image is a grid of dozens of frames. BIF entries are single frames.
-        while (_recent.Count > (cell.Width == 0 ? 6 : 2))
-        {
-            _sheets.Remove(_recent[0]);
-            _recent.RemoveAt(0);
-        }
-        var sheet = await asked;
-        if (_gone || _sheets.GetValueOrDefault(cell.Sheet) != asked) return null;
-        if (sheet is not { PixelWidth: > 0, PixelHeight: > 0 })
-        {
-            _sheets.Remove(cell.Sheet); // asked again next time
-            return null;
-        }
-        if (cell.Width == 0) return (sheet, cell with { Width = (uint)sheet.PixelWidth, Height = (uint)sheet.PixelHeight });
-        // The last sheet may be shorter than the others.
-        return cell.Height == 0 || (long)cell.X + cell.Width > sheet.PixelWidth || (long)cell.Y + cell.Height > sheet.PixelHeight
-            ? null : (sheet, cell);
+        Pixels = checked((ulong)((long)Pixels + delta));
+        Interlocked.Add(ref _total, delta);
     }
 
-    private async Task<BitmapImage?> Decode(uint sheet)
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    private struct MemoryStatus { public uint Length, Load; }
+
+    private static long _nextSample;
+    private static bool _pressure;
+
+    internal static bool UnderPressure()
     {
-        await _reads.WaitAsync();
+        long now = Environment.TickCount64;
+        if (now < _nextSample) return _pressure;
+        _nextSample = now + 500;
+        // MEMORYSTATUSEX starts with dwLength and dwMemoryLoad. GC load can
+        // remain stale until the next collection even after pressure subsides.
+        var status = new MemoryStatus { Length = 64 };
+        return _pressure = GlobalMemoryStatusEx(ref status) && status.Load >= 95;
+    }
+
+    internal void Show(PreviewThumb view, double seconds)
+    {
+        if (_gone) return;
+        if (Environment.TickCount64 < _retryAfter || UnderPressure()) { Clear(); return; }
+        var cell = source.Cell((long)(seconds * 1000));
+        _wanted.TryGetValue(view, out var last);
+        _wanted[view] = cell;
+        if (last is null || last.Sheet != cell.Sheet)
+        {
+            view.Blank(); // Detach this surface before Trim can close its previous sheet.
+            _ahead = null;
+            if (last is not null)
+            {
+                if (last.Sheet < cell.Sheet && cell.Sheet < source.Cell(long.MaxValue).Sheet) _ahead = cell.Sheet + 1;
+                if (last.Sheet > cell.Sheet && cell.Sheet > 0) _ahead = cell.Sheet - 1;
+            }
+            Trim();
+        }
+        if (_ready.TryGetValue(cell.Sheet, out var sheet)) Display(view, cell, sheet);
+        else view.Blank();
+        Pump();
+    }
+
+    internal void Hide(PreviewThumb view)
+    {
+        if (!_wanted.Remove(view)) return;
+        view.Blank();
+        if (_wanted.Count == 0) _ahead = null;
+        Trim();
+    }
+
+    private bool Visible(uint id)
+    {
+        foreach (var cell in _wanted.Values) if (id == cell.Sheet) return true;
+        return false;
+    }
+
+    private void Trim()
+    {
+        foreach (var (id, sheet) in _ready)
+        {
+            if (id == _ahead || Visible(id)) continue;
+            _ready.Remove(id);
+            Account(-(long)sheet.Width * sheet.Height);
+            sheet.Image.Dispose();
+        }
+    }
+
+    internal void Clear()
+    {
+        foreach (var view in _wanted.Keys) view.Blank();
+        _wanted.Clear();
+        _ahead = null;
+        Trim();
+    }
+
+    // Do not queue a Task per pointer event behind a slow server. When a slot
+    // opens, find the newest missing sheet, skipping all superseded positions.
+    private void Pump()
+    {
+        if (_gone || _reading.Count >= 2) return;
+        foreach (var cell in _wanted.Values)
+        {
+            if (_ready.ContainsKey(cell.Sheet)) continue;
+            if (_reading.Add(cell.Sheet)) _ = Decode(cell.Sheet);
+            return;
+        }
+        if (_ahead is { } id && !_ready.ContainsKey(id) && _reading.Add(id)) _ = Decode(id);
+    }
+
+    private async Task Decode(uint id)
+    {
+        ulong reserved = 0;
+        SoftwareBitmapSource? image = null;
+        SoftwareBitmap? bitmap = null;
+        bool Current() => !_gone && (Visible(id) || id == _ahead);
         try
         {
-            if (_gone || !_recent.Contains(sheet)) return null;
-            var bytes = await source.Sheet(sheet);
-            if (_gone || !_recent.Contains(sheet) || bytes.Length is 0 or > PosterCache.MaxBytes) return null;
+            var bytes = await source.Sheet(id);
+            if (!Current() || bytes.Length is 0 or > PosterCache.MaxBytes) return;
             using var stream = new InMemoryRandomAccessStream();
             await stream.WriteAsync(bytes.AsBuffer());
             stream.Seek(0);
             var decoder = await BitmapDecoder.CreateAsync(stream);
-            // Native cell coordinates cannot be used on a downsampled sheet.
-            if (_gone || !_recent.Contains(sheet) || (ulong)decoder.PixelWidth * decoder.PixelHeight > 24 * 1024 * 1024) return null;
-            stream.Seek(0);
-            var image = new BitmapImage { AutoPlay = false };
-            await image.SetSourceAsync(stream);
-            return image;
+            var (width, height) = (decoder.PixelWidth, decoder.PixelHeight);
+            var cost = (ulong)width * height;
+            if (!Current() || cost is 0 or > MaxPixels || width > 16384 || height > 16384) return;
+            if (UnderPressure()) { Clear(); return; }
+            if (cost + Pixels > Budget && Visible(id)) { _ahead = null; Trim(); }
+            if (cost + Pixels > Budget) return;
+            reserved = cost;
+            Account((long)cost);
+            bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
+            if (!Current()) return;
+            image = new SoftwareBitmapSource();
+            var upload = image.SetBitmapAsync(bitmap);
+            bitmap = null; // The source now owns the pixels, including on device loss.
+            await upload;
+            if (!Current()) return;
+            var sheet = new Sheet(image, width, height);
+            _ready.Add(id, sheet);
+            image = null;
+            reserved = 0;
+            foreach (var (view, cell) in _wanted)
+                if (cell.Sheet == id) Display(view, cell, sheet);
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (OutOfMemoryException)
         {
-            MpvTrace.Write($"preview: {e.GetType().Name}");
-            return null;
+            // Optional thumbnails must not take the player down under native decoder pressure.
+            _retryAfter = Environment.TickCount64 + 30000;
+            Clear();
         }
-        finally { _reads.Release(); }
+        catch (Exception e) { MpvTrace.Write($"preview: {e.GetType().Name}"); }
+        finally
+        {
+            image?.Dispose();
+            bitmap?.Dispose();
+            Account(-(long)reserved);
+            _reading.Remove(id);
+            if (!_ready.ContainsKey(id))
+            {
+                if (id == _ahead) _ahead = null;
+                // A failure must not turn into a hot retry loop. Retry only on a new gesture.
+                foreach (var (view, cell) in _wanted)
+                    if (cell.Sheet == id) { _wanted.Remove(view); view.Blank(); }
+            }
+            Pump();
+        }
+    }
+
+    private static void Display(PreviewThumb view, PreviewCell cell, Sheet sheet)
+    {
+        if (cell.Width == 0) cell = cell with { Width = sheet.Width, Height = sheet.Height };
+        // The last sheet may be shorter than the others.
+        if (cell.Height == 0 || (ulong)cell.X + cell.Width > sheet.Width || (ulong)cell.Y + cell.Height > sheet.Height ||
+            cell.Height > 3UL * cell.Width) { view.Blank(); return; }
+        view.Display(sheet.Image, sheet.Width, sheet.Height, cell);
     }
 
     public void Dispose()
     {
         if (_gone) return;
         _gone = true;
-        _sheets.Clear();
-        _recent.Clear();
-        source.Dispose();
+        Clear();
+        (source as IDisposable)?.Dispose();
     }
 }
 
-/// <summary>One frame in a thin light border. The last one stays until the next is ready, so dragging doesn't flicker.</summary>
+/// <summary>One frame in a thin light border.</summary>
 internal sealed class PreviewThumb : Grid
 {
     private readonly Image _image = new() { Stretch = Stretch.Fill };
     private readonly Canvas _window = new();
     private PlayerPreview? _source;
-    private int _asked;
 
     public PreviewThumb(double width)
     {
@@ -114,27 +236,35 @@ internal sealed class PreviewThumb : Grid
         get => _source;
         set
         {
+            Hide();
             _source = value;
-            _asked++;
-            _image.Source = null;
-            Visibility = value is null ? Visibility.Collapsed : Visibility.Visible;
         }
     }
 
-    public async void Show(double seconds)
+    public void Hide()
     {
-        if (_source is not { } source) return;
-        var turn = ++_asked;
-        var found = await source.At(seconds);
-        if (turn != _asked || found is not { } frame) return;
-        var (sheet, cell) = frame;
+        _source?.Hide(this);
+        Blank();
+    }
+
+    internal void Blank()
+    {
+        _image.Source = null;
+        Visibility = Visibility.Collapsed;
+    }
+
+    public void Show(double seconds) => _source?.Show(this, seconds);
+
+    internal void Display(SoftwareBitmapSource sheet, uint width, uint height, PreviewCell cell)
+    {
+        Visibility = Visibility.Visible;
         var inner = Width - 4;
         var k = inner / cell.Width;
         var tall = cell.Height * k;
         Height = tall + 4;
         _window.Clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, 0, inner, tall) };
-        _image.Width = sheet.PixelWidth * k;
-        _image.Height = sheet.PixelHeight * k;
+        _image.Width = width * k;
+        _image.Height = height * k;
         Canvas.SetLeft(_image, -(double)cell.X * k);
         Canvas.SetTop(_image, -(double)cell.Y * k);
         if (!ReferenceEquals(_image.Source, sheet)) _image.Source = sheet;

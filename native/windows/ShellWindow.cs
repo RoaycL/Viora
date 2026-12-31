@@ -848,6 +848,7 @@ internal sealed partial class ShellWindow : Window
 #if VIORA_ENGINE
         if (_mpvPage is { } player)
         {
+            if (player.Editing) return;
             if (args.Key == VirtualKey.Left && args.KeyStatus.IsMenuKeyDown && !ModifierDown(VirtualKey.Control) && !ModifierDown(VirtualKey.Shift))
             {
                 args.Handled = true;

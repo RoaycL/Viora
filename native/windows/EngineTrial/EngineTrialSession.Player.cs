@@ -45,7 +45,7 @@ internal sealed record PlayerSource(string ServerId, string ServerName, ServerKi
     }
 }
 
-internal enum DownloadAction { Started, Paused, Resumed, OpenDownloads }
+internal enum DownloadAction { Started, Paused, Resumed, OpenDownloads, VideoOnly }
 
 /// <summary>字幕样式, as the stable app saves it.</summary>
 internal sealed record SubtitleLook(uint Color, string Edge, double Outline)
@@ -106,6 +106,14 @@ internal sealed class PlayerPreferences(EngineSettings settings)
     /// <summary>100 = the usual place at the bottom; lower numbers are higher up (1 = 1% of the picture).</summary>
     public int SubtitlePosition { get => (int)Number(SettingsSection.Playback, "subtitlePosition", 100, 0, 150); set => Put(SettingsSection.Playback, "subtitlePosition", value); }
     public double HdrSubtitleBrightness { get => Number(SettingsSection.Playback, "hdrSubtitleBrightness", 1, 0.2, 1); set => Put(SettingsSection.Playback, "hdrSubtitleBrightness", value); }
+    public double HdrGraphicBrightness { get => Number(SettingsSection.Playback, "hdrGraphicBrightness", 1, 0.2, 1); set => Put(SettingsSection.Playback, "hdrGraphicBrightness", value); }
+    public double HdrTranslationBrightness { get => Number(SettingsSection.Playback, "hdrTranslationBrightness", 1, 0.2, 1); set => Put(SettingsSection.Playback, "hdrTranslationBrightness", value); }
+    public void ResetSubtitleBrightness() => settings.Edit(SettingsSection.Playback, o =>
+    {
+        o.Remove("hdrSubtitleBrightness");
+        o.Remove("hdrGraphicBrightness");
+        o.Remove("hdrTranslationBrightness");
+    });
     public bool HardwareDecoding { get => Flag(SettingsSection.Playback, "mpvHardwareDecoding", true); set => Put(SettingsSection.Playback, "mpvHardwareDecoding", value); }
     /// <summary>音画同步 in ms (positive = sound later).</summary>
     public int AudioDelayMs { get => (int)Number(SettingsSection.Playback, "audioDelayMs", 0, -3000, 3000); set => Put(SettingsSection.Playback, "audioDelayMs", value); }
@@ -378,11 +386,16 @@ internal sealed partial class EngineTrialSession
     public async Task<PlaybackRequest?> Logo(string server, MediaItem item, uint width) => await CardAccount(server) is { } account ? await account.LogoRequest(item, width) : null;
 
     /// <summary>This version's download on its own server's account, if there is one.</summary>
-    public DownloadEntry? DownloadOf(PlayerSource o, string dir) => Downloads(dir).Find(o.ServerId, o.Item.Id, ScopeOf(o.ServerId), o.Source.Id);
+    public DownloadEntry? DownloadOf(PlayerSource o, string dir)
+    {
+        var known = Downloads(dir).Find(o.ServerId, o.Item.Id, ScopeOf(o.ServerId), o.Source.Id);
+        return known?.Source.Id == o.Source.Id ? known : null;
+    }
 
     /// <summary>Resolve a completed copy locally, even when its server is offline.</summary>
-    public async Task<DownloadAction> ToggleDownload(PlayerSource o, string dir)
+    public async Task<DownloadAction> ToggleDownload(PlayerSource o, string dir, DownloadSelection? selection = null)
     {
+        if (!SourceAllowed(o, o.ServerId)) throw new FormException("下载账号已切换，请重新选择版本");
         switch (DownloadOf(o, dir))
         {
             case { State: DownloadState.Downloading or DownloadState.Queued } running:
@@ -398,8 +411,20 @@ internal sealed partial class EngineTrialSession
         var info = await account.PlaybackInfo(o.Item.Id, true);
         var source = SelectSource(info, o.Source.Id);
         var request = ForPlayback(o.ServerId, await account.StreamRequest(source, info.PlaySessionId));
-        if (!ReferenceEquals(account, AccountOf(o.ServerId))) throw new FormException("下载账号已切换，请重新选择版本");
-        await Downloads(dir).Add(o.ServerId, ScopeOf(o.ServerId), o.Item, source, request);
+        var parental = Settings.Parental();
+        if (!ReferenceEquals(account, AccountOf(o.ServerId)) || !SourceAllowed(o, o.ServerId) ||
+            parental.Enabled && !VioraEngineMethods.ParentalAllowsItem(parental, o.Item, null))
+            throw new FormException("下载账号或可见范围已变更，请重新选择版本");
+        var entry = await Downloads(dir).Add(o.ServerId, ScopeOf(o.ServerId), o.Item, source, request);
+        if (selection is not null)
+        {
+            try { await SaveAttachments(entry, dir, selection, o.Source, source); }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                AppLog.Fault("Download.Attachments", error);
+                return DownloadAction.VideoOnly;
+            }
+        }
         return DownloadAction.Started;
     }
 

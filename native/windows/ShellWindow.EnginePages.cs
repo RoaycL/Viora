@@ -868,8 +868,10 @@ internal sealed partial class ShellWindow
 
         public override void Start()
         {
-            (var head, _note) = Header(title, "同步中…", 20, 28);
-            Column.Children.Add(head);
+            var calendar = SmallChip("追更日历", false, () => shell.Go(new CalendarPage(shell), deeper: true), PlayerIcons.History);
+            (var head, _note) = Header(title, "同步中…", 20, 28, calendar);
+            Set(Section("calendar"), Placed("calendar", head, [("open", calendar)]));
+            FirstLine = "wall";
             Filters();
             _body = Section("wall");
             _body.Children.Add(Waiting(shape, 3));

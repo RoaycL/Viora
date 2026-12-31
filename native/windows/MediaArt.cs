@@ -57,6 +57,7 @@ internal sealed record MediaArt(string Path, int Width)
         activeCards = Volatile.Read(ref CardPicture.Active),
         decodedCards = Volatile.Read(ref CardPicture.Decoded),
         cardBytes = Interlocked.Read(ref CardPicture.Bytes),
+        previewPixels = Mpv.PlayerPreview.ActivePixels,
         backdropBytes = BackdropBytes,
         homeLogoBytes = HomeLogoBytes,
         decodedBytesTotal = DecodedBytesTotal,

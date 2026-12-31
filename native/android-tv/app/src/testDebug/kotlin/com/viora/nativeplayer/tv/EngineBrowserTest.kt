@@ -104,6 +104,8 @@ class EngineBrowserTest {
                 path == "/Users/u1/FavoriteItems/m1" || path == "/Users/u1/PlayedItems/m1" -> 200 to "{}"
                 path == "/System/Info/Public" -> 200 to """{"ServerName":"loopback","Version":"10.9.0","Id":"srv"}"""
                 path == "/search/multi" -> 200 to """{"results":[]}"""
+                path.startsWith("/Videos/m1/src1/Subtitles/2/") && exchange.requestURI.query.orEmpty().contains("api_key=tok-123") ->
+                    200 to "1\n00:00:00,000 --> 00:00:02,000\n中文"
                 !auth.contains("tok-123") -> 401 to "{}"
                 path == "/Users/u1/Views" ->
                     200 to """{"Items":[{"Id":"lib1","Name":"电影","CollectionType":"movies"}],"TotalRecordCount":1}"""
@@ -472,7 +474,11 @@ class EngineBrowserTest {
             val next = Any()
             browser.setDownloadPlayer(old, true) { target }
             browser.awaitReplay()
-            browser.toggleDownload(version, target)
+            val missing = version.source.streams.single { it.index == 2 }.copy(index = 99)
+            val reordered = version.copy(source = version.source.copy(streams = version.source.streams.reversed() + missing))
+            val savedIndex = reordered.source.streams.indexOfFirst { it.index == 2 }.toUInt()
+            browser.settings.danmaku = EngineSettings.Danmaku(false, emptyList(), false)
+            browser.toggleDownload(reordered, target, uniffi.viora_engine.DownloadSelection(reordered.source.streams.lastIndex.toUInt(), savedIndex, true))
             assertTrue(browser.downloads(target).waitingForPlayback())
             browser.setDownloadPlayer(next, true) { target }
             browser.setDownloadPlayer(old, false) { target }
@@ -483,7 +489,9 @@ class EngineBrowserTest {
             assertFalse(browser.downloads(target).waitingForPlayback())
             var entry = browser.downloads(target).entries().single()
             val deadline = System.currentTimeMillis() + 10_000
-            while (entry.state != uniffi.viora_engine.DownloadState.DONE && System.currentTimeMillis() < deadline) {
+            while ((entry.state != uniffi.viora_engine.DownloadState.DONE ||
+                    entry.attachments.any { it.state == uniffi.viora_engine.AttachmentState.PENDING }) &&
+                System.currentTimeMillis() < deadline) {
                 kotlinx.coroutines.delay(50)
                 entry = browser.downloads(target).entries().single()
             }
@@ -498,9 +506,34 @@ class EngineBrowserTest {
             assertTrue(runCatching { browser.removeDownload(entry.copy(addedMs = entry.addedMs - 1), target) }.exceptionOrNull() is FormException)
             assertEquals("VIDEO-BYTES-0123456789", File(entry.path).readText())
             assertEquals(entry.id, browser.downloadOf(version, target)?.id)
+            val failed = entry.attachments.single { it.role == uniffi.viora_engine.AttachmentRole.PRIMARY }
+            assertTrue(entry.canRetryAttachments)
+            browser.settings.danmaku = EngineSettings.Danmaku(false, listOf("$address/dtok/"), false)
+            val unavailable = server.createContext("/Items/m1/PlaybackInfo") { exchange ->
+                exchange.sendResponseHeaders(400, -1)
+                exchange.close()
+            }
+            try { browser.saveAttachments(entry, target, null) } finally { server.removeContext(unavailable) }
+            entry = kotlinx.coroutines.withTimeout(10_000) {
+                var updated = browser.downloads(target).entries().single()
+                while (updated.attachments.any { it.state == uniffi.viora_engine.AttachmentState.PENDING }) {
+                    kotlinx.coroutines.delay(50)
+                    updated = browser.downloads(target).entries().single()
+                }
+                updated
+            }
+            assertTrue(entry.attachments.contains(failed))
+            browser.settings.danmaku = EngineSettings.Danmaku(false, emptyList(), false)
             seen.clear()
             val offline = browser.playback(version)
             assertEquals(entry.id, offline.downloadId)
+            assertNull(browser.danmaku(offline))
+            assertEquals("开场", browser.danmaku(offline, manual = true)!!.first.track!!.comments.single().text)
+            assertTrue(seen.none { it.contains("/dtok/") })
+            val second = offline.subtitles.single()
+            assertFalse(second.isDefault)
+            val sidecar = File(java.net.URI(second.url))
+            assertTrue(sidecar.readText().contains("中文"))
             assertTrue(seen.none { it.contains("PlaybackInfo") })
             assertEquals(0L, browser.playback(version, 0).startMs)
             browser.settings.enableParental(12, "1234", blockUnrated = true)
@@ -546,6 +579,7 @@ class EngineBrowserTest {
             assertEquals(entry.id, browser.currentDownload(entry.id, target).id)
             browser.removeDownload(entry, target)
             assertFalse(File(entry.path).exists())
+            assertFalse(sidecar.exists())
         }
     }
 

@@ -611,7 +611,7 @@ internal sealed unsafe class MpvRenderer : IDisposable
 #if VIORA_MPV_TEST
         if (TestPixel is { } check && ReadBack(null, _applied.Width, _applied.Height) is { } sampled)
             check(sampled.Item1);
-        if (TestColumn is { } column && _back!.Description.Format == Format.B8G8R8A8_UNorm)
+        if (TestColumn is { } column)
             column(ReadColumn(_applied.Width, _applied.Height));
 #endif
         var submitted = Stopwatch.GetTimestamp();

@@ -219,9 +219,9 @@ internal sealed class PlayerControlPanel : IPlayerMenuPanel
     public void Divider() =>
         _rows.Children.Add(new Rectangle { Height = 1, Fill = PlayerUi.Brush(0x14FFFFFF), Margin = new Thickness(6, 8, 6, 8) });
 
-    private Grid Setting(string label, UIElement control)
+    private Grid Setting(string label, UIElement control, uint labelColor = 0xB3FFFFFF)
     {
-        var name = PlayerUi.Text(16, color: 0xB3FFFFFF);
+        var name = PlayerUi.Text(16, color: labelColor);
         name.Text = label;
         var line = new Grid { ColumnSpacing = 12, MinHeight = 50, Padding = new Thickness(6, 4, 6, 4) };
         line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
@@ -235,7 +235,7 @@ internal sealed class PlayerControlPanel : IPlayerMenuPanel
     /// <summary>A few values side by side; the one in use is filled white.</summary>
     public sealed record Segment(string Text, bool On, Action Pick);
 
-    public void Segments(string label, IReadOnlyList<Segment> options)
+    public void Segments(string label, IReadOnlyList<Segment> options, uint labelColor = 0xB3FFFFFF)
     {
         var bar = new Grid
         {
@@ -260,7 +260,7 @@ internal sealed class PlayerControlPanel : IPlayerMenuPanel
             Grid.SetColumn(cell, i);
             bar.Children.Add(cell);
         }
-        Add(Setting(label, bar), new Thickness(0), move: way =>
+        Add(Setting(label, bar, labelColor), new Thickness(0), move: way =>
         {
             var next = Math.Clamp((now < 0 ? 0 : now) + way, 0, options.Count - 1);
             if (next != now) options[next].Pick();

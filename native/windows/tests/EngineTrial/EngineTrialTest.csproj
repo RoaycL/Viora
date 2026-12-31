@@ -12,6 +12,7 @@
     <NoWarn>$(NoWarn);CS8981;CS0618</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../Mpv/SubtitleExposure.cs" Link="SubtitleExposure.cs" />
     <Compile Include="$(BindingsDir)/*.cs" />
     <Compile Include="../../HomeTrailerStream.cs" />
     <Compile Include="../../HttpsMediaCursor.cs" />
@@ -19,8 +20,10 @@
     <Compile Include="../../EngineTrial/AppLog.cs" />
     <Compile Include="../../EngineTrial/DetailMarks.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Home.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Calendar.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Feeds.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Player.cs" />
+    <Compile Include="../../EngineTrial/EngineTrialSession.Downloads.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Playback.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Servers.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Reachability.cs" />
@@ -36,6 +39,7 @@
     <Compile Include="../../EngineTrial/DanmakuLayout.cs" />
     <Compile Include="../../Mpv/SubtitleSession.cs" />
     <Compile Include="../../Mpv/PlaybackSeek.cs" />
+    <Compile Include="../../Mpv/PlaybackReview.cs" />
     <Compile Include="../../Mpv/PlayerWindowRules.cs" />
     <Compile Include="../../Mpv/AudioSelection.cs" />
     <Compile Include="../../Mpv/PlayerBuffer.cs" />

@@ -98,6 +98,27 @@ async fn only_stop_completes_at_ninety_percent_and_queues_the_full_duration() {
 }
 
 #[tokio::test]
+async fn leaving_an_ab_loop_at_the_credits_never_synthesizes_completion() {
+    let store = Store::in_memory().unwrap();
+    let a = account("http://127.0.0.1:1".into()).await;
+    let run = open(&store, &a);
+    run.record(Progress, 95_000, false, false).unwrap();
+    run.record_loop_stop(97_000, Some(100_000)).unwrap();
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 97_000);
+    assert_eq!(
+        store.resume_position(scope(), "film".into(), None).unwrap(),
+        97_000
+    );
+    let next = open(&store, &a);
+    next.record_stop(97_000, false, Some(100_000)).unwrap();
+    assert_eq!(store.pending_reports().unwrap()[0].position_ms, 100_000);
+    assert_eq!(
+        store.resume_position(scope(), "film".into(), None).unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn online_completion_marks_downloads_only_for_the_same_account_and_item() {
     let dir = std::env::temp_dir().join(format!("viora-plays-{}", random_hex(2)));
     std::fs::create_dir(&dir).unwrap();

@@ -41,7 +41,7 @@ internal sealed partial class MpvPlayerPage
         }
         var current = _stream;
         var request = _subtitleRequest;
-        CancelSingleClick();
+        CancelGestures();
         _dialog = true;
         try
         {
@@ -85,7 +85,7 @@ internal sealed partial class MpvPlayerPage
             _subtitleRequest++;
             _translator = translator;
             TranslationText = "";
-            PlaceSubtitles();
+            StyleSubtitles();
             Toast($"已开启本机翻译 · {target}");
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -130,7 +130,7 @@ internal sealed partial class MpvPlayerPage
         _translator = null;
         TranslationText = null;
         _mpv?.WatchPrimaryText(false);
-        if (!_closed) PlaceSubtitles();
+        if (!_closed && _loaded) StyleSubtitles();
     }
 }
 #endif

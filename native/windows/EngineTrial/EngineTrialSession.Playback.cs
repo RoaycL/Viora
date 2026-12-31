@@ -160,6 +160,7 @@ internal sealed partial class EngineTrialSession
         private readonly string _id = Guid.NewGuid().ToString("N");
         private int _references = 1;
         public PlaybackStartup? Startup { get; set; }
+        public bool Looping { get; set; }
         public long? LastPosition { get; private set; }
         public bool Closed { get; private set; }
 
@@ -185,7 +186,8 @@ internal sealed partial class EngineTrialSession
             try
             {
                 if (!playback.Offline) engine.Owner(playback);
-                flush = kind == ReportKind.Stopped ? run.RecordStop(ms, ended, durationMs) : run.Record(kind, ms, paused, ended);
+                flush = kind != ReportKind.Stopped ? run.Record(kind, ms, paused, ended)
+                    : Looping ? run.RecordLoopStop(ms, durationMs) : run.RecordStop(ms, ended, durationMs);
                 LastPosition = ms;
                 if (kind == ReportKind.Start && !playback.Offline && playback.Session is { RememberChoice: true })
                 {

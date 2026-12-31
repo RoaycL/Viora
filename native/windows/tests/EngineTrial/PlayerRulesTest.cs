@@ -1,5 +1,6 @@
 using uniffi.viora_engine;
 using Viora.WinUI.EngineTrial;
+using Viora.WinUI.Mpv;
 
 /// <summary>The player's rules and saved settings, without a window or a server.</summary>
 internal static class PlayerRulesTest
@@ -202,6 +203,33 @@ internal static class PlayerRulesTest
         check(again.Volume == 1.2 && again.AudioDelayMs == -250 && again.DanmakuFont == 40, "player settings are saved");
         check(again.SubtitleLook.Label == "黄 · 阴影 · 粗", "subtitle look is saved");
 
+        p.HdrSubtitleBrightness = .85;
+        p.HdrGraphicBrightness = .7;
+        p.HdrTranslationBrightness = .55;
+        SubtitleExposure Output(bool requested, bool active, bool presented, bool rejected) =>
+            SubtitleExposure.ForOutput(requested, active, presented, rejected, again.HdrSubtitleBrightness,
+                again.HdrGraphicBrightness, again.HdrTranslationBrightness);
+        var pq = Output(true, true, true, false);
+        var sdr = new SubtitleExposure(false, 1, 1, 1);
+        check(pq == new SubtitleExposure(true, .85, .7, .55) &&
+            SubtitleExposure.Tint(0xFFFFE15A, pq.Text) == 0xFFD9BF4C &&
+            SubtitleExposure.Tint(0xFFFFFFFF, pq.Translation) == 0xFF8C8C8C,
+            "text, graphics and translated overlays have distinct HDR brightness");
+        check(Output(false, true, true, false) == sdr && Output(true, false, true, false) == sdr &&
+            Output(true, true, false, false) == sdr && Output(true, true, true, true) == sdr &&
+            Output(true, true, true, false) == pq, "pending, rejected and moved outputs never inherit stale PQ subtitle values");
+        var options = new Dictionary<string, string>();
+        using var shader = new SubtitleShader();
+        check(!shader.SetGraphic((name, value) =>
+        {
+            if (value == "video") return false;
+            options[name] = value;
+            return true;
+        }, .55, "pq") && options["glsl-shaders"] == "" && options["blend-subtitles"] == "no",
+            "failed graphic blend must also remove its shader");
+        again.ResetSubtitleBrightness();
+        check(Output(true, true, true, false) == new SubtitleExposure(true, 1, 1, 1) && again.SubtitleLook == p.SubtitleLook,
+            "resetting HDR leaves the subtitle style intact");
         var episode = Item("e1", ItemKind.Episode, season: 1, episode: 1);
         session.SaveMark("A", episode, new ManualMark(null, 90_000, null));
         check(session.Mark("A", Item("e2", ItemKind.Episode, season: 1, episode: 2)).IntroEndMs == 90_000, "a mark serves the whole season");

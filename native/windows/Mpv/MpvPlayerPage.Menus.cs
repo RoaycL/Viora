@@ -21,7 +21,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenMenu(string title, Func<IReadOnlyList<PlayerMenuItem>> items, Rect at, bool keyboard = false)
     {
         if (_closed || _mini || !IsLoaded) return;
-        CancelSingleClick();
+        CancelGestures();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menuKeyboard = keyboard;
@@ -51,7 +51,7 @@ internal sealed partial class MpvPlayerPage
         };
         if (_context is { } context)
         {
-            items.Add(_engine.DanmakuReady
+            items.Add(_engine.DanmakuReady || _danmakuTrack is not null || CanLoadSavedComments
                 ? new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu(_menuKeyboard)) { Value = DanmakuStatus, ClosesAll = true, Opens = true }
                 : new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu()) { Value = DanmakuStatus });
             items.Add(new("切换资源（所有服务器）", PlayerIcons.SwapHoriz, OpenSources) { ClosesAll = true, Opens = true });
@@ -69,6 +69,8 @@ internal sealed partial class MpvPlayerPage
             if (IsEpisode) items.Add(new("选集", PlayerIcons.VideoLibraryOutlined, OpenEpisodes) { ClosesAll = true, Opens = true });
         }
         items.Add(Sub("倍速", PlayerIcons.Speed, $"{PlayerRules.Rate(_rate)}x", "倍速", RateItems));
+        items.Add(PlayerMenuItem.Sub("定位与复看", PlayerIcons.Replay, "定位与复看", ReviewItems));
+        items.Add(new("快捷键", PlayerIcons.Keyboard, () => _ = ShowReviewDialog(shortcuts: true)) { Value = "?", ClosesAll = true });
         if (Chapters() is { Count: >= 2 } chapters)
             items.Add(Sub("章节", PlayerIcons.BookmarksOutlined, $"{chapters.Count} 个", "章节", ChapterItems));
         items.Add(Sub("睡眠定时", PlayerIcons.BedtimeOutlined, PlayerSleep.Label, "睡眠定时", SleepItems));
@@ -234,7 +236,7 @@ internal sealed partial class MpvPlayerPage
     {
         if (_mpv?.Tracks().Any(t => t.Type == "audio") != true) { Toast("没有可选的音轨"); return; }
         if (_closed || _mini || !IsLoaded) return;
-        CancelSingleClick();
+        CancelGestures();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menu.OpenPanel(new PlayerControlPanel(AudioPanel), RectOf(_audioButton.View), keyboard, width: 480);
@@ -333,7 +335,7 @@ internal sealed partial class MpvPlayerPage
     private void OpenSubtitleMenu(bool keyboard = false)
     {
         if (_closed || _mini || !IsLoaded) return;
-        CancelSingleClick();
+        CancelGestures();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menu.OpenPanel(new PlayerControlPanel(SubtitlePanel), RectOf(_subtitleButton.View), keyboard, width: 500);
@@ -388,12 +390,6 @@ internal sealed partial class MpvPlayerPage
         if (look.Edge != "box")
             p.Segments(look.Edge == "shadow" ? "阴影" : "粗细",
                 SubtitleLook.Outlines.Select(o => new PlayerControlPanel.Segment(o.Item2, o.Item1 == look.Outline, () => Use(look with { Outline = o.Item1 }))).ToArray());
-        p.Segments("HDR 亮度", Values(PlayerPreferences.HdrBrightness, _prefs.HdrSubtitleBrightness, v =>
-        {
-            _prefs.HdrSubtitleBrightness = v;
-            StyleSubtitles();
-            if (!(_context is { } c && PlayerRules.Range(c.Source) != "SDR")) Toast("HDR 字幕亮度只在播放 HDR / 杜比视界片源时生效");
-        }, label => label.Replace("（原样）", "")));
         p.Slider("位置", 0, 60, 1, Math.Clamp(100 - _prefs.SubtitlePosition, 0, 60), v => v == 0 ? "默认" : $"上移 {Math.Round(v)}%",
             v => { _subtitlePosition = 100 - (int)Math.Round(v); PlaceSubtitles(); },
             v =>
@@ -406,6 +402,15 @@ internal sealed partial class MpvPlayerPage
         if (TranslationText is null)
             p.Stepper("副字幕延迟", PlayerRules.Shift(_secondDelay, "推后", "提前"),
                 way => Then(() => SetSubtitleDelay(_secondDelay + way * 0.1, true)), () => Then(() => SetSubtitleDelay(0, true)));
+        p.Divider();
+        p.Header("HDR 字幕亮度", _graphicRejected ? "图形字幕调节不可用 · 保留原样" : OutputIsHdr ? "HDR10 输出 · 左侧文字预览亮度" : "SDR 输出 · 仅预览，切至 HDR10 后生效",
+            "重置", null, _ => Then(() => { _prefs.ResetSubtitleBrightness(); StyleSubtitles(); }));
+        void Light(string title, double gain, Action<double> save, uint color) =>
+            p.Segments(title, Values(PlayerPreferences.HdrBrightness, gain,
+                v => { save(v); StyleSubtitles(); }, label => label.Replace("（原样）", "")), SubtitleExposure.Tint(color, gain));
+        Light("文字字幕", _prefs.HdrSubtitleBrightness, v => _prefs.HdrSubtitleBrightness = v, look.Color);
+        Light("图形字幕", _prefs.HdrGraphicBrightness, v => _prefs.HdrGraphicBrightness = v, 0xFFFFFFFF);
+        Light("翻译副字幕", _prefs.HdrTranslationBrightness, v => _prefs.HdrTranslationBrightness = v, look.Color);
     }
 
     private static string TrackName(MpvTrack t) =>
@@ -460,7 +465,7 @@ internal sealed partial class MpvPlayerPage
         StopTranslation();
         _journal.Record(PlayStep.Subtitle, next.Main is null && next.Second is null ? PlayResult.Off : PlayResult.Confirmed);
         _subtitles.Remember(tracks.FirstOrDefault(t => t.Id == next.Main), tracks.FirstOrDefault(t => t.Id == next.Second));
-        PlaceSubtitles();
+        StyleSubtitles();
         return true;
     }
 
@@ -545,7 +550,7 @@ internal sealed partial class MpvPlayerPage
     {
         if (_dialog || _closed || !_loaded || _switching || !IsLoaded) return;
         int request = ++_subtitleRequest;
-        CancelSingleClick();
+        CancelGestures();
         _dialog = true;
         try
         {
@@ -602,16 +607,20 @@ internal sealed partial class MpvPlayerPage
 
     // ---- 弹幕 ----
 
+    private bool CanLoadSavedComments => _danmakuTrack is null && _context is { } context &&
+        EngineTrialSession.HasComments(context.Playback);
+
     private string DanmakuStatus => _comments.Loading ? _comments.Status!
         : _danmakuTrack is { } track ? $"{(DanmakuOn ? "开" : "关")} · {track.Comments.Length} 条"
+        : CanLoadSavedComments ? "离线弹幕 · 关"
         : !_engine.DanmakuReady ? "未配置服务器" : _comments.Status ?? "未加载";
 
     private void OpenDanmakuMenu(bool keyboard = false)
     {
         if (_context is null) return;
-        if (!_engine.DanmakuReady) { Toast("还没有配置弹幕服务器：设置 → 弹幕"); return; }
+        if (!_engine.DanmakuReady && _danmakuTrack is null && !CanLoadSavedComments) { Toast("还没有配置弹幕服务器：设置 → 弹幕"); return; }
         if (_closed || _mini || !IsLoaded) return;
-        CancelSingleClick();
+        CancelGestures();
         if (_panel is PlayerSourcesPanel) ClosePanel();
         ShowOsd();
         _menu.OpenPanel(new PlayerControlPanel(DanmakuPanel), RectOf(_danmakuButton.View), keyboard, width: 500);
@@ -632,6 +641,8 @@ internal sealed partial class MpvPlayerPage
                 _ = LoadDanmaku(context, target, () => _engine.MatchDanmaku(target, retry: retry), announce: true);
             }, opens: false);
         if (_danmakuTrack is not null) p.Toggle("显示弹幕", null, DanmakuOn, () => { ToggleDanmaku(); p.Refresh(); });
+        else if (CanLoadSavedComments && !_comments.Loading)
+            p.Command(PlayerIcons.Refresh, "显示离线弹幕", _ => { _menu.CloseAll(); ToggleDanmaku(); }, opens: false);
         var avoid = Setting(AvoidPeople, "AI 弹幕防遮挡", "本机识别画面中的人物，不上传画面");
         p.Toggle(avoid.Label, avoid.Detail, avoid.Ticked == true, () => { avoid.Run?.Invoke(); p.Refresh(); });
         p.Divider();
@@ -655,6 +666,7 @@ internal sealed partial class MpvPlayerPage
         }
         p.Stepper("时间偏移", PlayerRules.Shift(_danmaku.ShiftMs / 1000.0, "延后", "提前"), way => Shift(_danmaku.ShiftMs / 1000.0 + way * spec.Fine), () => Shift(0));
         p.Divider();
+        if (!_engine.DanmakuReady) return;
         p.Command(PlayerIcons.Search, $"搜索「{target.Title}」并选择", at => { _menu.CloseAll(); _ = SearchDanmaku(context, target, target.Title); });
         p.Command(PlayerIcons.Keyboard, "按关键词搜索…", at => { _menu.CloseAll(); _ = AskDanmakuKeyword(context, target); });
         p.Command(PlayerIcons.Refresh, "重新自动匹配", at => { _menu.CloseAll(); _ = LoadDanmaku(context, target, () => _engine.MatchDanmaku(target, ignoreChoice: true), announce: true); }, opens: false);
@@ -669,7 +681,7 @@ internal sealed partial class MpvPlayerPage
             Title = "搜索弹幕", Content = box, PrimaryButtonText = "搜索", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary,
             XamlRoot = XamlRoot, RequestedTheme = ElementTheme.Dark,
         });
-        CancelSingleClick();
+        CancelGestures();
         _dialog = true;
         ShowPointer(true);
         try
@@ -813,7 +825,7 @@ internal sealed partial class MpvPlayerPage
 
     private void OpenPanel(PlayerPanel panel)
     {
-        CancelSingleClick();
+        CancelGestures();
         ClosePanel();
         _panel = panel;
         if (panel is PlayerSourcesPanel)

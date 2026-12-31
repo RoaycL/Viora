@@ -255,13 +255,19 @@ internal sealed partial class ShellWindow
                 DownloadState.Paused => $"已暂停 · {PlayerRules.FileSize(e.Received)} / {size}",
                 _ => $"下载失败：{e.Error ?? "未知错误"}",
             };
-            block.Status.Text = $"{PlayerRules.Resolution(e.Source)} · {status}";
+            var attachments = string.Join(" · ", e.Attachments.Select(a =>
+            {
+                var title = a.Role switch { AttachmentRole.Primary => "主字幕", AttachmentRole.Secondary => "副字幕", _ => "弹幕" };
+                return title + (a.State switch { AttachmentState.Ready => "已保存", AttachmentState.Pending => "保存中", _ => "：" + (a.Error ?? "失败") });
+            }));
+            block.Status.Text = $"{PlayerRules.Resolution(e.Source)} · {status}" + (attachments.Length > 0 ? $" · {attachments}" : "");
             block.Status.Foreground = Brush(e.State == DownloadState.Failed ? Bad : PlayerUi.TextTertiary);
             block.Track.Visibility = e.State != DownloadState.Done && part is not null ? Visibility.Visible : Visibility.Collapsed;
             block.Bar.Width = 640 * (part ?? 0);
 
             var goes = e.PositionMs > 0 && !e.Played;
-            var drawn = $"{e.AddedMs} {e.State} {goes}";
+            var retry = e.Attachments.Any(a => a.State == AttachmentState.Failed) && !e.Attachments.Any(a => a.State == AttachmentState.Pending);
+            var drawn = $"{e.AddedMs} {e.State} {goes} {retry}";
             if (block.Drawn == drawn) return;
             block.Drawn = drawn;
             var id = e.Id;
@@ -290,7 +296,20 @@ internal sealed partial class ShellWindow
                 _ => Pill("重试", PlayerIcons.Refresh, () => Now(x => _ = Resume(x))),
             };
             var delete = Round(e.State == DownloadState.Done ? "删除下载的文件" : "取消下载", PlayerIcons.DeleteOutline, () => Now(x => _ = Remove(x)));
-            Put(Buttons(id, [("main", main), ("delete", delete)]), block.Buttons);
+            var buttons = new List<(string, Control)> { ("main", main) };
+            if (retry) buttons.Add(("attachments", Pill("补下失败附件", PlayerIcons.Refresh, () => Now(row => _ = RetryAttachments(row)))));
+            buttons.Add(("delete", delete));
+            Put(Buttons(id, buttons), block.Buttons);
+        }
+
+        private async Task RetryAttachments(DownloadEntry entry)
+        {
+            try { await shell.Engine.SaveAttachments(entry, Dir); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                if (shell.Showing(this)) shell.SayOnHome("附件补下失败：" + EngineTrialSession.Describe(e));
+            }
+            Draw();
         }
 
         private async Task Pause(DownloadEntry entry)

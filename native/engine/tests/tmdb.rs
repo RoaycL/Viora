@@ -63,6 +63,73 @@ async fn v3_key_goes_in_the_query_and_replies_are_cached() {
 }
 
 #[tokio::test]
+async fn calendar_reads_only_the_requested_shows_cached_seasons() {
+    let (base, seen) =
+        serve(Box::new(|s| {
+            let season = if path(&s.target).ends_with("/2") {
+                2
+            } else {
+                1
+            };
+            (200, json!({"episodes": [
+            {"season_number":season, "episode_number":2, "name":"Two", "air_date":"2027-01-04"},
+            {"season_number":season, "episode_number":1, "name":"One", "air_date":null},
+            {"season_number":8, "episode_number":1, "name":"Wrong season"}
+        ]}).to_string())
+        }));
+    let store = Store::in_memory().unwrap();
+    let client = TmdbClient::new(store.clone(), identity(), config(&base, "test")).unwrap();
+    client.season(20, 2).await.unwrap();
+    client.season(201, 1).await.unwrap();
+    client.season(20, 1).await.unwrap();
+    let cached = client.known_episodes(20).unwrap();
+    assert_eq!(
+        cached
+            .iter()
+            .map(|e| (e.season, e.number))
+            .collect::<Vec<_>>(),
+        [(1, 1), (1, 2), (2, 1), (2, 2)]
+    );
+    assert!(cached[0].air_date.is_none());
+    assert_eq!(cached[1].air_date.as_deref(), Some("2027-01-04"));
+    viora_engine::tmdb::tmdb_cache_clear(store).unwrap();
+    assert!(client.known_episodes(20).unwrap().is_empty());
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn calendar_accepts_same_day_delays_but_not_a_malformed_refresh() {
+    let turn = AtomicUsize::new(0);
+    let (base, seen) = serve(Box::new(move |_| {
+        let date = match turn.fetch_add(1, Ordering::Relaxed) {
+            0 => "2027-01-04",
+            1 => "2027-02-04",
+            _ => {
+                return (
+                    200,
+                    json!({"episodes":[{"season_number":2,"episode_number":1}]}).to_string(),
+                )
+            }
+        };
+        (
+            200,
+            json!({"episodes":[{"season_number":1, "episode_number":1, "air_date":date}]})
+                .to_string(),
+        )
+    }));
+    let store = Store::in_memory().unwrap();
+    let client = TmdbClient::new(store, identity(), config(&base, "test")).unwrap();
+    client.season(20, 1).await.unwrap();
+    client.refresh_calendar_season(20, 1).await.unwrap();
+    assert!(client.refresh_calendar_season(20, 1).await.is_err());
+    assert_eq!(
+        client.known_episodes(20).unwrap()[0].air_date.as_deref(),
+        Some("2027-02-04")
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn v4_token_is_a_bearer_header_and_never_in_the_url() {
     let token = "t".repeat(64);
     let (base, seen) = serve(Box::new(|_| (200, json!({"images": {}}).to_string())));

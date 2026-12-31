@@ -886,3 +886,236 @@ async fn stale_cancel_cannot_delete_a_replacement_or_finished_file() {
     assert!(!std::path::Path::new(&new.path).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+async fn settled(queue: &Downloads) -> viora_engine::downloads::DownloadEntry {
+    use viora_engine::downloads::AttachmentState;
+    for _ in 0..200 {
+        let row = queue.entries().unwrap().pop().unwrap();
+        if !row.attachments.is_empty()
+            && row
+                .attachments
+                .iter()
+                .all(|a| a.state != AttachmentState::Pending)
+        {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("attachments never settled: {:?}", queue.entries().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn attachments_play_offline_repair_only_failed_roles_and_remove_only_owned_files() {
+    use viora_engine::danmaku::{DanmakuColorMode, DanmakuConfig, DanmakuConvert};
+    use viora_engine::downloads::{AttachmentRole::*, AttachmentState::*, DownloadSelection};
+    let dir = temp_dir("attachments");
+    let db = format!("{dir}.db");
+    let (video, video_hits) = serve_raw(Box::new(|_| {
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec()
+    }));
+    let (bad, _) = common::serve(Box::new(|_| (503, "unavailable".into())));
+    let (sub, sub_hits) = common::serve(Box::new(|r| {
+        if r.header("x-token") == Some("secret") {
+            (200, "1\n00:00:00,000 --> 00:00:01,000\nHello\n".into())
+        } else {
+            (401, String::new())
+        }
+    }));
+    let (comments, comment_hits) = common::serve(Box::new(|r| {
+        if r.target.starts_with("/private/api/v2/match") {
+            (200, r#"{"isMatched":true,"matches":[{"episodeId":77,"animeId":7,"animeTitle":"Film","episodeTitle":"movie"}]}"#.into())
+        } else if r.target.starts_with("/private/api/v2/comment/77") {
+            (
+                200,
+                r#"{"comments":[{"p":"1.5,1,16777215","m":"开场"}]}"#.into(),
+            )
+        } else {
+            (404, "{}".into())
+        }
+    }));
+    let config = DanmakuConfig {
+        servers: vec![format!("{comments}/private/")],
+        use_builtin: false,
+        convert: DanmakuConvert::None,
+        color_mode: DanmakuColorMode::None,
+        block_words: String::new(),
+        search_block_words: String::new(),
+        max_count: 0,
+    };
+    let store = Store::open(db.clone()).unwrap();
+    let queue = Downloads::new(store.clone(), dir.clone()).unwrap();
+    let mut src = source("movie");
+    src.size = Some(6);
+    src.stream_key = Some(format!("{video}/stream?token=secret"));
+    let mut second = src.streams[0].clone();
+    second.index = 4;
+    second.language = Some("en".into());
+    src.streams.push(second);
+    let row = queue
+        .clone()
+        .add(
+            "srv".into(),
+            "acc".into(),
+            item("movie"),
+            src.clone(),
+            request(&video),
+        )
+        .await
+        .unwrap();
+    let id = row.id;
+    let added = row.added_ms;
+    assert!(queue
+        .clone()
+        .save_attachments(
+            id.clone(),
+            added,
+            src.clone(),
+            vec![],
+            Some(DownloadSelection {
+                primary: Some(0),
+                secondary: Some(0),
+                danmaku: false
+            }),
+            None
+        )
+        .await
+        .is_err());
+    queue
+        .clone()
+        .save_attachments(
+            id.clone(),
+            added,
+            src.clone(),
+            vec![Some(request(&bad)), Some(request(&sub))],
+            Some(DownloadSelection {
+                primary: Some(0),
+                secondary: Some(1),
+                danmaku: true,
+            }),
+            Some(config.clone()),
+        )
+        .await
+        .unwrap();
+    wait_for(&queue, &id, DownloadState::Done).await;
+    let saved = settled(&queue).await;
+    let statuses = |row: &viora_engine::downloads::DownloadEntry| {
+        row.attachments
+            .iter()
+            .map(|a| (a.role, a.state))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        statuses(&saved),
+        [(Primary, Failed), (Secondary, Ready), (Danmaku, Ready)],
+        "{:?}",
+        saved.attachments
+    );
+    let second_path = saved.attachments[1].local_path.clone().unwrap();
+    let comment_path = saved.attachments[2].local_path.clone().unwrap();
+    drop(queue);
+    drop(store);
+    let db_conn = rusqlite::Connection::open(&db).unwrap();
+    let fields: String = db_conn
+        .query_row("SELECT source || attachments FROM downloads", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!["api_key", "secret", "127.0.0.1", "/private/", "hidden"]
+        .iter()
+        .any(|s| fields.contains(s)));
+    drop(db_conn);
+    let store = Store::open(db.clone()).unwrap();
+    let queue = Downloads::new(store.clone(), dir.clone()).unwrap();
+    let offline = || {
+        queue
+            .playable(
+                "srv".into(),
+                "movie".into(),
+                "acc".into(),
+                Some("m1".into()),
+            )
+            .unwrap()
+    };
+    assert_eq!(std::fs::read(offline().path).unwrap(), b"abcdef");
+    let track = store
+        .clone()
+        .download_comments(id.clone(), added)
+        .await
+        .unwrap();
+    assert_eq!(track.comments.len(), 1);
+    assert_eq!(comment_hits.lock().unwrap().len(), 2);
+    src.streams.reverse();
+    let repair = || {
+        queue.clone().save_attachments(
+            id.clone(),
+            added,
+            src.clone(),
+            vec![Some(request(&bad)), Some(request(&sub))],
+            None,
+            Some(config.clone()),
+        )
+    };
+    repair().await.unwrap();
+    let fixed = settled(&queue).await;
+    assert_eq!(
+        statuses(&fixed),
+        [(Primary, Ready), (Secondary, Ready), (Danmaku, Ready)]
+    );
+    assert_eq!(sub_hits.lock().unwrap().len(), 2);
+    assert_eq!(comment_hits.lock().unwrap().len(), 2);
+    assert_eq!(fixed.attachments[1].local_path, Some(second_path.clone()));
+    let original = fixed.attachments[0].local_path.clone().unwrap();
+    std::fs::write(&original, b"user replacement").unwrap();
+    std::fs::write(&comment_path, b"user comments").unwrap();
+    assert_eq!(offline().attachments[0].state, Failed);
+    assert!(store
+        .clone()
+        .download_comments(id.clone(), added)
+        .await
+        .is_none());
+    assert_eq!(
+        statuses(&settled(&queue).await),
+        [(Primary, Failed), (Secondary, Ready), (Danmaku, Failed)]
+    );
+    repair().await.unwrap();
+    let next = settled(&queue).await;
+    assert!(next.attachments.iter().all(|a| a.state == Ready));
+    assert_ne!(
+        next.attachments[0].local_path.as_deref(),
+        Some(original.as_str())
+    );
+    assert_eq!(video_hits.lock().unwrap().len(), 1);
+    queue.remove(id.clone()).unwrap();
+    assert!(next
+        .attachments
+        .iter()
+        .all(|a| !std::path::Path::new(a.local_path.as_ref().unwrap()).exists()));
+    assert_eq!(std::fs::read(original).unwrap(), b"user replacement");
+    assert_eq!(std::fs::read(comment_path).unwrap(), b"user comments");
+    assert!(repair().await.is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_add_cannot_resume_or_duplicate_an_existing_item_even_with_a_new_version() {
+    let dir = temp_dir("batch");
+    let base = "http://127.0.0.1:1";
+    let (q, e) = held_download(&dir, base).await;
+    q.pause(e.id.clone());
+    let insert = |id: &str, version: &str| {
+        let mut src = source(id);
+        src.id = version.to_string();
+        q.clone()
+            .add_new("srv".into(), "acc".into(), item(id), src, request(base))
+    };
+    assert!(!insert("test", "m1").await.unwrap());
+    assert!(!insert("test", "other").await.unwrap());
+    assert_eq!(q.entries().unwrap()[0].state, DownloadState::Paused);
+    let (a, b) = tokio::join!(
+        tokio::spawn(insert("next", "v1")),
+        tokio::spawn(insert("next", "v2"))
+    );
+    assert_ne!(a.unwrap().unwrap(), b.unwrap().unwrap());
+    assert_eq!(q.entries().unwrap().len(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}

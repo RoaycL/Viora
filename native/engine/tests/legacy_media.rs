@@ -437,6 +437,17 @@ fn offline_episode_list_is_scoped_deduplicated_and_skips_incomplete_files() {
     assert!(episodes("s", "other").is_empty());
     assert!(episodes("other", &app.scope).is_empty());
     let found = episodes("s", &app.scope);
+    let calendar = app
+        .store
+        .downloaded_for_series(
+            "s".into(),
+            app.scope.clone(),
+            vec!["show".into(), "another".into(), "show".into()],
+        )
+        .unwrap();
+    let mut ids: Vec<_> = calendar.into_iter().map(|e| e.id).collect();
+    ids.sort();
+    assert_eq!(ids, ["1", "2"]);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "1");
 }

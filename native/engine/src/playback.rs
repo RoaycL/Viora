@@ -282,7 +282,7 @@ impl PlaybackRun {
         paused: bool,
         ended: bool,
     ) -> Result<bool, Error> {
-        self.record_sample(kind, position_ms, paused, ended, None)
+        self.record_sample(kind, position_ms, paused, ended.then_some(true), None)
     }
 
     /// Prefer the actual file length measured by the decoder over catalog metadata.
@@ -292,7 +292,28 @@ impl PlaybackRun {
         ended: bool,
         duration_ms: Option<i64>,
     ) -> Result<bool, Error> {
-        self.record_sample(ReportKind::Stopped, position_ms, false, ended, duration_ms)
+        self.record_sample(
+            ReportKind::Stopped,
+            position_ms,
+            false,
+            ended.then_some(true),
+            duration_ms,
+        )
+    }
+
+    /// An explicit A/B replay remains resumable even in the last 10% of the file.
+    pub fn record_loop_stop(
+        &self,
+        position_ms: i64,
+        duration_ms: Option<i64>,
+    ) -> Result<bool, Error> {
+        self.record_sample(
+            ReportKind::Stopped,
+            position_ms,
+            false,
+            Some(false),
+            duration_ms,
+        )
     }
 }
 
@@ -307,12 +328,12 @@ impl PlaybackRun {
         kind: ReportKind,
         position_ms: i64,
         paused: bool,
-        ended: bool,
+        completion: Option<bool>,
         measured: Option<i64>,
     ) -> Result<bool, Error> {
         valid_position(position_ms)?;
         let stop = kind == ReportKind::Stopped;
-        if ended && !stop {
+        if completion == Some(true) && !stop {
             return Err(Error::InvalidArgument(
                 "playback: ended requires STOPPED".into(),
             ));
@@ -335,7 +356,7 @@ impl PlaybackRun {
             .filter(|&ms| ms > 0)
             .or(self.source.runtime_ms)
             .filter(|&ms| ms > 0);
-        let ended = ended || (stop && watched(position_ms, duration));
+        let ended = completion.unwrap_or_else(|| stop && watched(position_ms, duration));
         let position = if ended {
             duration.unwrap_or(position_ms)
         } else {

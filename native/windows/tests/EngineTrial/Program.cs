@@ -62,6 +62,7 @@ await SubtitleTranslationTest.Run(Check);
 SubtitleSessionTest.Run(Check);
 await DetailMarksTest.Run(Check);
 PlaybackControlTest.Run(Check);
+await PlaybackControlTest.Screenshots(Check);
 PlayerDiagnosticsTest.Run(Check);
 await PreloadTest.Offline(Check);
 if (args is ["--preload-offline"]) return;
@@ -95,6 +96,7 @@ var stops = new System.Collections.Concurrent.ConcurrentQueue<long>();
 var preload = new PreloadTest();
 var trailer = new TrailerTest();
 var fetched = false; // the first server downloaded a subtitle
+var offlineMetadata = false;
 string? cloud = null;
 using var shutdown = new CancellationTokenSource();
 var firstServer = Serve(listener, shutdown.Token,
@@ -107,7 +109,12 @@ var firstServer = Serve(listener, shutdown.Token,
         var body = await reader.ReadToEndAsync();
         object? reply = null;
         var status = 200;
-        if (path == "/search/multi") reply = new { results = Array.Empty<object>() };
+        if (path == "/dtok/api/v2/match")
+            reply = new { isMatched = true, matches = new[] { new { episodeId = 77, animeId = 7, animeTitle = "Movie", episodeTitle = "电影" } } };
+        else if (path == "/dtok/api/v2/comment/77")
+            reply = new { comments = new[] { new { p = "1.5,1,16777215", m = "开场" } } };
+        else if (path == "/emby/Items/m1/PlaybackInfo" && Volatile.Read(ref offlineMetadata)) status = 400;
+        else if (path == "/search/multi") reply = new { results = Array.Empty<object>() };
         else if (path == "/dav/Viora/" && ctx.Request.HttpMethod == "MKCOL") status = 201;
         else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "PUT") { cloud = body; status = 201; }
         else if (path == "/dav/Viora/config.json" && ctx.Request.HttpMethod == "GET")
@@ -152,6 +159,19 @@ var firstServer = Serve(listener, shutdown.Token,
             await preload.Respond(ctx);
             return;
         }
+        else if (path.StartsWith("/emby/Videos/m1/src/Subtitles/3/"))
+        {
+            var bytes = "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello"u8.ToArray();
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+        }
+        else if (path == "/emby/Items/batch-offline/PlaybackInfo") status = 503;
+        else if (path.StartsWith("/emby/Items/batch-") && path.EndsWith("/PlaybackInfo"))
+            reply = new { PlaySessionId = "batch", MediaSources = new[] { new
+            {
+                Id = "batch-source", Container = "mp4", Protocol = "File", SupportsDirectPlay = true,
+                Size = path.Contains("huge") ? long.MaxValue : 1L
+            } } };
         else if (path.StartsWith("/emby/Videos/m1/stream"))
         {
             if (token != "tok-1") status = 401;
@@ -575,15 +595,22 @@ try
         Directory.CreateDirectory(downloads);
         var choice = trial.SourcesHere(info).Single();
         await preload.Run(trial, choice, Check);
-        await trial.ToggleDownload(choice, downloads);
+        var reordered = choice with { Source = choice.Source with { Streams = choice.Source.Streams.Reverse().ToArray() } };
+        uint At(int id) => (uint)Array.FindIndex(reordered.Source.Streams, s => s.Index == id);
+        var beforeComments = trial.Settings.Danmaku;
+        trial.Settings.Danmaku = new DanmakuSettings(false, [], false);
+        await trial.ToggleDownload(reordered, downloads, new DownloadSelection(At(2), At(3), true));
         var started = trial.DownloadOf(choice, downloads)!;
         DownloadEntry? done = null;
         for (var i = 0; i < 100 && done is null; i++)
         {
             await Task.Delay(100);
-            done = trial.Downloads(downloads).Entries().FirstOrDefault(e => e.Id == started.Id && e.State == DownloadState.Done);
+            done = trial.Downloads(downloads).Entries().FirstOrDefault(e => e.Id == started.Id && e.State == DownloadState.Done &&
+                e.Attachments.All(a => a.State != AttachmentState.Pending));
         }
         Check(done is not null && File.ReadAllText(done.Path) == "VIDEO-BYTES-0123456789", "download finishes");
+        SeasonDownloadTest.Run(choice, done!, Check);
+        await SeasonDownloadTest.Queue(trial, choice, done!, downloads, Check);
         var staleRead = started with { State = DownloadState.Downloading, ProgressSeq = 7, Received = 15 };
         var resetPulse = new DownloadPulse(started.Id, started.AddedMs, 9, 4, 22);
         var resetRead = resetPulse.Merge(staleRead);
@@ -597,9 +624,30 @@ try
         Check(await trial.ToggleDownload(choice, downloads) == DownloadAction.OpenDownloads && trial.DownloadOf(choice, downloads)?.Id == done!.Id,
             "pressing a completed download opens Downloads without restarting or replacing the task");
         var selectedDownload = new ServerItem(choice.ServerId, choice.Item);
+        var primaryFailure = done!.Attachments.Single(a => a.Role == AttachmentRole.Primary);
+        trial.Settings.Danmaku = new DanmakuSettings(false, [address + "/dtok/"], false);
+        Volatile.Write(ref offlineMetadata, true);
+        try { await trial.SaveAttachments(done!, downloads); }
+        finally { Volatile.Write(ref offlineMetadata, false); }
+        for (var i = 0; i < 100 && trial.DownloadOf(choice, downloads)!.Attachments.Any(a => a.State == AttachmentState.Pending); i++)
+            await Task.Delay(50);
+        trial.Settings.Danmaku = new DanmakuSettings(false, [], false);
         var offline = (await trial.LocalPlayback(selectedDownload, choice.Source.Id, null))!;
+        Check(EngineTrialSession.HasComments(offline) && offline.Download!.Attachments.Contains(primaryFailure),
+            "a media outage cannot block retrying independent comments or overwrite the failed subtitle");
+        int commentRequests;
+        lock (seen) commentRequests = seen.Count;
+        Check(await trial.Danmaku(offline) is null && (await trial.InitialDanmaku(offline,
+            VioraEngineMethods.DanmakuTarget(offline.ServerId, offline.Item)))?.Track?.Comments.Single().Text == "开场",
+            "saved comments stay off at startup but can be opened manually without a configured provider");
+        lock (seen) Check(commentRequests == seen.Count, "manual offline comments never contact the media or comments service");
+        trial.Settings.Danmaku = beforeComments;
         Check(await trial.LocalPlayback(selectedDownload, "wrong-version", null) is null, "a different version stays online");
         Check(offline.Offline && offline.Url.StartsWith("file:"), "downloaded copy plays from disk");
+        Check(offline.Subtitles is [{ IsDefault: false, Url: var sidecar }] &&
+            File.ReadAllText(new Uri(sidecar).LocalPath).Contains("Hello") &&
+            done!.Attachments.Any(a => a.Role == AttachmentRole.Primary && a.State == AttachmentState.Failed),
+            "a failed primary does not promote, drop or replace the only surviving secondary subtitle");
         trial.Settings.EnableParental(12, "1234", blockUnrated: true);
         try
         {

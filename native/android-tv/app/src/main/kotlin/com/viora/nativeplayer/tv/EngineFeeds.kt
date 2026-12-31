@@ -867,7 +867,7 @@ internal fun EngineBrowser.downloadOf(o: PlayerSource, dir: java.io.File): Downl
     downloads(dir).find(o.serverId, o.item.id, o.accountScope, o.source.id)?.takeIf { it.source.id == o.source.id }
 
 /** Starts, pauses or goes on with the download of one version; says what it did. */
-internal suspend fun EngineBrowser.toggleDownload(o: PlayerSource, dir: java.io.File): String {
+internal suspend fun EngineBrowser.toggleDownload(o: PlayerSource, dir: java.io.File, selection: uniffi.viora_engine.DownloadSelection? = null): String {
     requireOwner(o.serverId, o.accountScope)
     val known = downloadOf(o, dir)
     when (known?.state) {
@@ -887,7 +887,11 @@ internal suspend fun EngineBrowser.toggleDownload(o: PlayerSource, dir: java.io.
     val source = selectedSource(info, o.source.id)
     val request = forPlayback(o.serverId, account.streamRequest(source, info.playSessionId))
     requireOwner(o.serverId, o.accountScope, account)
-    downloads(dir).add(o.serverId, o.accountScope, o.item, source, request)
+    val entry = downloads(dir).add(o.serverId, o.accountScope, o.item, source, request)
+    if (selection != null) try {
+        saveAttachments(entry, dir, selection, o.source, source)
+    } catch (cancelled: CancellationException) { throw cancelled }
+    catch (error: Exception) { return "视频已加入下载，附件保存失败：" + EngineBrowser.describe(error) }
     return "已开始下载，可在「下载」页查看进度"
 }
 

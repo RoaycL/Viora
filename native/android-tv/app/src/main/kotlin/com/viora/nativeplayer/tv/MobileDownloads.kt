@@ -65,6 +65,9 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
                             label(message, 13, 0xFFACB5CB.toInt()).also { active = entry to it } else null
                         addView(rowWithStatus(PlayerRules.title(entry.item), message, symbol, tint, status) { act(entry.id) },
                             linear(0, weight = 1f))
+                        if (entry.canRetryAttachments) addView(tool(Icon.REFRESH, "补下失败附件") {
+                            work { browser.saveAttachments(entry, downloadDir, null) }
+                        })
                         addView(tool(Icon.DELETE_OUTLINE, "删除下载") { remove(entry) })
                     }, linear(FILL, bottom = dp(10)))
                 }
@@ -80,7 +83,7 @@ internal fun MobileActivity.downloadsPage(body: LinearLayout) {
 
 private fun downloadLabel(entry: DownloadEntry): String {
     val size = PlayerRules.size(entry.received)
-    return when (entry.state) {
+    val message = when (entry.state) {
         DownloadState.DONE -> when {
             entry.played -> "已看完 · 重新播放"
             entry.positionMs > 0L -> "继续播放 · ${PlayerRules.clock(entry.positionMs)}"
@@ -91,4 +94,5 @@ private fun downloadLabel(entry: DownloadEntry): String {
         DownloadState.DOWNLOADING -> "下载中 · 点按暂停  $size" + (entry.total?.let { " / ${PlayerRules.size(it)}" } ?: "")
         DownloadState.QUEUED -> "等待下载 · 点按暂停"
     }
+    return listOf(message, entry.attachmentStatus).filter { it.isNotEmpty() }.joinToString(" · ")
 }

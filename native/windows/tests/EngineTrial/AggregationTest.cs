@@ -14,6 +14,8 @@ internal static class AggregationTest
         public int SearchesB;
         public int ProviderSearchesB;
         public int FailuresC;
+        public int CalendarRequests, Marked, Schedules;
+        public volatile bool ChangedEpisode, HistoryOnly, DelayEpisode, InvalidSchedule;
         public volatile bool RejectC = true;
         public volatile bool RejectSeries, MissingSeason, ExtraCopy, SameEpisode;
         public volatile TaskCompletionSource? HoldEpisodesB;
@@ -23,6 +25,8 @@ internal static class AggregationTest
             var request = context.Request;
             await request.InputStream.CopyToAsync(Stream.Null);
             var path = request.Url!.AbsolutePath.Replace("/emby/", "/");
+            if (request.QueryString["Filters"] is "IsPlayed" or "IsFavorite" || path.EndsWith("/Items/Resume") ||
+                path.EndsWith("/Episodes") || path.EndsWith("/tv/301/season/1")) Interlocked.Increment(ref CalendarRequests);
             var show = "s" + name;
             var conflict = new { Tmdb = name == "B" ? "101" : "100", Imdb = "tt1234567" };
             if (path == "/limited.mp4")
@@ -44,6 +48,32 @@ internal static class AggregationTest
             else if (path == "/System/Info/Public") reply = new { Id = name, ServerName = name, Version = "4.8.0" };
             else if (path.EndsWith("/Views"))
                 reply = new { Items = new[] { new { Id = "lib", Name = "Library", CollectionType = "mixed" } }, TotalRecordCount = 1 };
+            else if (path.EndsWith("/Items/Resume"))
+                reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
+            else if (path.EndsWith("/tv/301/season/1"))
+            {
+                Interlocked.Increment(ref Schedules);
+                reply = new { episodes = new[] { new { season_number = InvalidSchedule ? 2 : 1,
+                    episode_number = 4, name = "Not in the library", air_date = DelayEpisode ? "2026-02-04" : "2026-01-04" } } };
+            }
+            else if (request.QueryString["Filters"] == "IsPlayed" && name == "A" && HistoryOnly)
+                reply = new { Items = new[] { new { Id = "epA1", Type = "Episode", SeriesName = "ExampleSeries", SeriesId = "sA",
+                    Name = "Episode 1", ParentIndexNumber = 1, IndexNumber = 1 } }, TotalRecordCount = 1 };
+            else if (request.QueryString["Filters"] == "IsPlayed" ||
+                (request.QueryString["Filters"] == "IsFavorite" && (name != "A" || HistoryOnly)))
+                reply = new { Items = Array.Empty<object>(), TotalRecordCount = 0 };
+            else if (path.EndsWith("/Items/epB2"))
+                reply = new { Id = "epB2", Name = "Episode 2", Type = "Episode", IndexNumber = ChangedEpisode ? 3 : 2,
+                    ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = "sB" };
+            else if (path.EndsWith("/Items/epA1"))
+                reply = new { Id = "epA1", Name = "Episode 1", Type = "Episode", IndexNumber = 1,
+                    ParentIndexNumber = 1, SeriesName = "ExampleSeries", SeriesId = "sA" };
+            else if (path.EndsWith("/PlayedItems/epA1")) { context.Response.StatusCode = 400; return; }
+            else if (path.EndsWith("/PlayedItems/epB2") && request.HttpMethod == "POST")
+            {
+                Interlocked.Increment(ref Marked);
+                reply = new { };
+            }
             else if (path.EndsWith("/Items"))
             {
                 // Emby retries /Items/{id} with /Items?Ids= on server failure.
@@ -152,6 +182,37 @@ internal static class AggregationTest
                 "details combine three episodes across both libraries without duplicating the home copy");
             var ep = library.Single(i => i.Id == "epA1");
             var otherEpisode = library.Single(i => i.Id == "epB2");
+            CalendarTest.Run(check, ep);
+            var calendar = await trial.TrackingCalendar(true);
+            var episode = calendar.Rows.Single(r => r.Number == 2).Copies.Single();
+            check(calendar.Series == 1 && calendar.Rows.Length == 4 && episode.Show.Server == b && fixture.Schedules == 1 &&
+                calendar.Rows.Single(r => r.Number == 4).State(new DateOnly(2026, 1, 5)) == "已播未入库",
+                "A's favorite includes B's indexed episodes and a single schedule without inventing availability");
+            var calls = fixture.CalendarRequests;
+            check((await trial.TrackingCalendar(false)).Rows.Length == 4 && calls == fixture.CalendarRequests,
+                "calendar reads saved episode sources and dates without a network call");
+            fixture.HistoryOnly = fixture.DelayEpisode = true;
+            var delayed = await trial.TrackingCalendar(true);
+            check(delayed.Rows.Single(r => r.Number == 4).State(new DateOnly(2026, 1, 5)) == "待播" &&
+                delayed.Rows.Length == 4 && fixture.Schedules == 2,
+                "a history-only series follows an explicit schedule update even before the metadata TTL");
+            fixture.InvalidSchedule = true;
+            fixture.DelayEpisode = false;
+            var rejected = await trial.TrackingCalendar(true);
+            check(rejected.Missed > 0 && rejected.Rows.Single(r => r.Number == 4).Air == new DateOnly(2026, 2, 4),
+                "a wrong-season reply reports a partial refresh and preserves the confirmed postponement");
+            fixture.ChangedEpisode = true;
+            check(await trial.MarkCalendar([episode], default) == 0 && fixture.Marked == 0,
+                "calendar refuses to mark a reused episode ID after confirmation");
+            fixture.ChangedEpisode = false;
+            var stale = episode with { Show = episode.Show with { Owner = "changed" } };
+            var failedCopy = rejected.Rows.Single(r => r.Number == 1).Copies.Single();
+            var marked = await trial.MarkCalendar([stale, failedCopy, episode], default);
+            var reopened = await trial.TrackingCalendar(false);
+            check(marked == 1 && fixture.Marked == 1 && reopened.Rows.Single(r => r.Number == 1).Pending &&
+                !reopened.Rows.Single(r => r.Number == 2).Pending,
+                "calendar ignores a changed account, keeps failed writes pending and reopens with the confirmed result");
+            fixture.HistoryOnly = fixture.InvalidSchedule = false;
             trial.SaveMark(a, ep, new ManualMark(null, 90_000, null));
             check(trial.Mark(b, otherEpisode).IntroEndMs == 90_000, "an indexed series ID shares the season mark across servers");
             trial.SaveMark(b, otherEpisode, new ManualMark());

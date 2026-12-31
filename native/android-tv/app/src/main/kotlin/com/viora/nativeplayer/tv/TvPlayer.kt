@@ -298,6 +298,19 @@ internal class TvPlayer(private val activity: Activity, private val options: Pla
             listOfNotNull(codec, channels).joinToString(" ").ifEmpty { null }).joinToString(" · ").ifEmpty { "未命名" }
     }
 
+    /** Keep the saved lane even when only the secondary subtitle survived. */
+    fun chooseOfflineSubtitles(): Boolean {
+        if (sidecars.isEmpty()) return false
+        val tracks = subtitles.associateBy { sideId(it.format) }
+        val mainIndex = sidecars.indexOfFirst { it.isDefault }
+        val secondIndex = sidecars.indexOfFirst { !it.isDefault }
+        val main = if (mainIndex >= 0) tracks[SIDE + mainIndex] ?: return false else null
+        val secondTrack = if (secondIndex >= 0) tracks[SIDE + secondIndex] ?: return false else null
+        select(C.TRACK_TYPE_TEXT, main)
+        second = secondTrack
+        return true
+    }
+
     /** null turns the kind off. */
     fun select(type: Int, track: PlayerTrack?) {
         if (type == C.TRACK_TYPE_TEXT && track == null) {
