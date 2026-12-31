@@ -16,7 +16,9 @@ use tokio::sync::oneshot;
 
 use crate::log::{self, Level};
 use crate::models::{ItemKind, MediaItem, MediaSource, PlaybackRequest};
-use crate::net::{now_ms, response_etag, strong_etag};
+use crate::net::{
+    imf_fixdate, now_ms, response_etag, response_modified, single_modified, strong_etag,
+};
 use crate::store::{storage, Store};
 use crate::Error;
 
@@ -730,16 +732,22 @@ impl Downloads {
         if inner.active.is_some() || (inner.hold && inner.pause_while_playing) {
             return Ok(());
         }
-        // Keep the validator private to the stored source JSON. Older jobs
-        // have no tag, and older clients ignore the extra field.
-        let Some((entry, part_etag)) = self
+        // Keep validators private to the stored source JSON. Older clients ignore them.
+        let Some((entry, part_etag, part_modified)) = self
             .store
             .conn()
             .query_row(
-                "SELECT *, json_extract(source, '$.part_etag') AS part_etag FROM downloads
+                "SELECT *, json_extract(source, '$.part_etag') AS part_etag,
+                         json_extract(source, '$.part_modified') AS part_modified FROM downloads
                  WHERE state = 'queued' ORDER BY added_ms, id LIMIT 1",
                 [],
-                |r| Ok((Self::row(r)?, r.get::<_, Option<String>>("part_etag")?)),
+                |r| {
+                    Ok((
+                        Self::row(r)?,
+                        r.get::<_, Option<String>>("part_etag")?,
+                        r.get::<_, Option<String>>("part_modified")?,
+                    ))
+                },
             )
             .optional()
             .map_err(storage)?
@@ -770,7 +778,7 @@ impl Downloads {
             let result = tokio::select! {
                 biased;
                 _ = rx => Err("已暂停".to_owned()),
-                r = this.run(&entry, &request, part_etag.as_deref()) => r,
+                r = this.run(&entry, &request, part_etag.as_deref(), part_modified.as_deref()) => r,
             };
             let error = {
                 let mut inner = this.lock();
@@ -815,19 +823,23 @@ impl Downloads {
         entry: &DownloadEntry,
         request: &PlaybackRequest,
         part_etag: Option<&str>,
+        part_modified: Option<&str>,
     ) -> Result<i64, String> {
         let part_path = part(&entry.path);
         let offset = file_len(&part_path).map_err(|e| e.to_string())?;
-        let validator = part_etag.filter(|v| offset > 0 && strong_etag(v));
-        let get = |etag: Option<&str>| {
+        let etag = part_etag.filter(|v| strong_etag(v));
+        let validator = etag
+            .or_else(|| part_modified.filter(|v| imf_fixdate(v).is_some()))
+            .filter(|_| offset > 0);
+        let get = |if_range: Option<&str>| {
             let mut req = self.http.get(&request.url);
             for h in &request.headers {
                 req = req.header(&h.name, &h.value);
             }
-            if let Some(tag) = etag {
+            if let Some(value) = if_range {
                 req = req
                     .header("Range", format!("bytes={offset}-"))
-                    .header("If-Range", tag);
+                    .header("If-Range", value);
             }
             req.send()
         };
@@ -838,9 +850,14 @@ impl Downloads {
         // Some servers ignore If-Range and return 206 for a different file.
         // A 416 never authenticates a local prefix, even if the sizes match.
         let mut from = if validator.is_some() { offset } else { 0 };
+        let response_validator = if etag.is_some() {
+            response_etag
+        } else {
+            single_modified
+        };
         if from > 0
             && (response.status() == 416
-                || response.status() == 206 && response_etag(&response) != validator)
+                || response.status() == 206 && response_validator(&response) != validator)
         {
             drop(response);
             from = 0;
@@ -855,6 +872,15 @@ impl Downloads {
         };
         let (start, total) = download_span(&response, from, expected)?;
         let mut first = Some(media_head(&mut response, start).await?);
+        let tag = response_etag(&response);
+        let modified = if tag.is_some() {
+            None
+        } else if start > 0 {
+            // The matching Last-Modified was already strong, even if this 206 omits Date.
+            part_modified
+        } else {
+            response_modified(&response)
+        };
         if offset > 0 && start == 0 {
             let reason = if validator.is_none() {
                 "no_validator"
@@ -893,12 +919,15 @@ impl Downloads {
             active.received = received;
             active.total = total;
             inner.progress_seq += 1;
-            // An old .part has already been truncated. Bind the new tag
-            // before writing any bytes so a restart cannot mix versions.
-            self.store.conn().execute(
-                "UPDATE downloads SET received=?2, total=?3, source=json_set(source,'$.part_etag',?4) WHERE id=?1",
-                rusqlite::params![entry.id, received, total, response_etag(&response)]
-            ).map_err(|e| e.to_string())?;
+            // Bind the validator before writing any bytes so a restart cannot mix versions.
+            self.store
+                .conn()
+                .execute(
+                    "UPDATE downloads SET received=?2, total=?3,
+                     source=json_set(source,'$.part_etag',?4,'$.part_modified',?5) WHERE id=?1",
+                    rusqlite::params![entry.id, received, total, tag, modified],
+                )
+                .map_err(|e| e.to_string())?;
             file
         };
         let mut last_notify = Instant::now();
@@ -981,7 +1010,7 @@ impl Downloads {
             .conn()
             .execute(
                 "UPDATE downloads SET state = 'done', error = NULL, received = ?2, total = ?2,
-                 source=json_remove(source,'$.part_etag') WHERE id = ?1",
+                 source=json_remove(source,'$.part_etag','$.part_modified') WHERE id = ?1",
                 rusqlite::params![entry.id, size],
             )
             .map_err(|e| e.to_string())?;

@@ -295,6 +295,249 @@ async fn interrupted_download(
     (d, e)
 }
 
+const MODIFIED: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
+const DATED: &str =
+    "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\n";
+
+async fn interrupted_on_disk(
+    dir: &str,
+    base: &str,
+) -> (
+    Arc<Downloads>,
+    viora_engine::downloads::DownloadEntry,
+    rusqlite::Connection,
+) {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = format!("{dir}/store.sqlite");
+    let d = Downloads::new(Store::open(path.clone()).unwrap(), dir.into()).unwrap();
+    let mut media = source("test");
+    media.size = Some(6);
+    let e = d
+        .clone()
+        .add(
+            "srv".into(),
+            "acc".into(),
+            item("test"),
+            media,
+            request(base),
+        )
+        .await
+        .unwrap();
+    wait_for(&d, &e.id, DownloadState::Failed).await;
+    assert_eq!(std::fs::read(format!("{}.part", e.path)).unwrap(), b"abc");
+    drop(d);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let d = Downloads::new(Store::open(path).unwrap(), dir.into()).unwrap();
+    (d, e, db)
+}
+
+fn stored_source(db: &rusqlite::Connection) -> serde_json::Value {
+    let raw: String = db
+        .query_row("SELECT source FROM downloads", [], |r| r.get(0))
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[tokio::test]
+async fn last_modified_at_sixty_seconds_resumes_after_restart_and_is_removed() {
+    let (base, seen) = interrupt_then(DATED, |_| {
+        format!("HTTP/1.1 206 Partial\r\nLast-Modified: {MODIFIED}\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef").into_bytes()
+    });
+    let dir = temp_dir("modified-restart");
+    let (d, e, db) = interrupted_on_disk(&dir, &base).await;
+    let saved = stored_source(&db);
+    assert_eq!(saved["part_modified"], MODIFIED);
+    assert!(saved["part_etag"].is_null());
+    d.clone()
+        .resume(e.id.clone(), request(&base))
+        .await
+        .unwrap();
+    wait_for(&d, &e.id, DownloadState::Done).await;
+    assert_eq!(std::fs::read(e.path).unwrap(), b"abcdef");
+    let done = stored_source(&db);
+    assert!(done.get("part_etag").is_none() && done.get("part_modified").is_none());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].header("range"), Some("bytes=3-"));
+    assert_eq!(seen[1].header("if-range"), Some(MODIFIED));
+    drop(db);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn last_modified_survives_two_player_holds_without_date_on_partial_responses() {
+    let data = body();
+    let (base, seen) = serve_raw(Box::new(move |s| {
+        let from = s.header("range").and_then(|r| {
+            r.strip_prefix("bytes=")?
+                .strip_suffix('-')?
+                .parse::<usize>()
+                .ok()
+        });
+        let start = from.unwrap_or(0);
+        let headers = if from.is_some() {
+            format!("206 Partial\r\nLast-Modified: {MODIFIED}\r\nContent-Range: bytes {start}-{}/{SIZE}\r\n", SIZE - 1)
+        } else {
+            format!("200 OK\r\n{DATED}Accept-Ranges: bytes\r\n")
+        };
+        let mut out = format!(
+            "HTTP/1.1 {headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            SIZE - start
+        )
+        .into_bytes();
+        out.extend_from_slice(&data[start..]);
+        out
+    }));
+    let dir = temp_dir("modified-holds");
+    let d = Downloads::new(Store::in_memory().unwrap(), dir.clone()).unwrap();
+    d.set_speed_limit(2);
+    let e = d
+        .clone()
+        .add(
+            "srv".into(),
+            "acc".into(),
+            item("hold"),
+            source("hold"),
+            request(&base),
+        )
+        .await
+        .unwrap();
+    let mut offsets = Vec::new();
+    let mut previous = 0;
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while d.entries().unwrap()[0].received <= previous {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        d.clone().set_playing(true).await;
+        wait_for(&d, &e.id, DownloadState::Queued).await;
+        assert!(d.waiting_for_playback());
+        let part = std::fs::metadata(format!("{}.part", e.path)).unwrap().len() as i64;
+        assert!(part > previous && part < SIZE as i64);
+        offsets.push(part);
+        previous = part;
+        d.clone().set_playing(false).await;
+    }
+    d.set_speed_limit(0);
+    wait_for(&d, &e.id, DownloadState::Done).await;
+    assert_eq!(std::fs::read(e.path).unwrap(), body());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for (s, offset) in seen[1..].iter().zip(offsets) {
+        assert_eq!(s.header("range"), Some(format!("bytes={offset}-").as_str()));
+        assert_eq!(s.header("if-range"), Some(MODIFIED));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_last_modified_retries_once_without_range() {
+    for (case, headers) in [
+        ("changed", Some("Last-Modified: Sun, 06 Nov 1994 08:49:38 GMT\r\n")),
+        ("missing", Some("")),
+        ("duplicate", Some("Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n")),
+        ("416", None),
+    ] {
+        let (base, seen) = interrupt_then(DATED, move |s| {
+            if s.header("range").is_none() {
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n123456".to_vec();
+            }
+            match headers {
+                Some(h) => format!("HTTP/1.1 206 Partial\r\n{h}Content-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\n456").into_bytes(),
+                None => b"HTTP/1.1 416 X\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            }
+        });
+        let dir = temp_dir(&format!("modified-{case}"));
+        let (d, e) = interrupted_download(&dir, &base).await;
+        d.clone().resume(e.id.clone(), request(&base)).await.unwrap();
+        wait_for(&d, &e.id, DownloadState::Done).await;
+        assert_eq!(std::fs::read(e.path).unwrap(), b"123456", "{case}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "{case}");
+        assert_eq!(seen[1].header("range"), Some("bytes=3-"));
+        assert_eq!(seen[1].header("if-range"), Some(MODIFIED));
+        assert_eq!(seen[2].header("range"), None);
+        assert_eq!(seen[2].header("if-range"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn weak_or_ambiguous_dates_restart_without_range() {
+    for (case, headers) in [
+        ("59s", "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:36 GMT\r\n"),
+        ("missing-date", "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
+        ("invalid-date", "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Mon, 06 Nov 1994 08:50:37 GMT\r\n"),
+        ("two-dates", "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\n"),
+        ("two-modified", "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nDate: Sun, 06 Nov 1994 08:50:37 GMT\r\n"),
+    ] {
+        let (base, seen) = interrupt_then(headers, |_| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n123456".to_vec()
+        });
+        let dir = temp_dir(&format!("modified-{case}"));
+        let (d, e) = interrupted_download(&dir, &base).await;
+        d.clone().resume(e.id.clone(), request(&base)).await.unwrap();
+        wait_for(&d, &e.id, DownloadState::Done).await;
+        assert_eq!(std::fs::read(e.path).unwrap(), b"123456", "{case}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "{case}");
+        assert_eq!(seen[1].header("range"), None);
+        assert_eq!(seen[1].header("if-range"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn interrupted_full_replacement_switches_validator_kinds() {
+    for (case, initial, old, replacement, new) in [
+        ("tag-to-date", V1, "\"v1\"", DATED, MODIFIED),
+        ("date-to-tag", DATED, MODIFIED, V1, "\"v1\""),
+    ] {
+        let (base, seen) = interrupt_then(initial, move |s| {
+            if s.header("if-range") == Some(old) {
+                return format!("HTTP/1.1 200 OK\r\n{replacement}Content-Length: 6\r\nConnection: close\r\n\r\n12").into_bytes();
+            }
+            format!("HTTP/1.1 206 Partial\r\n{replacement}Content-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\n3456").into_bytes()
+        });
+        let dir = temp_dir(case);
+        let (d, e, db) = interrupted_on_disk(&dir, &base).await;
+        d.clone()
+            .resume(e.id.clone(), request(&base))
+            .await
+            .unwrap();
+        wait_for(&d, &e.id, DownloadState::Failed).await;
+        assert_eq!(std::fs::read(format!("{}.part", e.path)).unwrap(), b"12");
+        let saved = stored_source(&db);
+        assert_eq!(
+            saved["part_etag"].as_str(),
+            (replacement == V1).then_some(new)
+        );
+        assert_eq!(
+            saved["part_modified"].as_str(),
+            (replacement == DATED).then_some(new)
+        );
+        d.clone()
+            .resume(e.id.clone(), request(&base))
+            .await
+            .unwrap();
+        wait_for(&d, &e.id, DownloadState::Done).await;
+        assert_eq!(std::fs::read(e.path).unwrap(), b"123456");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1].header("range"), Some("bytes=3-"));
+        assert_eq!(seen[1].header("if-range"), Some(old));
+        assert_eq!(seen[2].header("range"), Some("bytes=2-"));
+        assert_eq!(seen[2].header("if-range"), Some(new));
+        drop(db);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn replacement_with_the_same_size_never_splices_two_versions() {
     for (case, old, partial_tag) in [
