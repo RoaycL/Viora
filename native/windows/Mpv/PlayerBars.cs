@@ -345,7 +345,7 @@ internal sealed class PlayerAdjuster : Grid
                 }, 14),
             },
         };
-        _glass = PlayerUi.Glass(24, new Thickness(32, 24, 32, 20), column);
+        _glass = PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(32, 24, 32, 20), column));
         _glass.HorizontalAlignment = HorizontalAlignment.Center;
         _glass.VerticalAlignment = VerticalAlignment.Top;
         Children.Add(_glass);

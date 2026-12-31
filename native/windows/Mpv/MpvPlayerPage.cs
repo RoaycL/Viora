@@ -95,7 +95,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private readonly Border _toast;
     private readonly TextBlock _toastText = PlayerUi.Text(20);
     private readonly Border _toastMark = new() { Width = 24, Height = 24, VerticalAlignment = VerticalAlignment.Center };
-    private readonly PlayerMenu _menu = new();
+    private readonly PlayerMenu _menu = new() { OverVideo = true };
     private PlayerAdjuster? _adjuster;
 
     private readonly DispatcherQueueTimer _tick, _report, _toastTimer, _seekTimer, _countdownTimer, _volumeTimer;
@@ -166,12 +166,12 @@ internal sealed partial class MpvPlayerPage : Grid
             words.View.Padding = new Thickness(20, 0, 20, 0);
         }
 
-        _seekGlass = PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } });
+        _seekGlass = PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(36, 20, 36, 20), new StackPanel { Spacing = 16, Children = { _seekThumb, _seekText } }));
         _seekText.HorizontalAlignment = HorizontalAlignment.Center;
         _info = BuildInfo();
         _seekBar.InfoPanel = _info;
         _error = BuildError();
-        _toast = PlayerUi.Note(_toastText, _toastMark);
+        _toast = PlayerUi.Frost(PlayerUi.Note(_toastText, _toastMark));
 
         DispatcherQueueTimer Timer(double ms, Action run, bool repeat)
         {
@@ -190,6 +190,8 @@ internal sealed partial class MpvPlayerPage : Grid
 
         Build();
         WireInput();
+        // Layout runs whenever a frosted surface appears, moves or goes: keep the blur under them.
+        LayoutUpdated += (_, _) => UpdateBlur();
         ShowVolume();
         ApplyDanmakuStyle();
         Loaded += (_, _) => Focus(FocusState.Programmatic);
@@ -352,7 +354,7 @@ internal sealed partial class MpvPlayerPage : Grid
             Content = body, IsTabStop = false, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
-        var glass = PlayerUi.Glass(24, new Thickness(28), scroll);
+        var glass = PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(28), scroll));
         glass.Width = 620;
         // Let clicks reach the video unless a short window really needs scrolling.
         glass.IsHitTestVisible = false;
@@ -371,7 +373,7 @@ internal sealed partial class MpvPlayerPage : Grid
         var advice = PlayerUi.Text(20, color: PlayerUi.TextSecondary);
         advice.Text = "可能是线路不通或格式不受支持：可以在「播放资源」里换一个版本，或在资源库里对这台服务器测速 / 切换线路后重试。";
         advice.TextWrapping = TextWrapping.Wrap;
-        var glass = PlayerUi.Glass(24, new Thickness(44), new StackPanel
+        var glass = PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(44), new StackPanel
         {
             Spacing = 16,
             Children =
@@ -383,7 +385,7 @@ internal sealed partial class MpvPlayerPage : Grid
                     Children = { PlayerUi.Pill("重试", true, Retry), PlayerUi.Pill("返回", false, Close) },
                 },
             },
-        });
+        }));
         glass.MaxWidth = 900;
         return glass;
     }
@@ -538,7 +540,7 @@ internal sealed partial class MpvPlayerPage : Grid
         var message = PlayerUi.Text(20, color: PlayerUi.TextSecondary);
         message.Text = $"已经连续自动播放了 {_streak} 集";
         message.Margin = new Thickness(0, 12, 0, 32);
-        _still = PlayerUi.Glass(24, new Thickness(40, 36, 40, 32), new StackPanel
+        _still = PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(40, 36, 40, 32), new StackPanel
         {
             Children =
             {
@@ -549,7 +551,7 @@ internal sealed partial class MpvPlayerPage : Grid
                     Children = { PlayerUi.Pill("退出播放", false, Close), PlayerUi.Pill("继续观看", true, () => AnswerStill(true)) },
                 },
             },
-        });
+        }));
         (_still.Width, _still.HorizontalAlignment, _still.VerticalAlignment) = (640, HorizontalAlignment.Center, VerticalAlignment.Center);
         _design.Children.Add(_still);
         ShowOsd();
@@ -699,6 +701,7 @@ internal sealed partial class MpvPlayerPage : Grid
             if (hz > 0) _refreshFailed = !mpv.Interpolate(hz);
             var renderer = _renderer = new MpvRenderer(mpv, Math.Max(16, (int)(_video.ActualWidth * _video.CompositionScaleX)),
                 Math.Max(16, (int)(_video.ActualHeight * _video.CompositionScaleY)), _enhanced);
+            _blurAreas = [];
             renderer.HdrFailed += () => DispatcherQueue.TryEnqueue(() =>
             {
                 if (_closed || !ReferenceEquals(renderer, _renderer)) return;
@@ -1263,6 +1266,41 @@ internal sealed partial class MpvPlayerPage : Grid
         finally
         {
             Marshal.Release(native);
+        }
+    }
+
+    private IReadOnlyList<MpvBlur.Area> _blurAreas = [];
+
+    /// <summary>Tells the renderer where the frosted surfaces are, in swap chain pixels, when that changed.</summary>
+    private void UpdateBlur()
+    {
+        if (_renderer is not { } renderer || _closed) return;
+        var areas = new List<MpvBlur.Area>();
+        if (_video.ActualWidth >= 1 && !_mini)
+        {
+            double sx = _video.CompositionScaleX, sy = _video.CompositionScaleY;
+            foreach (var glass in PlayerUi.Frosted)
+            {
+                if (glass.ActualWidth < 1 || glass.ActualHeight < 1 || !Shows(glass)) continue;
+                var at = glass.TransformToVisual(_video).TransformBounds(new Rect(0, 0, glass.ActualWidth, glass.ActualHeight));
+                var scale = at.Width / glass.ActualWidth;
+                areas.Add(new MpvBlur.Area((int)Math.Round(at.X * sx), (int)Math.Round(at.Y * sy),
+                    (int)Math.Round(at.Width * sx), (int)Math.Round(at.Height * sy), (int)Math.Round(glass.CornerRadius.TopLeft * scale * sx)));
+            }
+        }
+        if (areas.SequenceEqual(_blurAreas)) return;
+        _blurAreas = areas;
+        renderer.Blur(areas);
+
+        // Shown on this page: it and every parent up to the page are visible.
+        bool Shows(FrameworkElement element)
+        {
+            for (DependencyObject? at = element; at is not null; at = VisualTreeHelper.GetParent(at))
+            {
+                if (ReferenceEquals(at, this)) return true;
+                if (at is UIElement { Visibility: Visibility.Collapsed } or UIElement { Opacity: < 0.01 }) return false;
+            }
+            return false;
         }
     }
 

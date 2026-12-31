@@ -248,7 +248,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
             CornerRadius = new CornerRadius(24), Background = PlayerUi.Brush(0x9910141C),
             Padding = new Thickness(22, 14, 22, 20), Child = body,
         };
-        Children.Add(PlayerUi.Glass(24, new Thickness(0), surface));
+        Children.Add(PlayerUi.Frost(PlayerUi.Glass(24, new Thickness(0), surface)));
         Unloaded += (_, _) => Detach();
         Show();
         if (more is not null) _ = Watch(more);

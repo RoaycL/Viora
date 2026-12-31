@@ -122,6 +122,27 @@ internal static class PlayerUi
         };
     }
 
+    private static readonly System.Collections.Generic.HashSet<Border> s_frosted = [];
+
+    /// <summary>
+    /// Makes a <see cref="Glass"/> or <see cref="Popup"/> surface that sits over the video see-through.
+    /// An AcrylicBrush can't blur the video: the SwapChainPanel's picture is composed outside XAML, so
+    /// acrylic over it samples nothing and shows a flat dark tint. Over the video the surface is only a
+    /// light tint, and the player blurs the picture under every frosted surface on screen
+    /// (<see cref="Frosted"/>, <see cref="MpvBlur"/>).
+    /// </summary>
+    public static Border Frost(Border glass)
+    {
+        glass.Background = Brush(0x6B101217);
+        if (glass.Child is Border inner && inner.Background is AcrylicBrush) inner.Background = null;
+        glass.Loaded += (_, _) => s_frosted.Add(glass);
+        glass.Unloaded += (_, _) => s_frosted.Remove(glass);
+        return glass;
+    }
+
+    /// <summary>Every frosted surface currently in a window (UI thread only).</summary>
+    public static System.Collections.Generic.IReadOnlyCollection<Border> Frosted => s_frosted;
+
     /// <summary>The border of a <see cref="Popup"/> whose Child is the content passed in.</summary>
     public static Border PopupContent(Border popup) => (Border)popup.Tag;
 

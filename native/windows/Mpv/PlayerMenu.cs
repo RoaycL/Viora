@@ -68,6 +68,8 @@ internal sealed class PlayerMenu : Grid
     private readonly List<Level> _levels = [];
 
     public event Action? Closed;
+    /// <summary>Over the player's video: the surfaces are frosted by the renderer instead of acrylic.</summary>
+    public bool OverVideo { get; init; }
     public bool IsOpen => _levels.Count > 0;
 
     public void RefreshPanel(Action<PlayerControlPanel> build)
@@ -202,6 +204,7 @@ internal sealed class PlayerMenu : Grid
     private Border Place(Level level, UIElement body, Thickness padding, double radius)
     {
         var glass = PlayerUi.Popup(radius, padding, body);
+        if (OverVideo) PlayerUi.Frost(glass);
         var width = level.Width > 0 ? level.Width : _width;
         glass.Width = width;
         var limit = ReferenceEquals(level, _levels[0]) ? _rootHeight : ActualHeight - 2 * Edge;
