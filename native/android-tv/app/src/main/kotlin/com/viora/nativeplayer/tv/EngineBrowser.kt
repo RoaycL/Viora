@@ -204,6 +204,11 @@ internal class EngineBrowser(
     internal val lineSamples = ConcurrentHashMap<String, LineSample>()
     /** Tested since the start, and no line answered. */
     internal val offline: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    /** Servers skipped because they stopped answering, and when to check them again (EngineReachability.kt). */
+    internal val reach = uniffi.viora_engine.ServerReachability()
+    internal val recheckStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val rechecking = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal val foregroundCheckAt = java.util.concurrent.atomic.AtomicLong(0)
 
     /** Server id to password, for the sync payload and merge. */
     private fun passwords(): HashMap<String, String> = HashMap<String, String>().apply {
@@ -570,6 +575,9 @@ internal class EngineBrowser(
                 next.close()
                 if (failure is CancellationException) throw failure
                 Log.i("VioraEngine", "restore: ${failure.javaClass.simpleName}")
+                unreached(id, failure, "restore")
+                // A server that is down must not be asked for a password login as well.
+                if (reachFailure(failure)) return null
             }
         }
         val password = synchronized(serverWrites) {
@@ -592,6 +600,7 @@ internal class EngineBrowser(
             next.close()
             if (failure is CancellationException || failure is FormException) throw failure
             Log.i("VioraEngine", "sign-in: ${failure.javaClass.simpleName}")
+            unreached(id, failure, "login")
             null
         }
     }

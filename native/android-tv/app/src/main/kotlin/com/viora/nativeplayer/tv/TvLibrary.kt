@@ -144,7 +144,7 @@ internal class LibraryPage(app: EngineTvActivity) : TvPage(app) {
         val line = active ?: reachable.firstOrNull()
         val note = if (line == null) (if (s.lines.size > 1) "${s.lines.size} 条线路 · 未连通" else "未连通")
             else listOfNotNull(line.name, if (line.proxied) "代理" else "直连", line.latencyMs?.let { "${it}ms" }, "自动".takeIf { active == null && s.lines.size > 1 }).joinToString(" · ")
-        val dot = if (s.id in browser.offline || s.lines.isEmpty()) Tv.BAD else if (reachable.isEmpty()) Tv.MUTED else if (active != null && active.latencyMs == null) Tv.WARN else Tv.OK
+        val dot = if (s.id in browser.offline || browser.unreachable(s.id) || s.lines.isEmpty()) Tv.BAD else if (reachable.isEmpty()) Tv.MUTED else if (active != null && active.latencyMs == null) Tv.WARN else Tv.OK
         contentDescription = "${nameOf(s)}，${kindName(s.kind)}，$note"
         val (from, to) = tint(s.kind)
         addView(FrameLayout(app).apply {
