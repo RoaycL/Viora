@@ -1,6 +1,7 @@
 package com.viora.nativeplayer.tv
 
 import android.app.AlertDialog
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.ScrollView
@@ -58,7 +59,9 @@ internal fun Stage.chooseDownload(choices: DownloadChoices, accept: (DownloadSel
         }
         marks.forEach { it() }
         if (choices.comments) list.addView(SwitchLine(context, "保存弹幕", choices.danmaku) { choices.danmaku = it }, linear(FILL, top = if (list.childCount == 0) 0 else 24))
-        addView(LimitedScroll(context, 640).apply { addView(list, frame(FILL)) }, linear(FILL, top = 20))
+        // The sheet lets focused buttons glow over its edge; the frame keeps a long list off the buttons below.
+        val scroll = LimitedScroll(context, 700).apply { addView(list, frame(FILL)) }
+        addView(FrameLayout(context).apply { addView(scroll, frame(FILL)) }, linear(FILL, top = 20))
         val start = PillButton(context, "开始下载", Icon.DOWNLOAD) { close(); accept(choices.selection()) }
         addView(buttons(PillButton(context, "取消", onPress = close), start))
         start
