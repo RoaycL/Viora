@@ -40,6 +40,10 @@ internal static class PlayerRulesTest
         check(PlayerRules.Volume(1, 1.05, held: true) == 1 && PlayerRules.Volume(1.98, 2.5, held: false) == 2, "a held key stays at 100%, the top is 200%");
         check(PlayerRules.StepRate(1, 1) == 1.25 && PlayerRules.StepRate(3, 1) == 3 && PlayerRules.StepRate(0.5, -1) == 0.5, "speed steps stay in range");
         check(PlayerRules.Clock(3723) == "1:02:03" && PlayerRules.Clock(63) == "01:03", "clock");
+        check(PlayerRules.FitsIn(709_000, 2_054_000) && PlayerRules.FitsIn(709_000, null) && PlayerRules.FitsIn(0, 20_000),
+            "a hand-picked version of another length keeps the current time");
+        check(!PlayerRules.FitsIn(2_030_000, 2_054_000) && !PlayerRules.FitsIn(2_900_000, 2_054_000) && !PlayerRules.FitsIn(-1, null),
+            "a time at or near the version's end starts it from the beginning");
         check(PlayerRules.Clock(long.MaxValue / 1000d) == "00:00" && PlayerRules.Clock(double.PositiveInfinity) == "00:00",
             "malformed remote durations do not overflow the player or the downloads page");
         check(PlayerRules.DownloadStatus(0, 72) == "已缓冲 1 分 12 秒" && PlayerRules.DownloadStatus(0, 1) == "0 KB/s", "a full buffer is not a lost connection");

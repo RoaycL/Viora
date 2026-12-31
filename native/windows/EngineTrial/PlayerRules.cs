@@ -150,6 +150,13 @@ internal static class PlayerRules
 
     public static string Rate(double rate) => rate.ToString("0.##", CultureInfo.InvariantCulture);
 
+    /// <summary>
+    /// Whether a hand-picked version can start at this time: before its end, with
+    /// room to watch. An unknown length can only be found out by playing.
+    /// </summary>
+    public static bool FitsIn(long positionMs, long? runtimeMs) =>
+        positionMs >= 0 && (runtimeMs is not > 0 || positionMs < runtimeMs.Value - 30_000);
+
     /// <summary>1:02:03 or 02:03.</summary>
     public static string Clock(double seconds)
     {

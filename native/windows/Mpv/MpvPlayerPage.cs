@@ -1087,11 +1087,15 @@ internal sealed partial class MpvPlayerPage : Grid
             }
             at = RecoveryPosition(old);
             var restart = false;
+            var differs = false;
             if (sameTitle && _context is { } from && candidate.Context is { } to)
             {
                 var runtime = to.Source.RuntimeMs is > 0 ? to.Source.RuntimeMs : to.Item.RuntimeMs;
-                restart = !VioraEngineMethods.CompatibleResume(at, Runtime(from), runtime);
-                if (restart && quiet) return false;
+                differs = !VioraEngineMethods.CompatibleResume(at, Runtime(from), runtime);
+                if (differs && quiet) return false;
+                // A version picked by hand keeps the current time even when its length
+                // differs; only a position past its end has nowhere to go.
+                restart = differs && !PlayerRules.FitsIn(at, runtime);
                 candidate = candidate with { StartMs = restart ? 0 : at };
             }
 
@@ -1133,9 +1137,11 @@ internal sealed partial class MpvPlayerPage : Grid
             _clockReady = true;
             UpdateMask();
             Report();
-            AppLog.Write($"operation=playback stage=switch outcome=ok elapsedMs={Environment.TickCount64 - started} restart={restart}");
+            AppLog.Write($"operation=playback stage=switch outcome=ok elapsedMs={Environment.TickCount64 - started} restart={restart} lengthDiffers={differs}");
             if (sameTitle && active.Context is { } context)
-                Toast(restart ? "版本时长不匹配，已从头播放" : $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}");
+                Toast(restart ? "当前进度超出此版本时长，已从头播放"
+                    : differs ? $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}，版本时长不同，进度可能略有偏差"
+                    : $"已切换到 {PlayerRules.Resolution(context.Source)} · {_engine.ServerName(context.ServerId)}");
             else _toast.Visibility = Visibility.Collapsed;
             return true;
         }
