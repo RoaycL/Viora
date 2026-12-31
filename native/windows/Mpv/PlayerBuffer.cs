@@ -24,7 +24,8 @@ internal sealed record PlayerBuffer(int Requested, int Limit, bool? Disk, string
         {
             try
             {
-                if (!set("cache-dir", directory())) reason = "cache-dir";
+                var folder = directory();
+                if (!set("demuxer-cache-dir", folder) || get("demuxer-cache-dir") != folder) reason = "demuxer-cache-dir";
                 else if (!set("cache-on-disk", "yes") || get("cache-on-disk") != "yes") reason = "cache-on-disk";
                 else if (!Back(requested)) reason = "back-budget";
                 else if (!Ahead(requested)) reason = "read-budget";

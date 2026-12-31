@@ -14,6 +14,11 @@ try
     foreach (var mode in new[] { "finish", "copy", "direct" })
         await Check(mode, clip, false);
     await Check("direct", clip, true);
+    // The player has closed its handles. Check the actual files, including
+    // drivers that postpone publishing the length until the last close.
+    var bytes = folder.GetDirectories("disk").Single().GetFiles("*", SearchOption.AllDirectories).Sum(f => f.Length);
+    if (bytes <= 0) throw new InvalidOperationException("No buffered bytes in the selected disk directory");
+    Console.WriteLine($"PASS real disk buffer bytes={bytes} with 256 MiB prefetch fallback on denial");
     // Exercise a new EGL context after the intentional device failure.
     await PictureTest.Run(clip);
 }
@@ -24,7 +29,8 @@ finally
 
 static void WriteClip(string path)
 {
-    // BT.601 limited range red and blue. Swap the two half-planes each second.
+    // BT.601 limited range. Swap colors each second, keeping the edge at
+    // one third so a vertically flipped blur misses the edge completely.
     const int pixels = 128 * 72, fps = 12;
     using var file = File.Create(path);
     var frame = new byte[pixels * 3 / 2];
@@ -38,8 +44,8 @@ static void WriteClip(string path)
 
         void Bands(int start, int length, byte red, byte blue)
         {
-            frame.AsSpan(start, length / 2).Fill(second % 2 == 0 ? red : blue);
-            frame.AsSpan(start + length / 2, length / 2).Fill(second % 2 == 0 ? blue : red);
+            frame.AsSpan(start, length / 3).Fill(second % 2 == 0 ? red : blue);
+            frame.AsSpan(start + length / 3, length - length / 3).Fill(second % 2 == 0 ? blue : red);
         }
     }
 }
@@ -55,12 +61,17 @@ static async Task Check(string mode, string clip, bool enhanced)
     Console.WriteLine($"scale={player.Get("scale")} tone-mapping={player.Get("tone-mapping")}");
     if (enhanced)
     {
-        var disk = PlayerBuffer.Apply(1024, 256, () => PlayerBuffer.WritableDirectory(Path.GetDirectoryName(clip)!), player.Set, player.Get);
+        string DirectoryForTest() => PlayerBuffer.WritableDirectory(Path.Combine(Path.GetDirectoryName(clip)!, "disk"));
+        var disk = PlayerBuffer.Apply(1024, 256, DirectoryForTest, player.Set, player.Get);
         var memory = PlayerBuffer.Apply(1024, 256, () => throw new UnauthorizedAccessException(), player.Set, player.Get);
         Console.WriteLine($"buffer disk={disk.Disk} reason={disk.Failure} fallback={memory.Summary}");
         if (disk.Disk != true || memory is not { Disk: false, Limit: 256 } ||
             player.GetDouble("demuxer-max-bytes") != (256L << 20) || player.GetDouble("demuxer-max-back-bytes") != (64L << 20))
             throw new InvalidOperationException("mpv disk buffer or bounded fallback did not take effect");
+        // Keep this synthetic clip's files only until the test's finally block.
+        if (!player.Set("demuxer-cache-unlink-files", "no") ||
+            PlayerBuffer.Apply(1024, 256, DirectoryForTest, player.Set, player.Get).Disk != true)
+            throw new InvalidOperationException("Could not re-enable disk buffering on the reused player");
     }
     player.Log += Console.WriteLine;
     // The packaged libmpv omits the Y4M demuxer. Use its native raw I420 reader.
@@ -149,26 +160,30 @@ static async Task Check(string mode, string clip, bool enhanced)
                       $"seeks=2 resizes=3 probes={frames.Length} readbacks={frames.Count(f => f.HasValue)}");
 
     // Popup frosted glass: blurred inside the area only, in the right orientation, and gone again after.
-    // The paused frame is blue above y=180 and red below; the area starts just above the edge.
+    // The paused frame is blue above y=120 and red below. Center the area on
+    // that edge, then reflect the area about the midpoint of the picture.
     uint[]? column = null;
     renderer.TestColumn = c => Volatile.Write(ref column, c);
     int Mixed()
     {
         var c = Volatile.Read(ref column) ?? throw new InvalidOperationException("No column read back");
-        return c.Skip(190).Take(70).Count(p => (p & 255) > 50 && (p >> 16 & 255) > 50);
+        return c.Skip(86).Take(68).Count(p => (p & 255) > 50 && (p >> 16 & 255) > 50);
     }
     await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
     var sharp = Mixed();
-    renderer.Blur([new MpvBlur.Area(160, 176, 320, 180, 24)]);
+    renderer.Blur([new MpvBlur.Area(160, 48, 320, 144, 24)]);
     await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
     var soft = Mixed();
+    renderer.Blur([new MpvBlur.Area(160, 168, 320, 144, 24)]);
+    await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
+    var outside = Mixed();
     renderer.Blur(null);
     await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
     var cleared = Mixed();
     renderer.TestColumn = null;
-    if (sharp > 2 || soft < 8 || cleared > 2)
-        throw new InvalidOperationException($"Popup blur wrong: mixed rows sharp={sharp} blurred={soft} cleared={cleared}");
-    Console.WriteLine($"PASS popup blur requested={mode} mixed rows {sharp} → {soft} → {cleared}");
+    if (soft < sharp + 8 || Math.Abs(outside - sharp) > 1 || Math.Abs(cleared - sharp) > 1)
+        throw new InvalidOperationException($"Popup blur wrong: mixed rows sharp={sharp} blurred={soft} outside={outside} cleared={cleared}");
+    Console.WriteLine($"PASS popup blur requested={mode} mixed rows {sharp} → {soft} → {outside} → {cleared}");
 
     if (mode == "finish") await SubtitleTrackTest.Run(player, clip);
     if (mode == "direct" && enhanced)

@@ -22,7 +22,7 @@ internal static class PlayerDiagnosticsTest
         var refused = PlayerBuffer.Apply(1024, 256, () => throw new UnauthorizedAccessException(), Set, Get);
         check(refused is { Disk: false, Limit: 256, Failure: "directory" } &&
             Get("demuxer-max-bytes") == "268435456", "a reused disk player cannot inherit 2 GiB in RAM on a directory failure");
-        foreach (var rejected in new[] { "cache-dir", "cache-on-disk", "demuxer-max-back-bytes", "demuxer-max-bytes", "readback" })
+        foreach (var rejected in new[] { "demuxer-cache-dir", "directory-readback", "cache-on-disk", "demuxer-max-back-bytes", "demuxer-max-bytes", "readback" })
         {
             writes.Clear();
             bool once = true;
@@ -31,7 +31,8 @@ internal static class PlayerDiagnosticsTest
                 if (!once || key != rejected) return Set(key, value);
                 once = false;
                 return false;
-            }, key => rejected == "readback" && Get(key) == "yes" ? null : Get(key));
+            }, key => rejected == "directory-readback" && key == "demuxer-cache-dir" ? "old-folder"
+                : rejected == "readback" && Get(key) == "yes" ? null : Get(key));
             check(result is { Disk: false, Limit: 256, Failure: not null } && Get("cache-on-disk") == "no"
                 && Get("demuxer-max-bytes") == "268435456" && Get("demuxer-max-back-bytes") == "67108864",
                 $"unconfirmed {rejected} rolls back both playback buffer budgets");
