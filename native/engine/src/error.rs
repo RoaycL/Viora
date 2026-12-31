@@ -153,10 +153,19 @@ mod status_tests {
     #[test]
     fn gateway_errors_mean_unreachable() {
         for s in [502, 520, 522, 523, 524, 530] {
-            assert!(matches!(check_status(s), Err(EngineError::Transport(_))), "{s}");
+            assert!(
+                matches!(check_status(s), Err(EngineError::Transport(_))),
+                "{s}"
+            );
         }
-        assert!(matches!(check_status(500), Err(EngineError::ServerError(_))));
-        assert!(matches!(check_status(503), Err(EngineError::ServerError(_))));
+        assert!(matches!(
+            check_status(500),
+            Err(EngineError::ServerError(_))
+        ));
+        assert!(matches!(
+            check_status(503),
+            Err(EngineError::ServerError(_))
+        ));
         assert!(matches!(check_status(504), Err(EngineError::Timeout(_))));
         assert!(check_status(204).is_ok());
     }
