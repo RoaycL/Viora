@@ -133,7 +133,7 @@ impl EmbyClient {
             return Ok(None);
         }
         let user = self.user_id()?;
-        if !valid_id(user) {
+        if !valid_id(&user) {
             return Err(Error::InvalidArgument("invalid trailer user_id".into()));
         }
         let policy = parental::active();
@@ -153,7 +153,7 @@ impl EmbyClient {
             )
         } else {
             (
-                format!("/Users/{}/Items/{item_id}/LocalTrailers", encode(user)),
+                format!("/Users/{}/Items/{item_id}/LocalTrailers", encode(&user)),
                 vec![
                     (
                         "Fields",

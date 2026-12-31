@@ -704,7 +704,12 @@ impl Store {
             ));
         }
         let mut db = self.conn();
-        let tx = db.transaction().map_err(storage)?;
+        // Immediate: it reads before it writes, and a deferred transaction
+        // can't take the write lock once another connection committed (WAL
+        // answers SQLITE_BUSY at once, without the busy timeout).
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
         let previous: HashMap<String, String> = {
             let mut stmt = tx
                 .prepare("SELECT server_id, account FROM index_accounts")
@@ -1340,7 +1345,7 @@ pub async fn sync_index(
         || full_at.is_none_or(|t| t > started || started.saturating_sub(t) > FULL_EVERY_MS);
     let mut writer =
         IndexWriter::new(&store, &server_id, sync_id).inspect_err(|e| failed("begin", e))?;
-    let read = async {
+    let read = crate::index_gate::syncing(async {
         let mut sink = |page: Vec<MediaItem>| writer.page(page);
         if let Some(since) = synced.filter(|s| !due && (0..=started).contains(s)) {
             if client
@@ -1359,7 +1364,7 @@ pub async fn sync_index(
                 .map_err(|e| ("items", e))?;
         }
         Ok::<_, (&str, Error)>(true)
-    }
+    })
     .await;
     drop(client);
     let full = match read {

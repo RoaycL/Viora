@@ -15,12 +15,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.viora_engine.EngineException
-import uniffi.viora_engine.LineProbe
 import uniffi.viora_engine.ServerRecord
-import uniffi.viora_engine.probeLines
 
 private const val RECHECK_TICK_MS = 5_000L
-private const val RECHECK_TIMEOUT_MS = 5_000u
 private const val FOREGROUND_RECHECK_MS = 60_000L
 
 /** What the offline state was measured for: an edited server starts over. */
@@ -102,14 +99,13 @@ private suspend fun EngineBrowser.recheck(id: String) {
         reach.forget(id)
         return
     }
-    val saved = savedSession(id)
-    suspend fun answers(user: String?, token: String?) = try {
-        probeLines(LineProbe(record.kind, record.username, record.lines, settings.proxyBase, user, token, RECHECK_TIMEOUT_MS), identityFor(record))
-            .any { it.latencyMs != null }
-    } catch (_: EngineException) {
-        false
+    // A full speed test, like the stable app's: the lines' times are saved, so the next sign-in
+    // goes to a line that answers (away from home the LAN address fails, the public one works).
+    // It reports back or still offline itself.
+    try {
+        probe(id)
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        unreached(id, EngineException.Timeout("recheck"), "recheck")
     }
-    // An expired saved sign-in reads as "no line works": the addresses alone then.
-    val up = answers(saved?.first, saved?.second) || (saved != null && answers(null, null))
-    if (up) reached(id, "recheck") else unreached(id, EngineException.Timeout("recheck"), "recheck")
 }

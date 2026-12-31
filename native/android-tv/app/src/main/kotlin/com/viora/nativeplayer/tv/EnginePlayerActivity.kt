@@ -173,6 +173,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The stable app's IndexSyncGate: background index sync waits while a video plays.
+        uniffi.viora_engine.holdIndexSync()
         browser = TvEngine.of(this)
         images = PosterLoader(this, scope)
         stage = Stage(this, touchPlayer = !intent.getBooleanExtra(TV_SESSION, false) && isTouchDevice()).apply { root.setBackgroundColor(0) }
@@ -1681,6 +1683,7 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     }
 
     override fun onDestroy() {
+        uniffi.viora_engine.releaseIndexSync()
         sleepTimer.clear()
         segmentSession?.close()
         segmentSession = null

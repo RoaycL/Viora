@@ -71,7 +71,7 @@ pub struct FnosClient {
     identity: ClientIdentity,
     username: String,
     /// Kept in memory only, to sign in again once when the token expires.
-    password: Option<String>,
+    password: Mutex<Option<String>>,
     session: Mutex<Option<Session>>,
     http: reqwest::Client,
     /// Season guid → series guid (an episode only names its season).
@@ -96,7 +96,7 @@ impl FnosClient {
             base,
             identity,
             username: username.trim().to_owned(),
-            password: None,
+            password: Mutex::new(None),
             session: Mutex::new(None),
             http,
             season_series: Mutex::new(HashMap::new()),
@@ -115,13 +115,18 @@ impl FnosClient {
     pub fn set_session(&mut self, user_id: &str, token: &str) {
         let session = self.session.get_mut().expect("lock");
         if session.as_ref().is_some_and(|s| s.user_id != user_id) {
-            self.password = None;
+            *self.password.get_mut().expect("lock") = None;
         }
         *session = Some(Session {
             user_id: user_id.to_owned(),
             token: token.to_owned(),
             device_id: self.identity.install_id.clone(),
         });
+    }
+
+    /// The password to sign in again with when a restored token expires.
+    pub fn remember_password(&self, password: &str) {
+        *self.password.lock().expect("lock") = (!password.is_empty()).then(|| password.to_owned());
     }
 
     pub fn session(&self) -> Option<Session> {
@@ -226,13 +231,14 @@ impl FnosClient {
                     let Some(previous) = self.session().filter(|s| s.token == token) else {
                         continue;
                     };
-                    let password = self.password.as_deref().ok_or_else(|| {
-                        Error::AuthRejected(format!(
-                            "{}: token expired and no password to sign in again",
-                            what()
-                        ))
-                    })?;
-                    let refreshed = self.sign_in(password).await?;
+                    let password =
+                        self.password.lock().expect("lock").clone().ok_or_else(|| {
+                            Error::AuthRejected(format!(
+                                "{}: token expired and no password to sign in again",
+                                what()
+                            ))
+                        })?;
+                    let refreshed = self.sign_in(&password).await?;
                     // Other calls (including indexing) still hold the old account.
                     // Only an explicit login may change its owner.
                     if refreshed.user_id != previous.user_id {
@@ -309,7 +315,7 @@ impl FnosClient {
             }
             other => (other?, password),
         };
-        self.password = Some(password.to_owned());
+        *self.password.get_mut().expect("lock") = Some(password.to_owned());
         *self.session.get_mut().expect("lock") = Some(session.clone());
         Ok(session)
     }
@@ -555,6 +561,9 @@ impl FnosClient {
         let mut seen = HashSet::new();
         let (mut offset, mut expected_total, mut page) = (0, -1, 1);
         loop {
+            if page > 1 {
+                crate::index_gate::between_pages().await;
+            }
             let mut d = self
                 .post(path, Self::list_query(library_id, page, PAGE_SIZE))
                 .await?;
