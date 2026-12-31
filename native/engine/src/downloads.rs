@@ -1,7 +1,7 @@
 //! Offline downloads, same behaviour as the stable app
 //! (lib/data/download/downloads.dart): the original file (direct stream,
 //! no transcode), one at a time on one connection, pause / resume with
-//! HTTP Range into `<file>.part`, optional speed limit, paused while a
+//! validated HTTP Range into `<file>.part`, optional speed limit, paused while a
 //! player is open and resumed after, and offline progress kept per
 //! download. The list lives in SQLite; the stream address (which may carry
 //! a token) is only held in memory, so after a restart the host passes it
@@ -239,6 +239,101 @@ fn file_len(path: &Path) -> Result<i64, Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(Error::Storage(format!("download metadata: {e}"))),
     }
+}
+
+// If-Range requires a strong entity tag. Don't put a weak tag, a list of
+// tags, or an unbounded header from the server into the saved job.
+fn strong_etag(value: &str) -> bool {
+    (3..=1024).contains(&value.len())
+        && value.starts_with('"')
+        && value.ends_with('"')
+        && value[1..value.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"')
+}
+
+fn response_etag(response: &reqwest::Response) -> Option<&str> {
+    let mut tags = response.headers().get_all("etag").iter();
+    let tag = tags.next()?.to_str().ok()?;
+    (tags.next().is_none() && strong_etag(tag)).then_some(tag)
+}
+
+fn interrupted(e: reqwest::Error) -> String {
+    format!("连接中断：{}", e.without_url())
+}
+
+// A media endpoint can return a login page or a JSON error with HTTP 200,
+// even as application/octet-stream. Check before truncating an existing part.
+async fn media_head(response: &mut reqwest::Response, start: i64) -> Result<Vec<u8>, String> {
+    let status = response.status().as_u16();
+    let invalid =
+        || format!("HTTP {status} 返回的是网页、错误信息或播放列表，请检查登录状态和片源");
+    for value in response.headers().get_all("content-type") {
+        let raw = value.to_str().unwrap_or_default();
+        let mime = raw
+            .split_once(';')
+            .map_or(raw, |(m, _)| m)
+            .trim()
+            .to_ascii_lowercase();
+        if mime == "text/html"
+            || mime.ends_with("mpegurl")
+            || ["/xml", "+xml", "/json", "+json"]
+                .iter()
+                .any(|ext| mime.ends_with(ext))
+        {
+            return Err(invalid());
+        }
+    }
+
+    const SNIFF: usize = 512;
+    fn sample(head: &[u8]) -> &[u8] {
+        let bytes = &head[..head.len().min(SNIFF)];
+        bytes
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(bytes)
+            .trim_ascii_start()
+    }
+
+    let mut head = Vec::new();
+    while head.len() < SNIFF {
+        let Some(chunk) = response.chunk().await.map_err(interrupted)? else {
+            break;
+        };
+        head.extend_from_slice(&chunk);
+        // Only buffer ambiguous starts (including a split BOM). Never infer
+        // content from the middle of a validated file.
+        if start > 0
+            || !matches!(
+                sample(&head).first(),
+                None | Some(b'<' | b'{' | b'[' | b'#' | 0xef)
+            )
+        {
+            return Ok(head);
+        }
+    }
+
+    let text = sample(&head);
+    if text.is_empty() {
+        return Err(format!("HTTP {status} 未返回文件内容"));
+    }
+    if matches!(text.first(), Some(b'{' | b'[')) {
+        match serde_json::from_slice::<serde::de::IgnoredAny>(text) {
+            Err(e) if !e.is_eof() => {}
+            _ => return Err(invalid()),
+        }
+    }
+    let markup = text.starts_with(b"<")
+        && text
+            .iter()
+            .all(|b| !b.is_ascii_control() || b.is_ascii_whitespace());
+    if markup
+        || text
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"#extm3u"))
+    {
+        return Err(invalid());
+    }
+    Ok(head)
 }
 
 /// Validate the single open-ended Range *before* opening the part file.
@@ -534,13 +629,16 @@ impl Downloads {
         if inner.active.is_some() || (inner.hold && inner.pause_while_playing) {
             return Ok(());
         }
-        let Some(entry) = self
+        // Keep the validator private to the stored source JSON. Older jobs
+        // have no tag, and older clients ignore the extra field.
+        let Some((entry, part_etag)) = self
             .store
             .conn()
             .query_row(
-                "SELECT * FROM downloads WHERE state = 'queued' ORDER BY added_ms, id LIMIT 1",
+                "SELECT *, json_extract(source, '$.part_etag') AS part_etag FROM downloads
+                 WHERE state = 'queued' ORDER BY added_ms, id LIMIT 1",
                 [],
-                Self::row,
+                |r| Ok((Self::row(r)?, r.get::<_, Option<String>>("part_etag")?)),
             )
             .optional()
             .map_err(storage)?
@@ -570,7 +668,7 @@ impl Downloads {
             let result = tokio::select! {
                 biased;
                 _ = rx => Err("已暂停".to_owned()),
-                r = this.run(&entry, &request) => r,
+                r = this.run(&entry, &request, part_etag.as_deref()) => r,
             };
             let error = {
                 let mut inner = this.lock();
@@ -610,29 +708,62 @@ impl Downloads {
         Ok(())
     }
 
-    async fn run(&self, entry: &DownloadEntry, request: &PlaybackRequest) -> Result<i64, String> {
+    async fn run(
+        &self,
+        entry: &DownloadEntry,
+        request: &PlaybackRequest,
+        part_etag: Option<&str>,
+    ) -> Result<i64, String> {
         let part_path = part(&entry.path);
-        let mut start = file_len(&part_path).map_err(|e| e.to_string())?;
-        let get = |from: i64| {
+        let offset = file_len(&part_path).map_err(|e| e.to_string())?;
+        let validator = part_etag.filter(|v| offset > 0 && strong_etag(v));
+        let get = |etag: Option<&str>| {
             let mut req = self.http.get(&request.url);
             for h in &request.headers {
                 req = req.header(&h.name, &h.value);
             }
-            if from > 0 {
-                req = req.header("Range", format!("bytes={from}-"));
+            if let Some(tag) = etag {
+                req = req
+                    .header("Range", format!("bytes={offset}-"))
+                    .header("If-Range", tag);
             }
             req.send()
         };
         let sent = |r: reqwest::Result<reqwest::Response>| {
             r.map_err(|e| format!("连接失败：{}", e.without_url()))
         };
-        let mut response = sent(get(start).await)?;
-        // 416 never authenticates a local prefix, even if the sizes match.
-        if start > 0 && response.status() == 416 {
-            start = 0;
-            response = sent(get(0).await)?;
+        let mut response = sent(get(validator).await)?;
+        // Some servers ignore If-Range and return 206 for a different file.
+        // A 416 never authenticates a local prefix, even if the sizes match.
+        let mut from = if validator.is_some() { offset } else { 0 };
+        if from > 0
+            && (response.status() == 416
+                || response.status() == 206 && response_etag(&response) != validator)
+        {
+            drop(response);
+            from = 0;
+            response = sent(get(None).await)?;
         }
-        let (start, total) = download_span(&response, start, entry.total)?;
+        // A full replacement can have a new length. Only the original media
+        // size is authoritative for it, not a previous HTTP Content-Length.
+        let expected = if response.status() == 200 {
+            entry.source.size
+        } else {
+            entry.total
+        };
+        let (start, total) = download_span(&response, from, expected)?;
+        let mut first = Some(media_head(&mut response, start).await?);
+        if offset > 0 && start == 0 {
+            let reason = if validator.is_none() {
+                "no_validator"
+            } else {
+                "range_not_confirmed"
+            };
+            log::emit(
+                Level::Info,
+                &format!("operation=download stage=resume outcome=restart reason={reason}"),
+            );
+        }
         let mut received = start;
         let mut file = {
             let mut inner = self.lock();
@@ -642,16 +773,29 @@ impl Downloads {
                 .filter(|a| a.cancel.is_some())
                 .ok_or("已暂停")?;
             let file = std::fs::OpenOptions::new()
-                .create(true)
+                .create(start == 0)
                 .write(true)
                 .append(start > 0)
                 .truncate(start == 0)
                 .open(&part_path)
                 .map_err(|e| format!("无法写入文件：{e}"))?;
+            if start > 0
+                && file
+                    .metadata()
+                    .map_err(|e| format!("无法读取临时文件：{e}"))?
+                    .len()
+                    != start as u64
+            {
+                return Err("临时文件长度发生变化，请重新下载".into());
+            }
             active.received = received;
             active.total = total;
-            self.set_progress(&entry.id, received, total)
-                .map_err(|e| e.to_string())?;
+            // An old .part has already been truncated. Bind the new tag
+            // before writing any bytes so a restart cannot mix versions.
+            self.store.conn().execute(
+                "UPDATE downloads SET received=?2, total=?3, source=json_set(source,'$.part_etag',?4) WHERE id=?1",
+                rusqlite::params![entry.id, received, total, response_etag(&response)]
+            ).map_err(|e| e.to_string())?;
             file
         };
         let mut last_notify = Instant::now();
@@ -659,11 +803,10 @@ impl Downloads {
         let mut clock = Instant::now();
         let mut got: u64 = 0;
         let mut base_limit = self.lock().speed_limit;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("连接中断：{}", e.without_url()))?
-        {
+        while let Some(chunk) = match first.take() {
+            Some(head) => Some(head.into()),
+            None => response.chunk().await.map_err(interrupted)?,
+        } {
             received = received
                 .checked_add(chunk.len() as i64)
                 .filter(|&n| total.is_none_or(|t| n <= t))
@@ -731,7 +874,8 @@ impl Downloads {
         self.store
             .conn()
             .execute(
-                "UPDATE downloads SET state = 'done', error = NULL, received = ?2, total = ?2 WHERE id = ?1",
+                "UPDATE downloads SET state = 'done', error = NULL, received = ?2, total = ?2,
+                 source=json_remove(source,'$.part_etag') WHERE id = ?1",
                 rusqlite::params![entry.id, size],
             )
             .map_err(|e| e.to_string())?;

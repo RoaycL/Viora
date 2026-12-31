@@ -155,8 +155,10 @@ internal sealed partial class EngineTrialSession
             return PreloadResult.Failed;
         }
         if (!warm) return PreloadResult.Metadata;
-        var sources = info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), episode, s)).ToArray();
-        var selected = SelectSource(info, PlayerRules.EpisodeSourceId(previous, info.Sources));
+        var name = ServerName(server);
+        var kind = KindOf(server);
+        var sources = info.Sources.Select(s => new PlayerSource(server, name, kind, episode, s)).ToArray();
+        var selected = SelectSource(info, PlayerRules.EpisodeSourceId(previous, sources, Options.Order));
         var first = sources.First(s => ReferenceEquals(s.Source, selected));
         return await Preload(first, ResumeAt(sources, first), cancel, info);
     }

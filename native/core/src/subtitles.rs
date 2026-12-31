@@ -1,5 +1,4 @@
-//! Default text-track choice. Keep the same language aliases, title hints and
-//! tie-breaking as lib/player/subtitle_pick.dart; never alter a manual choice.
+//! Shared subtitle evidence for version ranking and default text-track selection.
 pub(crate) const MAX_BYTES: usize = 64 * 1024;
 const MAX_TRACKS: u16 = 128;
 const MAX_FIELD_BYTES: usize = 256;
@@ -30,41 +29,76 @@ fn zh_tag(title: &str, tags: &[&str]) -> bool {
     })
 }
 
-fn score(pref: i32, language: &str, title: &str) -> u8 {
-    let lang = language.to_lowercase().replace('_', "-");
+/// A dual-language label alone gives no evidence of either language.
+pub struct SubtitleScores {
+    pub simplified: u8,
+    pub traditional: u8,
+    pub english: u8,
+    pub bilingual: bool,
+}
+
+pub fn classify(language: &str, title: &str) -> SubtitleScores {
+    let language = language.trim().to_ascii_lowercase();
+    let mut tags = language.split(['-', '_']);
+    let lang = tags.next().unwrap_or_default();
+    let zh = matches!(
+        lang,
+        "chi" | "zho" | "zh" | "cmn" | "chs" | "zhs" | "cht" | "zht" | "yue"
+    );
+    let script = if zh { tags.next() } else { None };
     let title = title.to_ascii_lowercase();
     let hints = |words: &[&str]| words.iter().any(|word| title.contains(word));
-    let hant = hints(&["繁", "cht", "big5", "traditional"])
-        || zh_tag(&title, &["tw", "hk", "hant"])
-        || matches!(
-            lang.as_str(),
-            "cht" | "zht" | "zh-tw" | "zh-hk" | "zh-hant" | "zh-mo" | "yue"
-        );
-    // A language code of zh-Hans alone is generic Chinese in the original;
-    // an explicit simplified *title* outranks that code.
-    let hans = hints(&["简", "chs", "gb", "simplified"]) || zh_tag(&title, &["cn", "hans"]);
-    let zh = hans
-        || hant
-        || matches!(
-            lang.as_str(),
-            "chi" | "zho" | "zh" | "chs" | "zhs" | "cmn" | "zh-cn" | "zh-hans" | "zh-sg"
-        )
-        || hints(&["中", "chinese", "国语", "普通话"]);
-    match pref {
-        1 | 2 if hans && hant => 2,
-        1 if hans => 4,
-        1 if zh && !hant => 3,
-        2 if hant => 4,
-        3 if matches!(lang.as_str(), "eng" | "en" | "en-us" | "en-gb")
-            || hints(&["english", "英"]) =>
-        {
-            if zh {
-                1
-            } else {
-                4
-            }
-        }
-        _ => 0,
+    let token = |words: &[&str]| {
+        title
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| words.contains(&word))
+    };
+    let hant = matches!(lang, "cht" | "zht" | "yue")
+        || matches!(script, Some("tw" | "hk" | "mo" | "hant"))
+        || hints(&["繁", "traditional"])
+        || token(&["cht", "big5"])
+        || zh_tag(&title, &["tw", "hk", "mo", "hant"]);
+    // "English [en-GB]" contains a region, not an encoding. Keep a bare
+    // "GB" label only for tracks without a contradictory language.
+    let explicit_hans = hints(&["简", "簡", "simplified"])
+        || token(&["chs", "gbk", "gb2312", "gb18030"])
+        || (title.trim() == "gb" && (zh || matches!(lang, "" | "und")))
+        || zh_tag(&title, &["cn", "sg", "hans"]);
+    let hans = explicit_hans
+        || matches!(lang, "chs" | "zhs")
+        || matches!(script, Some("cn" | "sg" | "hans"));
+    let chinese =
+        zh || hans || hant || hints(&["中", "chinese", "国语", "國語", "普通话", "普通話"]);
+    let english = matches!(lang, "eng" | "en") || hints(&["english", "英"]);
+    SubtitleScores {
+        // Explicit script beats generic Chinese, which in turn beats
+        // conflicting script hints. Keep the original embedded-track tie break.
+        simplified: match (hans, hant) {
+            (true, true) => 1,
+            (true, false) if explicit_hans => 4,
+            (true, false) => 3,
+            (false, false) if chinese => 2,
+            _ => 0,
+        },
+        traditional: match (hant, hans) {
+            (true, false) => 4,
+            (true, true) => 2,
+            _ => 0,
+        },
+        english: match (english, chinese) {
+            (true, false) => 4,
+            (true, true) => 1,
+            _ => 0,
+        },
+        bilingual: hints(&[
+            "双语",
+            "雙語",
+            "中英",
+            "英中",
+            "bilingual",
+            "chs&eng",
+            "cht&eng",
+        ]),
     }
 }
 
@@ -88,7 +122,15 @@ pub(crate) fn pick(pref: i32, mut input: &[u8]) -> Option<i32> {
         // A first embedded score of 4 cannot be beaten, even by another embedded track.
         // Still parse every later field above so malformed packets never produce a decision.
         if matches!(pref, 1..=3) && best != (4, true) {
-            let rank = (score(pref, language, title), external == 0);
+            let scores = classify(language, title);
+            let rank = (
+                match pref {
+                    1 => scores.simplified,
+                    2 => scores.traditional,
+                    _ => scores.english,
+                },
+                external == 0,
+            );
             if rank.0 > 0 && rank > best {
                 decision = 2 + i32::from(index);
                 best = rank;
@@ -181,6 +223,27 @@ mod tests {
         }
         assert_eq!(select(1, &packet(&[(0, "", "zh--cn")])), 0);
         assert_eq!(select(2, &packet(&[(0, "cmn", "")])), 0);
+    }
+
+    #[test]
+    fn region_tags_are_not_encoding_names_and_bilingual_does_not_imply_chinese() {
+        for title in ["English [en-GB]", "en_GB", "GB", "RGB (SDH)"] {
+            let uk = (0, "en-GB", title);
+            assert_eq!(select(1, &packet(&[uk])), 0);
+            assert_eq!(select(3, &packet(&[uk])), 2);
+            assert_eq!(select(1, &packet(&[uk, (0, "zh", "")])), 3);
+        }
+        for title in ["GBK", "[GB18030]", "GB2312"] {
+            assert_eq!(select(1, &packet(&[(0, "und", title)])), 2);
+        }
+        let script = (1, "zh_Hans_CN", "");
+        let generic = (0, "zh", "");
+        let traditional = (0, "zh-Hant-TW", "");
+        assert_eq!(select(1, &packet(&[traditional, generic, script])), 4);
+        assert_eq!(select(2, &packet(&[script, generic, traditional])), 4);
+        let dual = classify("es", "English/Spanish Bilingual");
+        assert!(dual.bilingual);
+        assert_eq!((dual.simplified, dual.traditional), (0, 0));
     }
 
     #[test]

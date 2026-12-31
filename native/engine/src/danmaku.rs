@@ -126,6 +126,9 @@ pub struct DanmakuTarget {
     pub season: Option<i32>,
     pub episode: Option<i32>,
     pub movie: bool,
+    /// The release year of a film. An episode's air date is not the series premiere.
+    #[uniffi(default = None)]
+    pub movie_year: Option<i32>,
 }
 
 /// A manual pick, remembered per series season.
@@ -475,8 +478,36 @@ fn number_from_label(label: &str) -> Option<i32> {
     (!(1900..=2099).contains(&n) || label.trim().len() != 4).then_some(n)
 }
 
+// A preview or extra can mention the main episode without being that episode.
+fn is_extra(label: &str) -> bool {
+    [
+        "预告",
+        "預告",
+        "花絮",
+        "特别篇",
+        "特別篇",
+        "番外",
+        "先导片",
+        "先導片",
+    ]
+    .iter()
+    .any(|tag| label.contains(tag))
+        || label.to_ascii_lowercase().contains("trailer")
+}
+
+fn local_episode(item: &MediaItem) -> Option<i32> {
+    let label = number_from_label(&item.name);
+    match item.episode_number {
+        Some(n) if n > 0 && label.is_none_or(|l| l == n) => Some(n),
+        Some(_) => None,
+        None => label,
+    }
+}
+
 fn episode_fits(ep: &DanmakuEpisode, want: i32) -> bool {
-    ep.number.is_none_or(|n| n == want) && number_from_label(&ep.title).is_none_or(|n| n == want)
+    ep.episode_id > 0
+        && ep.number == Some(want)
+        && number_from_label(&ep.title).is_none_or(|n| n == want)
 }
 
 // ---- client calls -------------------------------------------------------
@@ -504,7 +535,7 @@ pub async fn danmaku_search(
     let mut results = Vec::with_capacity(servers.len());
     for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
         results.extend(
-            search_servers(batch, &keyword)
+            search_servers(batch, &keyword, None)
                 .await
                 .into_iter()
                 .map(Result::unwrap_or_default),
@@ -519,6 +550,7 @@ pub async fn danmaku_search(
 async fn search_servers(
     servers: &[String],
     keyword: &str,
+    movie_year: Option<i32>,
 ) -> Vec<Result<Vec<DanmakuAnime>, Error>> {
     let mut tasks = tokio::task::JoinSet::new();
     for (i, server) in servers.iter().cloned().enumerate() {
@@ -534,7 +566,7 @@ async fn search_servers(
             .and_then(|j| {
                 Ok(list(&j, "animes")?
                     .iter()
-                    .filter(|a| a.is_object())
+                    .filter(|a| a.is_object() && year_fits(a, movie_year))
                     .map(|a| anime_of(&server, a))
                     .collect())
             });
@@ -585,14 +617,14 @@ fn merge_search(
         .iter()
         .zip(&results)
         .filter(|(s, _)| !is_builtin(s))
-        .flat_map(|(_, hits)| hits.iter().map(|a| same_title_key(&a.title)))
+        .flat_map(|(_, hits)| hits.iter().map(|a| title_identity(&a.title)))
         .collect();
     let mut seen = std::collections::HashSet::new();
     let mut merged = Vec::new();
     for (server, found) in servers.iter().zip(results) {
         let builtin = is_builtin(server);
         for a in found {
-            if (!builtin || !own_titles.contains(&same_title_key(&a.title)))
+            if (!builtin || !own_titles.contains(&title_identity(&a.title)))
                 && seen.insert((builtin, a.anime_id))
             {
                 merged.push(a);
@@ -648,12 +680,13 @@ async fn match_server(
     for m in list(&j, "matches")? {
         let title = text(&m["animeTitle"]);
         if !match_fits(&title, &target.title, target.season)
+            || !year_fits(m, target.movie_year)
             || blocked.iter().any(|word| title.contains(word))
         {
             continue;
         }
         let ep = episode_of(server, m);
-        if ep.episode_id <= 0 {
+        if ep.episode_id <= 0 || is_extra(&ep.title) {
             continue;
         }
         // A file-name match is only a suggestion. Some providers supply an
@@ -827,8 +860,19 @@ pub fn danmaku_target(server_id: String, item: MediaItem) -> DanmakuTarget {
             format!("{server_id}/{}", item.id)
         },
         season: if episode { item.season_number } else { None },
-        episode: if episode { item.episode_number } else { None },
+        episode: if episode && !is_extra(&item.name) {
+            local_episode(&item)
+        } else {
+            None
+        },
         movie: !episode,
+        movie_year: if item.kind == ItemKind::Movie {
+            item.year
+                .filter(|&y| y > 0)
+                .or_else(|| title_year(&item.name))
+        } else {
+            None
+        },
     }
 }
 
@@ -935,6 +979,15 @@ async fn resolve_sources(
     target: &DanmakuTarget,
     choice: Option<DanmakuChoice>,
 ) -> Result<Option<DanmakuTrack>, Error> {
+    // The saved choice is a *season* offset, never evidence that an
+    // unnumbered item is episode one. Manual search/load stays available.
+    if !target.movie && target.episode.is_none_or(|n| n <= 0) {
+        emit(
+            Level::Debug,
+            "operation=danmaku stage=resolve outcome=skip reason=unknownEpisode",
+        );
+        return Ok(None);
+    }
     let servers = servers(config);
     let mut attempts = Attempts::default();
     if let Some(DanmakuChoice {
@@ -953,13 +1006,15 @@ async fn resolve_sources(
                 kind: String::new(),
                 episode_count: None,
             };
-            let candidate = episode_of_anime(anime, target, offset).await;
+            let candidate = episode_of_anime(anime, target, Some(offset)).await;
             if let Some(track) = attempts.try_candidate(config, candidate).await {
                 return Ok(Some(track));
             }
         }
     }
-    if !target.title.trim().is_empty() {
+    // A special (S00) and a regular episode can have the same number.
+    // A viewer's explicit mapping above is still valid for specials.
+    if target.season != Some(0) && !target.title.trim().is_empty() {
         let blocked = split_keywords(&config.search_block_words);
         for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
             // Match concurrently, download in priority order. Drop the JoinSet (and
@@ -991,7 +1046,7 @@ async fn resolve_sources(
         // server may still be playable if the first one cannot deliver it.
         for batch in servers.chunks(MAX_PARALLEL_SERVERS) {
             let mut best = Vec::new();
-            for result in search_servers(batch, &target.title).await {
+            for result in search_servers(batch, &target.title, target.movie_year).await {
                 let hits = match result {
                     Ok(hits) => hits,
                     Err(e) => {
@@ -1007,7 +1062,7 @@ async fn resolve_sources(
                 }
             }
             for anime in rank_animes(best, &target.title, target.season, target.movie, &[]) {
-                let candidate = episode_of_anime(anime, target, 0).await;
+                let candidate = episode_of_anime(anime, target, None).await;
                 if let Some(track) = attempts.try_candidate(config, candidate).await {
                     return Ok(Some(track));
                 }
@@ -1025,16 +1080,24 @@ async fn resolve_sources(
     }
 }
 
-/// With a title chosen: the local episode (plus offset), or a movie's first entry.
+/// Only a saved manual pick may use positional numbering for an unlabelled episode.
 async fn episode_of_anime(
     anime: DanmakuAnime,
     target: &DanmakuTarget,
-    offset: i32,
+    saved_offset: Option<i32>,
 ) -> Result<Option<Candidate>, Error> {
     let episodes = danmaku_episodes(anime.clone()).await?;
-    let picked = match (target.movie, target.episode) {
-        (false, Some(n)) => pick_episode(&episodes, n.saturating_add(offset)),
-        _ => episodes.first(),
+    let picked = if target.movie {
+        episodes
+            .iter()
+            .find(|ep| ep.episode_id > 0 && (saved_offset.is_some() || !is_extra(&ep.title)))
+    } else {
+        target.episode.and_then(|n| match saved_offset {
+            Some(offset) => pick_episode(&episodes, n.checked_add(offset)?),
+            None => episodes
+                .iter()
+                .find(|ep| episode_fits(ep, n) && !is_extra(&ep.title)),
+        })
     };
     Ok(picked.map(|ep| Candidate {
         source: source_label(&anime.title, &ep.title),
@@ -1380,52 +1443,57 @@ impl<'a> Sample<'a> {
 
 // ---- matching rules -------------------------------------------------------
 
-/// Title without what follows the first (, （ or 【, trimmed.
-fn head(title: &str) -> &str {
-    title
-        .split(['(', '（', '【'])
-        .next()
-        .unwrap_or_default()
-        .trim()
-}
-
-/// Two sources' titles for the same work: no spaces, 【source】/[tags] or (year).
-pub fn same_title_key(title: &str) -> String {
+/// A tagged year is evidence for a movie, but never infer it from a title
+/// containing digits (e.g. 1917). Keep qualifiers like "(前传)" significant.
+fn title_identity(title: &str) -> (String, Option<i32>) {
     let lower = title.to_lowercase();
     let mut out = String::new();
+    let mut year = None;
     let mut rest = lower.as_str();
     while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
         let close = match c {
             '【' => Some('】'),
             '[' => Some(']'),
+            '(' => Some(')'),
+            '（' => Some('）'),
             _ => None,
         };
-        if let Some(close) = close {
-            if let Some(end) = rest[c.len_utf8()..].find(close) {
-                rest = &rest[c.len_utf8() + end + close.len_utf8()..];
+        if let Some((inside, tail)) = close.and_then(|end| rest.split_once(end)) {
+            let tag = inside.trim();
+            if tag.len() == 4 && tag.bytes().all(|b| b.is_ascii_digit()) {
+                year = tag.parse().ok();
+                rest = tail;
                 continue;
             }
-        }
-        if matches!(c, '(' | '（') {
-            let inner = &rest[c.len_utf8()..];
-            let digits: String = inner.chars().take(4).collect();
-            if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
-                if let Some(next) = inner[4..]
-                    .chars()
-                    .next()
-                    .filter(|n| matches!(n, ')' | '）'))
-                {
-                    rest = &inner[4 + next.len_utf8()..];
-                    continue;
-                }
+            if matches!(c, '【' | '[') && !is_extra(tag) {
+                rest = tail;
+                continue;
             }
         }
         if !c.is_whitespace() {
             out.push(c);
         }
-        rest = &rest[c.len_utf8()..];
     }
-    out
+    (out, year)
+}
+
+pub fn same_title_key(title: &str) -> String {
+    title_identity(title).0
+}
+
+fn title_year(title: &str) -> Option<i32> {
+    title_identity(title).1
+}
+
+fn year_fits(hit: &Value, wanted: Option<i32>) -> bool {
+    let Some(wanted) = wanted else { return true };
+    let year = int(&hit["year"]).filter(|n| *n > 0);
+    year.is_none_or(|n| n == i64::from(wanted))
+        && hit["animeTitle"]
+            .as_str()
+            .and_then(title_year)
+            .is_none_or(|y| y == wanted)
 }
 
 const ZH_DIGITS: &[(char, i64)] = &[
@@ -1502,28 +1570,7 @@ pub fn chinese_number(s: &str) -> i64 {
 
 /// Season 1 matches 「作品(2025)」; season 2 matches 「作品 第二季」 or 「作品2」.
 pub fn match_season(anime_title: &str, query: &str, season: i32) -> bool {
-    let title = head(anime_title);
-    let Some(after) = title.strip_prefix(query) else {
-        return false;
-    };
-    let after = after.trim();
-    if after.is_empty() {
-        return season == 1;
-    }
-    let digits: String = after
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(char::is_ascii_digit)
-        .collect();
-    if !digits.is_empty() && digits.parse::<i64>().ok() == Some(i64::from(season)) {
-        return true;
-    }
-    let zh: String = after
-        .chars()
-        .skip_while(|c| !is_zh_numeral(*c))
-        .take_while(|c| is_zh_numeral(*c))
-        .collect();
-    !zh.is_empty() && chinese_number(&zh) == i64::from(season)
+    season_of_title(anime_title, query) == Some(season)
 }
 
 /// The episode number in 第10集 / 第 10 话 / EP10 / E10 / 10; None otherwise
@@ -1579,29 +1626,33 @@ pub fn episode_number_in(title: &str) -> Option<i32> {
 /// Which season a title is after the query: 作品 → 1, 作品 第二季 / 作品2 /
 /// 作品 S2 → 2; None when it doesn't start with the query or the rest is not a season.
 pub fn season_of_title(anime_title: &str, query: &str) -> Option<i32> {
-    let title = head(anime_title);
-    let after = title.strip_prefix(query)?.trim();
+    season_of_key(&same_title_key(anime_title), &same_title_key(query))
+}
+
+fn season_of_key(title: &str, query: &str) -> Option<i32> {
+    if query.is_empty() {
+        return None;
+    }
+    let after = title.strip_prefix(query)?;
     if after.is_empty() {
         return Some(1);
     }
     let int = |s: &str| s.parse::<i64>().ok().and_then(|n| i32::try_from(n).ok());
-    if let Some(n) = after.strip_prefix(['S', 's']) {
+    if let Some(n) = after
+        .strip_prefix("season")
+        .or_else(|| after.strip_prefix('s'))
+    {
         if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
             return int(n);
         }
     }
-    let body = after.strip_prefix('第').map_or(after, str::trim_start);
-    let digits: String = body.chars().take_while(char::is_ascii_digit).collect();
-    if !digits.is_empty() {
-        let tail = body[digits.len()..].trim_start();
-        if tail.is_empty() || tail == "季" || tail == "部" {
-            return int(&digits);
-        }
-    }
     let body = after.strip_prefix('第').unwrap_or(after);
-    let zh: String = body.chars().take_while(|c| is_zh_numeral(*c)).collect();
-    if !zh.is_empty() && matches!(&body[zh.len()..], "季" | "部") {
-        return i32::try_from(chinese_number(&zh)).ok();
+    let number = body.strip_suffix(['季', '部']).unwrap_or(body);
+    if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        return int(number);
+    }
+    if !number.is_empty() && number != body && number.chars().all(is_zh_numeral) {
+        return i32::try_from(chinese_number(number)).ok();
     }
     None
 }
@@ -1609,18 +1660,11 @@ pub fn season_of_title(anime_title: &str, query: &str) -> Option<i32> {
 /// Whether an auto-match is this title (and season): a different name, or
 /// a title that says it is another season, is refused.
 pub fn match_fits(anime_title: &str, query: &str, season: Option<i32>) -> bool {
-    let title = head(anime_title);
-    if title.is_empty() || query.is_empty() {
-        return true;
-    }
-    if !title.contains(query) && !query.contains(title) {
-        return false;
-    }
-    let Some(season) = season else { return true };
-    match season_of_title(anime_title, query) {
-        None => true,
-        Some(s) => s == season || (s == 1 && title == query),
-    }
+    // File-name matching can return one series covering all seasons.
+    let title = same_title_key(anime_title);
+    let query = same_title_key(query);
+    !query.is_empty()
+        && (title == query || season.is_some_and(|s| season_of_key(&title, &query) == Some(s)))
 }
 
 /// The wanted season first, then exact titles; blocked or untitled results go.
@@ -1631,13 +1675,14 @@ pub fn rank_animes(
     movie: bool,
     blocked: &[String],
 ) -> Vec<DanmakuAnime> {
+    let query = same_title_key(query);
     let score = |a: &DanmakuAnime| {
-        let title = head(&a.title);
+        let title = same_title_key(&a.title);
         if movie {
             let is_movie = a.kind.contains("电影") || a.title.contains("电影");
             return i32::from(title == query) * 2 + i32::from(is_movie);
         }
-        if season.is_some_and(|s| match_season(&a.title, query, s)) {
+        if season.is_some() && season_of_key(&title, &query) == season {
             return 3;
         }
         i32::from(title == query)
@@ -1660,32 +1705,40 @@ pub fn pick_anime(
     season: Option<i32>,
     movie: bool,
 ) -> Option<DanmakuAnime> {
-    for a in ranked {
-        if head(&a.title) == query && (movie || season.is_none_or(|s| s == 1)) {
-            return Some(a.clone());
-        }
-        if movie {
-            continue;
-        }
-        if season.is_some_and(|s| match_season(&a.title, query, s)) {
-            return Some(a.clone());
-        }
+    let query = same_title_key(query);
+    if query.is_empty() {
+        return None;
     }
-    None
+    ranked
+        .iter()
+        .find(|a| {
+            let title = same_title_key(&a.title);
+            if !movie && season.is_some() {
+                season_of_key(&title, &query) == season
+            } else {
+                title == query
+            }
+        })
+        .cloned()
 }
 
-/// Prefer an explicit number. Position is only a fallback for unnumbered entries.
+/// Replay a viewer's choice. Both clients encode an unnumbered manual
+/// selection as the one-based position in the list.
 pub fn pick_episode(episodes: &[DanmakuEpisode], number: i32) -> Option<&DanmakuEpisode> {
-    if number <= 0 || episodes.is_empty() {
+    if number <= 0 {
         return None;
     }
     episodes
         .iter()
-        .find(|e| e.number == Some(number) && episode_fits(e, number))
+        .find(|ep| episode_fits(ep, number))
         .or_else(|| {
             episodes
                 .get(usize::try_from(number - 1).ok()?)
-                .filter(|e| e.number.is_none() && episode_fits(e, number))
+                .filter(|ep| {
+                    ep.episode_id > 0
+                        && ep.number.is_none()
+                        && number_from_label(&ep.title).is_none()
+                })
         })
 }
 
@@ -1758,7 +1811,13 @@ mod tests {
             match_fits("庆余年", "庆余年", Some(2)),
             "one entry numbering all seasons"
         );
-        assert!(match_fits("庆余年 解说版", "庆余年", Some(2)));
+        assert!(!match_fits("庆余年 解说版", "庆余年", Some(2)));
+        assert!(!match_fits("庆余年2外传", "庆余年", Some(2)));
+        assert!(!match_fits("天外", "天外奇谭", Some(1)));
+        assert!(!match_fits("天外（番外）", "天外", None));
+        assert!(!match_fits("天外【番外】", "天外", None));
+        assert!(!match_fits("", "天外", Some(1)));
+        assert!(match_fits("Show Season 2 (2025)", "SHOW", Some(2)));
     }
 
     #[test]
@@ -1772,15 +1831,15 @@ mod tests {
         let blocked = split_keywords("手语，解说");
         let ranked = rank_animes(found.clone(), "斗罗大陆", Some(2), false, &blocked);
         assert_eq!(
-            ranked[0].title, "斗罗大陆2绝世唐门",
-            "season-2 entries first, servers' order kept"
+            ranked[0].title, "斗罗大陆 第二季",
+            "recognized season suffix beats a different title containing the season number"
         );
         assert_eq!(ranked.len(), 3);
         assert_eq!(
             pick_anime(&ranked, "斗罗大陆", Some(2), false)
                 .unwrap()
                 .title,
-            "斗罗大陆2绝世唐门"
+            "斗罗大陆 第二季"
         );
         assert!(pick_anime(&[anime("斗罗大陆(2018)", "")], "斗罗大陆", Some(2), false).is_none());
         let first = rank_animes(found, "斗罗大陆", Some(1), false, &blocked);
@@ -1965,6 +2024,7 @@ mod tests {
             season: Some(1),
             episode: Some(2),
             movie: false,
+            movie_year: None,
         };
         assert_eq!(file_name(&t), "作品 S01E02");
         let m = DanmakuTarget {

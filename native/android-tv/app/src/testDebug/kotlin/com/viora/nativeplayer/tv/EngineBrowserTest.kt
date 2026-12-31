@@ -163,7 +163,7 @@ class EngineBrowserTest {
                 else -> 404 to "{}"
             }
             val bytes = reply.toByteArray()
-            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.responseHeaders.add("Content-Type", if (path.startsWith("/Videos/m1/stream")) "video/mp4" else "application/json")
             exchange.sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
             exchange.responseBody.use { it.write(bytes) }
         }

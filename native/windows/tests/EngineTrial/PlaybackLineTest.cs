@@ -143,6 +143,21 @@ internal static class PlaybackLineTest
                 $"source preference {order} picks {id} independently of response order");
         }
 
+        var spanish = Copy("spanish", 1920, 9_000_000, VideoRange.Sdr, Track(StreamKind.Subtitle, "es", "English/Spanish Bilingual"));
+        var chinese = versions[2];
+        var dual = Copy("dual-1080p", 1920, 3_000_000, VideoRange.Sdr, Track(StreamKind.Subtitle, "zh", "中英双语"));
+        check(PlayerRules.Preference(spanish.Source, SourceOrder.Bilingual) == 1 &&
+            PlayerRules.Rank([spanish, chinese], null, SourceOrder.Subtitle)[0] == chinese,
+            "a bilingual English/Spanish track gives no evidence of Chinese");
+        foreach (var input in new[] { new[] { chinese, dual }, new[] { dual, chinese } })
+        {
+            var previous = dual.Source with { Id = "previous" };
+            var panel = PlayerRules.Rank(input, null, SourceOrder.Bilingual)[0];
+            check(panel == dual && PlayerRules.EpisodeSourceId(previous, input, SourceOrder.Bilingual) == panel.Source.Id &&
+                PlayerRules.EpisodeSourceId(previous, input, SourceOrder.Subtitle) == chinese.Source.Id,
+                "panel, preload and next use the same version preference regardless of source arrival order");
+        }
+
         var peer = active with { ServerId = "peer" };
         store.SaveServer(record with { Id = peer.ServerId, Lines = [record.Lines.Single() with { LatencyMs = 180 }] });
         engine.Options.Order = SourceOrder.Speed;

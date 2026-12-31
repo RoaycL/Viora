@@ -204,6 +204,168 @@ async fn auto_match_search_fallback_and_remembered_pick() {
 }
 
 #[tokio::test]
+async fn a_title_can_supply_the_missing_episode_but_list_position_cannot() {
+    let (base, calls) = serve(Box::new(|req| {
+        let reply = if req.target.ends_with("/match") {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(body["fileName"], "天外 S01E02");
+            json!({"isMatched":true,"matches":[
+                {"episodeId":9,"animeTitle":"天外(2024)","episodeTitle":"第九集"},
+                {"episodeId":3,"animeTitle":"天外(2024)","episodeTitle":"特别篇"},
+                {"episodeId":5,"animeTitle":"天外(2024)","episodeTitle":"远行"}
+            ]})
+        } else if req.target.contains("/search/anime?") {
+            json!({"animes":[{"animeId":1,"animeTitle":"天外(2024)"}]})
+        } else if req.target.ends_with("/bangumi/1") {
+            json!({"bangumi":{"episodes":[
+                {"episodeId":1,"episodeNumber":1},
+                {"episodeId":5,"episodeTitle":"远行"},
+                {"episodeId":4,"episodeTitle":"第2集预告"},
+                {"episodeId":2,"episodeTitle":"第二集"}
+            ]}})
+        } else if req.target.contains("/comment/") {
+            comments(1, "ok")
+        } else {
+            return (404, "{}".into());
+        };
+        (200, reply.to_string())
+    }));
+    let mut item = episode("天外", 1, 2);
+    item.episode_number = None;
+    item.year = Some(2025); // Air date of this episode, not the show's first year.
+    let store = Store::in_memory().unwrap();
+    for title in ["天外 第2集", "天外 S01E02", "第二集"] {
+        item.name = title.into();
+        let t = danmaku_target("srv".into(), item.clone());
+        assert_eq!((t.episode, t.movie_year), (Some(2), None));
+        let got = danmaku_resolve(store.clone(), config(&base), t.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.episode_id, 2);
+        assert_eq!(danmaku_choice(store.clone(), t.key).unwrap(), None);
+    }
+    assert!(calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.target.contains("/comment/"))
+        .all(|c| c.target.contains("/comment/2?")));
+}
+
+#[tokio::test]
+async fn missing_or_contradictory_episode_does_not_apply_a_saved_season_offset() {
+    let (base, calls) = serve(Box::new(server));
+    let store = Store::in_memory().unwrap();
+    let cfg = config(&base);
+    let choice = DanmakuChoice {
+        server: Some(format!("{base}/{TOKEN}")),
+        anime_id: Some(2),
+        anime_title: Some("天外 第二季".into()),
+        offset: 1,
+        shift_ms: 250,
+    };
+    let key = "srv/show/s2".to_string();
+    danmaku_set_choice(store.clone(), key.clone(), choice.clone()).unwrap();
+    for (name, number) in [
+        ("特别篇", None),
+        ("2024", None),
+        ("第2集 预告", None),
+        ("第2集", Some(9)),
+        ("第2集", Some(0)),
+    ] {
+        let mut item = episode("天外", 2, 2);
+        item.name = name.into();
+        item.episode_number = number;
+        let t = danmaku_target("srv".into(), item);
+        assert_eq!(t.key, key);
+        assert!(danmaku_resolve(store.clone(), cfg.clone(), t)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let special = danmaku_target("srv".into(), episode("天外", 0, 2));
+    assert!(danmaku_rematch(cfg.clone(), special)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(danmaku_choice(store.clone(), key).unwrap(), Some(choice));
+    let t = danmaku_target("srv".into(), episode("天外", 2, 2));
+    assert_eq!(
+        danmaku_resolve(store, cfg, t)
+            .await
+            .unwrap()
+            .unwrap()
+            .episode_id,
+        2003
+    );
+}
+
+#[tokio::test]
+async fn a_movie_remake_is_rejected_on_match_and_search_but_can_be_chosen_manually() {
+    let (base, calls) = serve(Box::new(|req| {
+        let reply = if req.target.ends_with("/match") {
+            json!({"isMatched":true,"matches":[
+                {"episodeId":19,"animeTitle":"天外(2024)","episodeTitle":"正片"}
+            ]})
+        } else if req.target.contains("/search/anime?") {
+            json!({"animes":[
+                {"animeId":1,"animeTitle":"天外（2024）"},
+                {"animeId":2,"animeTitle":"天外","year":"2024"},
+                {"animeId":3,"animeTitle":"天外(2012)【电影】"}
+            ]})
+        } else if req.target.ends_with("/bangumi/3") {
+            json!({"bangumi":{"episodes":[{"episodeId":31,"episodeTitle":"正片"}]}})
+        } else if req.target.contains("/comment/") {
+            comments(1, "ok")
+        } else {
+            return (404, "{}".into());
+        };
+        (200, reply.to_string())
+    }));
+    let mut item = episode("天外", 1, 2);
+    item.kind = ItemKind::Movie;
+    item.name = "天外".into();
+    item.year = Some(2012);
+    let cfg = config(&base);
+    let got = danmaku_rematch(cfg.clone(), danmaku_target("srv".into(), item))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.episode_id, 31);
+    assert!(!calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.target.contains("/comment/19?")));
+    let manual = danmaku_search(cfg, "天外".into(), None, true).await;
+    assert!(manual.iter().any(|a| a.anime_id == 1));
+}
+
+#[tokio::test]
+async fn a_partial_title_or_a_season_number_in_another_title_cannot_win() {
+    let (base, calls) = serve(Box::new(|req| {
+        let reply = if req.target.ends_with("/match") {
+            json!({"isMatched":true,"matches":[
+                {"episodeId":12,"animeTitle":"天外奇谭","episodeTitle":"第2集"}
+            ]})
+        } else if req.target.contains("/search/anime?") {
+            json!({"animes":[{"animeId":2,"animeTitle":"天外奇谭 第二季"}]})
+        } else {
+            return (404, "{}".into());
+        };
+        (200, reply.to_string())
+    }));
+    let target = danmaku_target("srv".into(), episode("天外", 2, 2));
+    assert!(danmaku_rematch(config(&base), target)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_confirmed_match_does_not_wait_for_a_stalled_backup() {
     let (started, wait_for_backup) = std::sync::mpsc::channel();
     let wait_for_backup = Mutex::new(wait_for_backup);

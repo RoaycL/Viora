@@ -531,7 +531,8 @@ internal sealed partial class ShellWindow
                 sourceId = session.Sources[list.SelectedIndex].Id;
                 manual = true;
             }
-            if (nextEpisode) sourceId ??= PlayerRules.EpisodeSourceId(previous, session.Sources);
+            if (nextEpisode && sourceId is null && session.Sources.Length > 1)
+                sourceId = PlayerRules.EpisodeSourceId(previous, engine.SourcesHere(session), engine.Options.Order);
             session.ExplicitVersion = manual;
             var playback = await engine.Open(session, sourceId, atMs);
             if (Cancelled()) return null;

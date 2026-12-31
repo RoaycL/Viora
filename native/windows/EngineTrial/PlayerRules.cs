@@ -116,15 +116,21 @@ internal static class PlayerRules
 
     public static MediaStream? Video(MediaSource source) => source.Streams.FirstOrDefault(s => s.Kind == StreamKind.Video);
 
-    // Episode-local IDs and filenames change. If no edition has the same
-    // resolution and dynamic range, let the server's default win.
-    public static string? EpisodeSourceId(MediaSource? previous, MediaSource[] choices)
+    // Metadata preferences use the same ranking as the panel, even if a
+    // different cut has the previous codec. Otherwise preserve the last
+    // edition's resolution and dynamic range, breaking ties by panel order.
+    public static string? EpisodeSourceId(MediaSource? previous, IReadOnlyList<PlayerSource> choices, SourceOrder order)
     {
-        if (previous is null || choices.Length < 2 || Video(previous) is not { Width: > 0 } video) return null;
+        if (choices.Count < 2) return null;
+        var ranked = Rank(choices, null, order);
+        if (order is SourceOrder.Subtitle or SourceOrder.Bilingual or SourceOrder.Hdr or SourceOrder.Bitrate)
+            return ranked[0].Source.Id;
+        if (previous is null || Video(previous) is not { Width: > 0 } video) return null;
         var resolution = Resolution(previous);
         MediaSource? best = null;
-        foreach (var source in choices)
+        foreach (var option in ranked)
         {
+            var source = option.Source;
             if (Video(source) is not { } candidate || candidate.Range != video.Range || Resolution(source) != resolution) continue;
             best ??= source;
             if (string.Equals(video.Codec, candidate.Codec, StringComparison.OrdinalIgnoreCase)) return source.Id;
@@ -243,24 +249,19 @@ internal static class PlayerRules
         return all.OrderBy(s => s.Key == 0 ? int.MaxValue : s.Key).Select(s => (s.Key, s.Value)).ToList();
     }
 
-    internal static long Preference(MediaSource source, SourceOrder order) => order switch
+    private static bool[] SubtitlePreferences(IEnumerable<MediaSource> sources, SourceOrder order) =>
+        VioraEngineMethods.PreferredSubtitleSources(sources.Select(source => new SubtitleSourceHints(
+            source.Streams.Where(s => s.Kind == StreamKind.Subtitle)
+                .Select(s => new SubtitleHint(s.Language, s.Title, s.IsExternal)).ToArray())).ToArray(),
+            order == SourceOrder.Bilingual);
+
+    internal static long Preference(MediaSource source, SourceOrder order, bool? subtitleMatch = null) => order switch
     {
         SourceOrder.Bitrate => Math.Max(0, source.Bitrate ?? 0),
         SourceOrder.Hdr => Range(source) != "SDR" ? 1 : 0,
-        SourceOrder.Subtitle or SourceOrder.Bilingual => source.Streams.Any(s =>
-            s.Kind == StreamKind.Subtitle && PreferredSubtitle(s, order == SourceOrder.Bilingual)) ? 1 : 0,
+        SourceOrder.Subtitle or SourceOrder.Bilingual => (subtitleMatch ?? SubtitlePreferences([source], order)[0]) ? 1 : 0,
         _ => 0,
     };
-
-    private static bool PreferredSubtitle(MediaStream stream, bool bilingual)
-    {
-        var title = stream.Title?.ToLowerInvariant() ?? "";
-        var dual = title.Contains("双语") || title.Contains("雙語") || title.Contains("中英") || title.Contains("英中") ||
-            title.Contains("bilingual") || title.Contains("chs&eng") || title.Contains("cht&eng");
-        if (bilingual || dual) return dual;
-        return stream.Language?.ToLowerInvariant().Split('-', '_')[0] is "zh" or "chi" or "zho" or "chs" or "cht" or "cmn"
-            || title.Contains("中文") || title.Contains("简体") || title.Contains("繁體") || title.Contains("繁体");
-    }
 
     /// <summary>
     /// 指定服务器优先于该作品的上次选择，再按资源偏好排序。
@@ -274,11 +275,18 @@ internal static class PlayerRules
         var first = remembered ?? (order == SourceOrder.Quality ? home : null);
         // Match native/core/src/sources.rs. Pairwise "within 80 ms" is not
         // transitive, so network arrival order used to change the selected source.
-        var rows = options.DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id)).Select(o =>
+        var unique = options.DistinctBy(o => (o.ServerId, o.Item.Id, o.Source.Id));
+        bool[]? matches = null;
+        if (order is SourceOrder.Subtitle or SourceOrder.Bilingual)
+        {
+            unique = unique.ToArray();
+            matches = SubtitlePreferences(unique.Select(o => o.Source), order);
+        }
+        var rows = unique.Select((o, index) =>
         {
             var quality = Resolution(o.Source) switch { "4K" => 3, "1080P" => 2, "720P" => 1, _ => 0 };
             var priority = (order == SourceOrder.Server && o.ServerId == pinned, o.ServerId == first,
-                Preference(o.Source, order), order == SourceOrder.Speed ? 0 : quality);
+                Preference(o.Source, order, matches?[index]), order == SourceOrder.Speed ? 0 : quality);
             long ms = latency?.Invoke(o.ServerId) is >= 0 and int measured ? measured : long.MaxValue;
             return (Source: o, Priority: priority, Ms: ms, Quality: quality);
         }).ToArray();

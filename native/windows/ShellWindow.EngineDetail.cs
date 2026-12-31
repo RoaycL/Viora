@@ -146,6 +146,8 @@ internal sealed partial class ShellWindow
         private readonly TmdbCard? _card;
         private readonly bool _series;
         private ServerItem? _home;
+        private readonly DetailMarks _marks = new();
+        private int _homeRequest;
         private MediaItem? _parent, _nextUp;
         private TmdbDetail? _tmdb;
         private DecodedArt? _logo;
@@ -265,8 +267,11 @@ internal sealed partial class ShellWindow
             if (_home is not { } home) return;
             _ = Run(LoadBackdrop);
             if (_series) _ = Run(LoadNext);
+            var request = ++_homeRequest;
+            var revision = _marks.Revision;
             var fresh = await Engine.Item(home.ServerId, home.Item.Id);
-            if (!_open) return;
+            if (!_open || request != _homeRequest) return;
+            fresh = fresh with { UserData = _marks.Merge(revision, Item?.UserData, fresh.UserData) };
             _home = new ServerItem(home.ServerId, fresh);
             Renew(home.ServerId, [fresh]);
             ShowTop();
@@ -621,11 +626,12 @@ internal sealed partial class ShellWindow
             if (_overview.Length > 0) buttons.Add(new("overview", "完整简介", PlayerIcons.Subject, () => View.Overview(_title, _overview)));
             if (Item is { } item)
             {
-                bool favorite = item.UserData?.Favorite == true, played = item.UserData?.Played == true;
+                var favorite = _marks.Favorite.Pending ?? item.UserData?.Favorite == true;
+                var played = _marks.Played.Pending ?? item.UserData?.Played == true;
                 buttons.Add(new("favorite", favorite ? "取消收藏" : "收藏", favorite ? PlayerIcons.Favorite : PlayerIcons.FavoriteBorder,
-                    () => Mark(d => d with { Favorite = !favorite }, () => Engine.SetFavorite(_home!.ServerId, item, !favorite), favorite ? "已取消收藏" : "已收藏"), Round: true));
+                    () => Mark(_marks.Favorite, !favorite), Round: true));
                 buttons.Add(new("played", played ? "标记未看" : "标记已看", played ? PlayerIcons.CheckCircle : PlayerIcons.Check,
-                    () => Mark(d => d with { Played = !played, PositionMs = 0 }, () => Engine.SetPlayed(_home!.ServerId, item, !played), played ? "已标记为未看" : "已标记为已看"), Round: true));
+                    () => Mark(_marks.Played, !played), Round: true));
             }
             if (chosen is { Source.IsRemote: false, Item.Kind: ItemKind.Movie or ItemKind.Episode })
             {
@@ -664,24 +670,31 @@ internal sealed partial class ShellWindow
 
         private (string Labels, string? Version, string? LibraryServer, string? LibraryItem) _said;
 
-        private async void Mark(Func<UserData, UserData> change, Func<Task> send, string done)
+        private async void Mark(DetailMarks.Field field, bool value)
         {
-            var before = _home!;
-            _home = before with { Item = before.Item with { UserData = change(before.Item.UserData ?? new UserData(0, false, false)) } };
-            ShowButtons();
+            if (!_open || _home is null) return;
+            var favorite = field == _marks.Favorite;
             try
             {
-                await send();
-                if (_shell._exiting) return;
-                if (_shell._enginePage is EngineListPage page && page is CollectionPage or ServerPage) page.Return();
-                if (_home?.Item.UserData?.Played != before.Item.UserData?.Played) _shell.RefreshResume();
-                _shell.SayOnHome(done);
+                await field.Set(value, wanted => favorite
+                    ? Engine.SetFavorite(_home.ServerId, _home.Item, wanted)
+                    : Engine.SetPlayed(_home.ServerId, _home.Item, wanted),
+                    confirmed =>
+                    {
+                        var item = _home.Item with { UserData = _marks.Apply(field, _home.Item.UserData, confirmed) };
+                        _home = _home with { Item = item };
+                        Renew(_home.ServerId, [item]);
+                        if (_shell._exiting) return;
+                        if (_shell._enginePage is EngineListPage page && page is CollectionPage or ServerPage) page.Return();
+                        if (!favorite) _shell.RefreshResume();
+                        if (field.Pending == confirmed)
+                            _shell.SayOnHome(favorite ? confirmed ? "已收藏" : "已取消收藏"
+                                : confirmed ? "已标记为已看" : "已标记为未看");
+                    }, () => ShowButtons());
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OutOfMemoryException)
             {
-                _home = before;
-                ShowButtons();
-                _shell.SayOnHome("操作失败：" + EngineTrialSession.Describe(e));
+                if (!_shell._exiting) _shell.SayOnHome("操作失败：" + EngineTrialSession.Describe(e));
             }
         }
 

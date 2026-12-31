@@ -155,7 +155,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
     private var stalling = false
     private var startMode = 0
 
-    private class Prepared(val source: PlayerSource, val playback: EngineBrowser.Playback, val at: Long)
+    private class Prepared(val source: PlayerSource, val playback: EngineBrowser.Playback, val at: Long,
+                           val order: SourceOrder, val pinned: String?)
 
     val item: MediaItem? get() = source?.item
     val isEpisode get() = source?.item?.kind == ItemKind.EPISODE
@@ -885,7 +886,8 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         }
         // Media3 can expose the requested position while it is still buffering.
         if (one.buffering || preview.pending != null || countdown != null) return
-        val step = session.poll(one.positionMs, length, one.exo.isPlaying, now, if (neighboursPending) null else next != null)
+        val confirmedNext = if (neighboursPending) null else source?.let { next?.follows(it.item) } == true
+        val step = session.poll(one.positionMs, length, one.exo.isPlaying, now, confirmedNext)
         step.seekMs?.let { seekChecked(it) }
         val action = step.action
         if (action != null && action.automatic) {
@@ -1050,18 +1052,18 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
 
     /** Selection, preloading and autoplay all use the same account-bound slot. */
     private suspend fun versionOf(o: PlayerSource, episode: EpisodeSlot): PlayerSource {
-        prepared?.takeIf { options.preload && episode.contains(it.source) &&
+        val order = options.order
+        val pinned = if (order == SourceOrder.SERVER) options.pinnedServer else null
+        prepared?.takeIf { options.preload && episode.contains(it.source) && it.order == order && it.pinned == pinned &&
             !it.playback.offline && now - it.at < PREPARED_MS }?.let { return it.source }
-        val group = PlayerRules.resolutionGroup(o.source)
         var error: Exception? = null
-        val pinned = options.pinnedServer.takeIf { options.order == SourceOrder.SERVER }
         val copies = episode.copies.sortedWith(compareBy({ it.server != pinned }, { it.server != o.serverId }))
         for (copy in copies) try {
             browser.localCopy(copy.server, copy.item.id, copy.scope)?.let { return browser.downloadedSource(it) }
             browser.requireOwner(copy.server, copy.scope, browser.on(copy.server))
             val all = browser.ranked(browser.sourcesOf(copy.server, copy.item), copy.server)
             browser.requireOwner(copy.server, copy.scope)
-            if (all.isNotEmpty()) return all.firstOrNull { PlayerRules.resolutionGroup(it.source) == group } ?: all.first()
+            PlayerRules.episodeVersion(all, o.source, order)?.let { return it }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -1142,8 +1144,10 @@ internal class EnginePlayerActivity : ComponentActivity(), TvPlayer.Events, Play
         if (at >= credits - 30_000 && !readyNext && preparing?.isActive != true) {
             preparing = scope.launch {
                 quietly {
+                    val order = options.order
+                    val pinned = if (order == SourceOrder.SERVER) options.pinnedServer else null
                     val version = versionOf(o, episode)
-                    if (options.preload) prepared = Prepared(version, browser.playback(version, null), now)
+                    if (options.preload) prepared = Prepared(version, browser.playback(version, null), now, order, pinned)
                 }
                 // Not again at once when the server refuses.
                 delay(20_000)

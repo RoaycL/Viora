@@ -15,6 +15,11 @@ import uniffi.viora_engine.ServerItem
 import uniffi.viora_engine.ServerKind
 import uniffi.viora_engine.SkipSegment
 import uniffi.viora_engine.StreamKind
+import uniffi.viora_engine.SubtitleHint
+import uniffi.viora_engine.SubtitleSourceHints
+import uniffi.viora_engine.SubtitleTarget
+import uniffi.viora_engine.preferredSubtitleSources
+import uniffi.viora_engine.preferredSubtitleTrack
 import uniffi.viora_engine.TmdbCard
 import uniffi.viora_engine.TmdbEpisode
 import uniffi.viora_engine.TmdbSeason
@@ -136,13 +141,19 @@ internal object PlayerRules {
         else -> "SDR"
     }
 
-    fun preferredSubtitle(source: MediaSource, bilingual: Boolean) = source.streams.any { stream ->
-        if (stream.kind != StreamKind.SUBTITLE) return@any false
-        val name = stream.title.orEmpty().lowercase()
-        val dual = listOf("双语", "雙語", "中英", "英中", "bilingual", "chs&eng", "cht&eng").any(name::contains)
-        if (dual || bilingual) return@any dual
-        stream.language?.lowercase()?.substringBefore('-')?.substringBefore('_') in listOf("zh", "chi", "zho", "chs", "cht", "cmn") ||
-            listOf("中文", "简体", "繁體", "繁体").any(name::contains)
+    private fun subtitleHints(source: MediaSource) = SubtitleSourceHints(source.streams.mapNotNull { track ->
+        if (track.kind == StreamKind.SUBTITLE) SubtitleHint(track.language, track.title, track.isExternal) else null
+    })
+
+    fun preferredSubtitle(source: MediaSource, bilingual: Boolean) =
+        preferredSubtitleSources(listOf(subtitleHints(source)), bilingual).single()
+
+    /** Metadata preferences take precedence over inheriting the previous resolution. */
+    fun episodeVersion(ranked: List<PlayerSource>, previous: MediaSource, order: SourceOrder): PlayerSource? {
+        if (ranked.size < 2 || order == SourceOrder.SUBTITLE || order == SourceOrder.BILINGUAL ||
+            order == SourceOrder.BITRATE || order == SourceOrder.HDR) return ranked.firstOrNull()
+        val group = resolutionGroup(previous)
+        return ranked.firstOrNull { resolutionGroup(it.source) == group } ?: ranked.first()
     }
 
     fun rate(rate: Float) = if (rate % 1f == 0f) "${rate.toInt()}" else "$rate"
@@ -229,12 +240,16 @@ internal object PlayerRules {
         val first = remembered ?: home.takeIf { order == SourceOrder.QUALITY }
         if (options.size < 2) return options
         val pin = pinned.takeIf { order == SourceOrder.SERVER }
-        class Candidate(val option: PlayerSource) {
+        val unique = options.distinctBy { it.version }
+        val subtitles = if (order == SourceOrder.SUBTITLE || order == SourceOrder.BILINGUAL)
+            preferredSubtitleSources(unique.map { subtitleHints(it.source) }, order == SourceOrder.BILINGUAL)
+        else null
+        class Candidate(index: Int, val option: PlayerSource) {
             val quality = when (resolution(option.source)) { "4K" -> 3; "1080P" -> 2; "720P" -> 1; else -> 0 }
             val preference: Long = when (order) {
                 SourceOrder.BITRATE -> option.source.bitrate ?: 0L
                 SourceOrder.HDR -> if (range(option.source) != "SDR") 1L else 0L
-                SourceOrder.SUBTITLE, SourceOrder.BILINGUAL -> if (preferredSubtitle(option.source, order == SourceOrder.BILINGUAL)) 1L else 0L
+                SourceOrder.SUBTITLE, SourceOrder.BILINGUAL -> if (subtitles?.get(index) == true) 1L else 0L
                 else -> 0L
             }
             val delay = latency(option.serverId)?.takeIf { it >= 0 }?.toLong() ?: Long.MAX_VALUE
@@ -247,7 +262,7 @@ internal object PlayerRules {
             .thenByDescending { it.option.source.bitrate ?: 0L }
             .thenBy { it.option.serverId }.thenBy { it.option.accountScope }
             .thenBy { it.option.item.id }.thenBy { it.option.source.id }
-        val rows = options.distinctBy { it.version }.mapTo(ArrayList()) { Candidate(it) }
+        val rows = unique.mapIndexedTo(ArrayList(), ::Candidate)
         rows.sortWith(priority.thenBy { it.delay })
         var start = 0
         while (start < rows.size) {
@@ -386,35 +401,18 @@ internal enum class SubtitleDefault(val id: String, val label: String) {
     AUTO("auto", "自动"), ZH_HANS("zhHans", "简体中文"), ZH_HANT("zhHant", "繁体中文"), EN("en", "英语"), OFF("off", "关闭"),
 }
 
-/** 默认字幕: which track fits the choice (lib/player/subtitle_pick.dart). */
+/** Map the shared engine's snapshot index back to the local player track. */
 internal object SubtitlePick {
     data class Track(val id: Int, val title: String?, val language: String?, val external: Boolean)
 
-    private val HANT = Regex("繁|cht|big5|traditional|zh[-_ ]?(tw|hk|hant)", RegexOption.IGNORE_CASE)
-    private val HANS = Regex("简|chs|gb|simplified|zh[-_ ]?(cn|hans)", RegexOption.IGNORE_CASE)
-    private val ZH = Regex("中|chinese|国语|普通话", RegexOption.IGNORE_CASE)
-    private val EN = Regex("english|英", RegexOption.IGNORE_CASE)
-    private val ZH_LANGS = setOf("chi", "zho", "zh", "chs", "zhs", "cmn", "zh-cn", "zh-hans", "zh-sg")
-    private val HANT_LANGS = setOf("cht", "zht", "zh-tw", "zh-hk", "zh-hant", "zh-mo", "yue")
-    private val EN_LANGS = setOf("eng", "en", "en-us", "en-gb")
-
-    /** The track to switch to; null when the file has none that fits (its own choice then stays). */
     fun pick(tracks: List<Track>, wanted: SubtitleDefault): Int? {
-        // Of two equal ones the file's own goes first.
-        return tracks.map { it.id to score(it.title.orEmpty(), it.language, wanted).let { s -> if (s > 0) s * 2 + (if (it.external) 0 else 1) else 0 } }
-            .filter { it.second > 0 }.maxByOrNull { it.second }?.first
-    }
-
-    private fun score(title: String, language: String?, wanted: SubtitleDefault): Int {
-        val lang = language.orEmpty().lowercase(Locale.ROOT).replace('_', '-')
-        val hant = HANT.containsMatchIn(title) || lang in HANT_LANGS
-        val hans = HANS.containsMatchIn(title) || lang in setOf("chs", "zhs", "zh-hans", "zh-cn")
-        val zh = hans || hant || lang in ZH_LANGS || ZH.containsMatchIn(title)
-        return when (wanted) {
-            SubtitleDefault.ZH_HANS -> if (hans) (if (hant) 2 else 4) else if (zh && !hant) 3 else 0
-            SubtitleDefault.ZH_HANT -> if (hant) (if (hans) 2 else 4) else 0
-            SubtitleDefault.EN -> if (lang in EN_LANGS || EN.containsMatchIn(title)) (if (zh) 1 else 4) else 0
-            else -> 0
+        val target = when (wanted) {
+            SubtitleDefault.ZH_HANS -> SubtitleTarget.SIMPLIFIED
+            SubtitleDefault.ZH_HANT -> SubtitleTarget.TRADITIONAL
+            SubtitleDefault.EN -> SubtitleTarget.ENGLISH
+            else -> return null
         }
+        val index = preferredSubtitleTrack(tracks.map { SubtitleHint(it.language, it.title, it.external) }, target) ?: return null
+        return tracks[index.toInt()].id
     }
 }

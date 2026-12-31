@@ -10,7 +10,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using uniffi.viora_engine;
@@ -513,39 +512,23 @@ internal sealed partial class EngineTrialSession
     }
 }
 
-/// <summary>默认字幕: which track fits the choice (lib/player/subtitle_pick.dart).</summary>
+/// <summary>Apply the shared track choice to the player's own track IDs.</summary>
 internal static class SubtitlePick
 {
-    private const RegexOptions I = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-    private static readonly Regex Hant = new("繁|cht|big5|traditional|zh[-_ ]?(tw|hk|hant)", I), Hans = new("简|chs|gb|simplified|zh[-_ ]?(cn|hans)", I),
-        Zh = new("中|chinese|国语|普通话", I), En = new("english|英", I);
-    private static readonly HashSet<string> ZhLangs = ["chi", "zho", "zh", "chs", "zhs", "cmn", "zh-cn", "zh-hans", "zh-sg"],
-        HantLangs = ["cht", "zht", "zh-tw", "zh-hk", "zh-hant", "zh-mo", "yue"], EnLangs = ["eng", "en", "en-us", "en-gb"];
-
-    /// <summary>
-    /// Change: whether to touch the file's own choice; Id: the track, null for none. A language the file lacks changes nothing.
-    /// </summary>
     public static (bool Change, long? Id) Pick(IEnumerable<(long Id, string? Title, string? Language, bool External)> tracks, SubtitleDefault wanted)
     {
         if (wanted == SubtitleDefault.Auto) return (false, null);
         if (wanted == SubtitleDefault.Off) return (true, null);
-        // Of two equal ones the file's own goes first.
-        var best = tracks.Select(t => (t.Id, Score: Score(t.Title ?? "", t.Language, wanted) is > 0 and var s ? s * 2 + (t.External ? 0 : 1) : 0))
-            .Where(t => t.Score > 0).OrderByDescending(t => t.Score).Select(t => (long?)t.Id).FirstOrDefault();
-        return (best is not null, best);
-    }
-
-    private static int Score(string title, string? language, SubtitleDefault wanted)
-    {
-        var lang = (language ?? "").ToLowerInvariant().Replace('_', '-');
-        bool hant = Hant.IsMatch(title) || HantLangs.Contains(lang), hans = Hans.IsMatch(title);
-        var zh = hans || hant || ZhLangs.Contains(lang) || Zh.IsMatch(title);
-        return wanted switch
+        var target = wanted switch
         {
-            SubtitleDefault.ZhHans => hans ? hant ? 2 : 4 : zh && !hant ? 3 : 0,
-            SubtitleDefault.ZhHant => hant ? hans ? 2 : 4 : 0,
-            SubtitleDefault.En => EnLangs.Contains(lang) || En.IsMatch(title) ? zh ? 1 : 4 : 0,
-            _ => 0,
+            SubtitleDefault.ZhHans => SubtitleTarget.Simplified,
+            SubtitleDefault.ZhHant => SubtitleTarget.Traditional,
+            SubtitleDefault.En => SubtitleTarget.English,
+            _ => throw new ArgumentOutOfRangeException(nameof(wanted)),
         };
+        var snapshot = tracks.ToArray();
+        var index = VioraEngineMethods.PreferredSubtitleTrack(
+            Array.ConvertAll(snapshot, t => new SubtitleHint(t.Language, t.Title, t.External)), target);
+        return index is { } i ? (true, snapshot[i].Id) : (false, null);
     }
 }

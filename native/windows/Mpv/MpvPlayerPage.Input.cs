@@ -157,7 +157,7 @@ internal sealed partial class MpvPlayerPage
             VirtualKey.A => CycleAudio,
             VirtualKey.C => CycleSubtitle,
             VirtualKey.Application => () => OpenMoreMenu(Center, keyboard: true),
-            _ when digit >= 0 && _durationS > 0 => () => SeekBy(_durationS * digit / 10 - (_pendingSeek ?? _positionS)),
+            _ when digit >= 0 && _durationS > 0 => () => SeekBy(_durationS * digit / 10 - (_seek.Preview ?? _positionS)),
             _ => null,
         };
         if (act is null) return false;

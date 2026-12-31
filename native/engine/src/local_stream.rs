@@ -31,15 +31,20 @@ const MAX_REQUEST_HEAD: usize = 16 * 1024;
 /// Marks a playlist entry that was an absolute path on the server.
 const ROOT: &str = "_root/";
 
-/// HLS playlists (fnOS transcodes) may name segments by absolute path, which
-/// would skip the relay: those become `<prefix>_root/...`. Relative entries
-/// already come back under the prefix; full URLs to other places stay as they are.
-fn rewrite_playlist(text: &str, prefix: &str) -> String {
+/// Resolve each playlist against its own final URL, including nested redirects.
+/// Only resources on the original server may go back through the header relay.
+fn rewrite_playlist(text: &str, prefix: &str, base: &url::Url, upstream: &url::Url) -> String {
+    let origin = upstream.origin();
+    let same_server = base.origin() == origin;
     let fix = |uri: &str| -> String {
-        match uri.strip_prefix('/') {
-            Some(rest) if !rest.starts_with('/') => format!("{prefix}{ROOT}{rest}"),
-            _ => uri.to_owned(),
+        let Ok(resolved) = base.join(uri) else {
+            return uri.to_owned();
+        };
+        if !same_server || resolved.origin() != origin {
+            return resolved.to_string();
         }
+        let path = &resolved[url::Position::BeforePath..];
+        format!("{prefix}{ROOT}{}", path.trim_start_matches('/'))
     };
     let mut out = String::with_capacity(text.len() + 256);
     for line in text.lines() {
@@ -398,6 +403,7 @@ impl Relay {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|t| t.to_ascii_lowercase().contains("mpegurl")));
         if playlist {
+            let base = response.url().clone();
             let text = match response.text().await {
                 Ok(text) if !text.trim().is_empty() => text,
                 result => {
@@ -416,7 +422,7 @@ impl Relay {
                     return reply(&mut socket, "502 Bad Gateway").await;
                 }
             };
-            let body = rewrite_playlist(&text, &self.prefix);
+            let body = rewrite_playlist(&text, &self.prefix, &base, &self.upstream);
             let head = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.apple.mpegurl\r\ncontent-length: {}\r\nConnection: close\r\n\r\n",
                 body.len()

@@ -34,7 +34,7 @@ fn file_server() -> (String, Arc<Mutex<Vec<Seen>>>) {
             None => ("200 OK", 0),
         };
         let mut out = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{SIZE}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nETag: \"file-v1\"\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{SIZE}\r\nConnection: close\r\n\r\n",
             SIZE - start,
             SIZE - 1
         )
@@ -174,8 +174,9 @@ async fn downloads_plays_offline_and_never_stores_the_address() {
 async fn pause_resume_player_hold_and_restart_continue_from_the_part() {
     let (base, seen) = file_server();
     let dir = temp_dir("resume");
-    let store = Store::in_memory().unwrap();
-    let d = Downloads::new(store.clone(), dir.clone()).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = format!("{dir}/store.sqlite");
+    let d = Downloads::new(Store::open(path.clone()).unwrap(), dir.clone()).unwrap();
     d.set_speed_limit(2);
     let e = d
         .clone()
@@ -201,7 +202,7 @@ async fn pause_resume_player_hold_and_restart_continue_from_the_part() {
 
     // A restart: the address is gone, so it waits for the host to resume.
     drop(d);
-    let d = Downloads::new(store, dir.clone()).unwrap();
+    let d = Downloads::new(Store::open(path).unwrap(), dir.clone()).unwrap();
     d.set_speed_limit(2);
     let after = d.entries().unwrap()[0].clone();
     assert_eq!(
@@ -229,9 +230,13 @@ async fn pause_resume_player_hold_and_restart_continue_from_the_part() {
         .collect();
     assert_eq!(ranges.len(), 2, "both continuations used Range: {ranges:?}");
     assert_eq!(ranges[0], format!("bytes={part}-"));
+    for req in &seen.lock().unwrap()[1..] {
+        assert_eq!(req.header("if-range"), Some("\"file-v1\""));
+    }
     d.remove(e.id.clone()).unwrap();
     assert!(!std::path::Path::new(&e.path).exists());
     assert!(d.entries().unwrap().is_empty());
+    drop(d);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -258,6 +263,169 @@ async fn held_download(
     (d, e)
 }
 
+/// The first response stops at 3/6 bytes. Later attempts can serve a new
+/// representation, a compliant range or a server ignoring If-Range.
+fn interrupt_then(
+    tag: &'static str,
+    next: impl Fn(&Seen) -> Vec<u8> + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let first = AtomicBool::new(true);
+    serve_raw(Box::new(move |s| {
+        if first.swap(false, Ordering::Relaxed) {
+            format!("HTTP/1.1 200 OK\r\n{tag}Content-Length: 6\r\nConnection: close\r\n\r\nabc")
+                .into_bytes()
+        } else {
+            next(s)
+        }
+    }))
+}
+
+const V1: &str = "ETag: \"v1\"\r\n";
+
+async fn interrupted_download(
+    dir: &str,
+    base: &str,
+) -> (Arc<Downloads>, viora_engine::downloads::DownloadEntry) {
+    let (d, e) = held_download(dir, base).await;
+    d.clone().set_playing(false).await;
+    wait_for(&d, &e.id, DownloadState::Failed).await;
+    assert_eq!(std::fs::read(format!("{}.part", e.path)).unwrap(), b"abc");
+    (d, e)
+}
+
+#[tokio::test]
+async fn replacement_with_the_same_size_never_splices_two_versions() {
+    for (case, old, partial_tag) in [
+        ("if-range", V1, None),
+        ("ignored", V1, Some("ETag: \"v2\"\r\n")),
+        ("no-confirmation", V1, Some("")),
+        ("weak", "ETag: W/\"v1\"\r\n", None),
+        ("no-validator", "", None),
+    ] {
+        let (base, seen) = interrupt_then(old, move |s| {
+            if s.header("range").is_some() {
+                if let Some(tag) = partial_tag {
+                    return format!("HTTP/1.1 206 Partial\r\n{tag}Content-Length: 3\r\nContent-Range: bytes 3-5/6\r\nConnection: close\r\n\r\n456").into_bytes();
+                }
+            }
+            b"HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: 6\r\n\r\n123456".to_vec()
+        });
+        let dir = temp_dir(case);
+        let (d, e) = interrupted_download(&dir, &base).await;
+        d.clone()
+            .resume(e.id.clone(), request(&base))
+            .await
+            .unwrap();
+        wait_for(&d, &e.id, DownloadState::Done).await;
+        assert_eq!(std::fs::read(&e.path).unwrap(), b"123456", "{case}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[1].header("range"),
+            (old == V1).then_some("bytes=3-"),
+            "{case}"
+        );
+        assert_eq!(
+            seen[1].header("if-range"),
+            (old == V1).then_some("\"v1\""),
+            "{case}"
+        );
+        assert_eq!(
+            seen.len(),
+            if partial_tag.is_some() { 3 } else { 2 },
+            "{case}"
+        );
+        if partial_tag.is_some() {
+            assert_eq!(seen[2].header("range"), None);
+            assert_eq!(seen[2].header("if-range"), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn legacy_partial_is_preserved_until_the_new_response_is_validated() {
+    let (base, seen) = serve_raw(Box::new(|_| {
+        // No MIME or size. The error document spans transfer chunks.
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\n<\r\n5\r\nhtml>\r\n0\r\n\r\n".to_vec()
+    }));
+    let dir = temp_dir("legacy-prefix");
+    let (d, e) = held_download(&dir, &base).await;
+    let part = format!("{}.part", e.path);
+    std::fs::write(&part, b"old").unwrap();
+    d.clone().set_playing(false).await;
+    wait_for(&d, &e.id, DownloadState::Failed).await;
+    assert_eq!(seen.lock().unwrap()[0].header("range"), None);
+    assert_eq!(std::fs::read(&part).unwrap(), b"old");
+    assert!(!std::path::Path::new(&e.path).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn unknown_size_rejects_error_documents_but_accepts_binary_media() {
+    use DownloadState::{Done, Failed};
+    const MP4: &[u8] = b"\0\0\0\x18ftypisom";
+    const BINARY: &str = "application/octet-stream";
+    for (case, mime, payload, state) in [
+        (
+            "html",
+            "text/html; charset=utf-8",
+            b"<html>retry</html>".as_slice(),
+            Failed,
+        ),
+        ("problem", "application/problem+json", b"{}", Failed),
+        (
+            "generic-html",
+            BINARY,
+            b"\xef\xbb\xbf\r\n <!DOCTYPE html>",
+            Failed,
+        ),
+        ("mislabeled", "video/mp4", b" {\"error\":403}", Failed),
+        ("binary", BINARY, MP4, Done),
+        ("mkv", "video/x-matroska", b"\x1a\x45\xdf\xa3", Done),
+        ("video", "video/mp4", MP4, Done),
+    ] {
+        let (base, _) = serve_raw(Box::new(move |_| {
+            let mut data = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            data.extend_from_slice(payload);
+            data
+        }));
+        let dir = temp_dir(case);
+        let d = Downloads::new(Store::in_memory().unwrap(), dir.clone()).unwrap();
+        let mut media = source(case);
+        media.size = None;
+        let e = d
+            .clone()
+            .add(
+                "srv".into(),
+                "acc".into(),
+                item(case),
+                media,
+                request(&base),
+            )
+            .await
+            .unwrap();
+        wait_for(&d, &e.id, state).await;
+        let playable = d.playable("srv".into(), case.into(), "acc".into(), None);
+        assert_eq!(playable.is_some(), state == DownloadState::Done, "{case}");
+        assert!(
+            !std::path::Path::new(&format!("{}.part", e.path)).exists(),
+            "{case}"
+        );
+        if state == DownloadState::Done {
+            assert_eq!(std::fs::read(e.path).unwrap(), payload);
+        } else {
+            assert!(!std::path::Path::new(&e.path).exists());
+            assert_eq!(d.entries().unwrap()[0].received, 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn bad_responses_never_extend_or_publish_a_prefix() {
     for (case, response) in [
@@ -269,13 +437,16 @@ async fn bad_responses_never_extend_or_publish_a_prefix() {
         ("short", "206 Partial\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 2\r\n\r\nde"),
         ("empty", "204 Empty\r\n\r\n"),
         ("truncated", "200 OK\r\nContent-Length: 2\r\n\r\nde"),
+        ("login", "200 OK\r\nContent-Length: 6\r\n\r\n<html>"),
     ] {
-        let (base, _) = serve_raw(Box::new(move |_| format!("HTTP/1.1 {response}").into_bytes()));
+        let (base, _) = interrupt_then(V1, move |_| {
+            let (status, rest) = response.split_once("\r\n").unwrap();
+            format!("HTTP/1.1 {status}\r\n{V1}{rest}").into_bytes()
+        });
         let dir = temp_dir(case);
-        let (d, e) = held_download(&dir, &base).await;
+        let (d, e) = interrupted_download(&dir, &base).await;
         let part = format!("{}.part", e.path);
-        std::fs::write(&part, b"abc").unwrap();
-        d.clone().set_playing(false).await;
+        d.clone().resume(e.id.clone(), request(&base)).await.unwrap();
         wait_for(&d, &e.id, DownloadState::Failed).await;
         assert_eq!(std::fs::read(part).unwrap(), b"abc", "{case}");
         assert!(!std::path::Path::new(&e.path).exists(), "{case}");
@@ -287,15 +458,20 @@ async fn bad_responses_never_extend_or_publish_a_prefix() {
 
 #[tokio::test]
 async fn equal_length_416_restarts_without_publishing_stale_bytes() {
-    let (base, seen) = serve_raw(Box::new(|s| {
+    let (base, seen) = interrupt_then(V1, |s| {
         if s.header("range").is_some() {
             b"HTTP/1.1 416 X\r\nConnection: close\r\nContent-Range: bytes */6\r\nContent-Length: 0\r\n\r\n".to_vec()
         } else {
             b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef".to_vec()
         }
-    }));
+    });
     let dir = temp_dir("stale");
-    let (d, e) = held_download(&dir, &base).await;
+    let (d, e) = interrupted_download(&dir, &base).await;
+    d.clone().set_playing(true).await;
+    d.clone()
+        .resume(e.id.clone(), request(&base))
+        .await
+        .unwrap();
     std::fs::write(format!("{}.part", e.path), b"OLDOLD").unwrap();
     // The host polls on its own thread. Use the same Tokio adapter as the
     // generated UniFFI method; the worker must outlive this caller.
@@ -313,7 +489,7 @@ async fn equal_length_416_restarts_without_publishing_stale_bytes() {
     .unwrap();
     wait_for(&d, &e.id, DownloadState::Done).await;
     assert_eq!(std::fs::read(e.path).unwrap(), b"abcdef");
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 3);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

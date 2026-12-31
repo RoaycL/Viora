@@ -43,6 +43,7 @@ internal sealed unsafe class MpvPlayer : IDisposable
     public event Action<string>? SecondTextChanged;
     public event Action? FileLoaded;
     public event Action? PlaybackRestarted;
+    public event Action<ulong, int>? SeekRejected;
     public event Action? VideoChanged;
     /// <summary>The last frame is shown (the file stays open and paused).</summary>
     public event Action? Finished;
@@ -203,8 +204,10 @@ internal sealed unsafe class MpvPlayer : IDisposable
         set => Set("pause", value ? "yes" : "no");
     }
 
-    public bool Seek(double seconds) =>
-        Command("seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute");
+    // Distinguish seek replies from concurrent subtitle imports on the same event queue.
+    private const ulong SeekTag = 1UL << 63;
+    public bool Seek(double seconds, ulong request = 0) =>
+        Send(SeekTag | request, "seek", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "absolute");
 
     public void SetSpeed(double speed) => Set("speed", speed.ToString("0.##", CultureInfo.InvariantCulture));
     /// <summary>In percent; past 100 is mpv's boost.</summary>
@@ -292,7 +295,11 @@ internal sealed unsafe class MpvPlayer : IDisposable
             if (e == null) continue;
             if (e->EventId == MpvNative.EventCommandReply && e->ReplyUserdata != 0)
             {
-                CompleteSubtitle(e->ReplyUserdata, e->Error >= 0);
+                if ((e->ReplyUserdata & SeekTag) != 0)
+                {
+                    if (e->Error < 0) SeekRejected?.Invoke(e->ReplyUserdata & ~SeekTag, e->Error);
+                }
+                else CompleteSubtitle(e->ReplyUserdata, e->Error >= 0);
                 continue;
             }
             // loadfile replace queues the outgoing file's end and sometimes

@@ -60,6 +60,8 @@ await PlaybackLineTest.Run(Check, Listen, Serve);
 await DanmakuTest.Run(Check);
 await SubtitleTranslationTest.Run(Check);
 SubtitleSessionTest.Run(Check);
+await DetailMarksTest.Run(Check);
+PlaybackControlTest.Run(Check);
 await PreloadTest.Offline(Check);
 if (args is ["--preload-offline"]) return;
 
@@ -521,8 +523,10 @@ try
         var previousSource = playback.Source with { Streams = [video] };
         var sdrSource = previousSource with { Id = "preferred-by-server", Streams = [video with { Range = VideoRange.Sdr }] };
         var matching = previousSource with { Id = "same-quality" };
-        Check(PlayerRules.EpisodeSourceId(previousSource, [sdrSource, matching]) == matching.Id &&
-            PlayerRules.EpisodeSourceId(previousSource, [sdrSource, playback.Source]) is null,
+        var currentVersion = trial.SourcesHere(info)[0];
+        string? Inherit(MediaSource other) => PlayerRules.EpisodeSourceId(previousSource,
+            [currentVersion with { Source = sdrSource }, currentVersion with { Source = other }], SourceOrder.Quality);
+        Check(Inherit(matching) == matching.Id && Inherit(playback.Source) is null,
             "preload and next episode agree on the previous dynamic range or use the server default");
         var mixed = await info.Account.SubtitleRequests(playback.Source with { Streams =
             [supplied, supplied with { Kind = StreamKind.Audio }, supplied with { IsExternal = false }, supplied with { Index = 51 }] });

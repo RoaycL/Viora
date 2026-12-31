@@ -111,7 +111,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private int? _deferredError;
     private double _positionS, _durationS, _cacheS, _rate = 1;
     private bool _paused, _buffering, _loaded, _clockReady;
-    private double? _pendingSeek;
+    private readonly PlaybackSeek _seek = new();
     private double _volume;
     private bool _muted;
 
@@ -185,7 +185,7 @@ internal sealed partial class MpvPlayerPage : Grid
         _tick = Timer(250, Tick, true);
         _report = Timer(2_000, Report, true);
         _toastTimer = Timer(2_000, () => Motion.NoteOut(_toast, () => _toast.Visibility = Visibility.Collapsed), false);
-        _seekTimer = Timer(800, CommitSeek, false);
+        _seekTimer = Timer(PlaybackSeek.PreviewMs, CommitSeek, false);
         _countdownTimer = Timer(1_000, Countdown, true);
         _volumeTimer = Timer(800, SaveVolume, false);
 
@@ -303,6 +303,7 @@ internal sealed partial class MpvPlayerPage : Grid
         HoverKeepsOsd(_bar);
         _osd.Children.Add(_bar);
 
+        _seekBar.DragStarted += CancelPreviewSeek;
         _seekBar.Seek += SeekTo;
         _volumeSlider.Moved += f => SetVolume(f, unmute: true);
         _volumeSlider.Wheel += way => SetVolume((_muted ? 0 : _volume) + way * 0.05, unmute: true);
@@ -441,13 +442,15 @@ internal sealed partial class MpvPlayerPage : Grid
         _transcoded = transcoded;
         _loaded = _clockReady = _finished = _buffering = false;
         _subtitleRequest++;
+        _pendingAudio = null;
         _secondLine.Hide();
         var playback = stream.Context?.Playback;
         _subtitles.BeginFile(stream.Context is { } owner
             ? (owner.ServerId, (object?)playback?.Session?.Account ?? playback?.Download?.Account,
                 owner.Item.SeriesId is { Length: > 0 } series ? "series/" + series : "item/" + owner.Item.Id)
             : null);
-        _pendingSeek = null;
+        CancelPreviewSeek();
+        _seek.Restarted();
         _error.Visibility = Visibility.Collapsed;
         _title.Text = _miniTitle.Text = stream.Title;
         if (newViewing) Reset(stream);
@@ -584,7 +587,6 @@ internal sealed partial class MpvPlayerPage : Grid
         if (!_goingRound) _tried.Clear();
         _goingRound = false;
         AnswerStill(false);
-        _audioPick = null;
         ClosePanel();
         _menu.CloseAll();
         var previous = _episodes is { IsCompletedSuccessfully: true } ready &&
@@ -733,7 +735,7 @@ internal sealed partial class MpvPlayerPage : Grid
             Hook(mpv);
             if (mpv.FiltersRejected) ResetPicture(mpv);
             mpv.Set("hwdec", _prefs.HardwareDecoding ? "auto-safe" : "no");
-            mpv.Set("audio-delay", Number(_prefs.AudioDelayMs / 1000.0));
+            if (!SetAudioDelay(mpv, _prefs.AudioDelayMs / 1000.0)) Toast("未能应用音画同步设置");
             ApplyVolume();
             StyleSubtitles();
             await renderer.Ready;
@@ -771,6 +773,10 @@ internal sealed partial class MpvPlayerPage : Grid
             var at = Environment.TickCount64;
             Ui(() => action(at));
         }
+        mpv.SeekRejected += (ticket, code) => Ui(() =>
+        {
+            if (_seek.Reject(ticket)) SeekFailed(code);
+        });
         mpv.PlaybackRestarted += () => Timed(at =>
         {
             if (_openingMedia is null && _startup?.StartDelay(at) is long delay && _context is { } context)
@@ -781,13 +787,14 @@ internal sealed partial class MpvPlayerPage : Grid
                 if (_candidateLoaded) opening.TrySetResult(true);
                 return;
             }
+            _seek.Restarted();
             _clockReady = true;
             UpdateMask();
             Report();
         });
         mpv.BufferingChanged += b => Ui(() =>
         {
-            if (b && !_buffering && _clockReady && _loaded && !_paused && !_switching && _pendingSeek is null && _context is { } playing)
+            if (b && !_buffering && _clockReady && _loaded && !_paused && !_switching && !_seek.Waiting && _seek.Preview is null && _context is { } playing)
                 _engine.SampleLine(playing.Playback, null);
             _buffering = b;
             if (b) CancelPreload();
@@ -852,7 +859,7 @@ internal sealed partial class MpvPlayerPage : Grid
         UpdateMask();
         _paused = mpv.Paused;
         ShowPlaying();
-        if (_subtitles.HasAudioChoice && _subtitles.AudioFor(mpv.Tracks()) is { } audio && mpv.SelectAudio(audio)) _audioPick = audio;
+        if (_subtitles.HasAudioChoice && _subtitles.AudioFor(mpv.Tracks()) is { } audio) PickAudio(audio, remember: false);
         PickSubtitle();
         StyleSubtitles();
         if (_sleepStopped) mpv.Paused = true;
@@ -1079,6 +1086,7 @@ internal sealed partial class MpvPlayerPage : Grid
     {
         if (_closed || _switching || _stream is not { } old) return false;
         _switching = true;
+        CancelPreviewSeek();
         ClosePanel();
         StopCountdown();
         CancelPreload();
@@ -1378,6 +1386,14 @@ internal sealed partial class MpvPlayerPage : Grid
     private void Tick()
     {
         var now = DateTime.UtcNow;
+        CheckAudioSelection();
+        if (_loaded && _seek.NeedsClockCheck(Environment.TickCount64) && _mpv is { } player &&
+            player.Get("seeking") == "no" && player.GetDouble("time-pos") is >= 0)
+        {
+            AppLog.Write("operation=playback stage=seek outcome=clockRestoredWithoutRestart");
+            _seek.Restarted();
+            UpdateMask();
+        }
         var waiting = _error.Visibility == Visibility.Collapsed && (_buffering || !_loaded);
         _ring.IsActive = waiting;
         _ring.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
@@ -1399,7 +1415,7 @@ internal sealed partial class MpvPlayerPage : Grid
 
     private void ShowTimes()
     {
-        var at = _pendingSeek ?? _positionS;
+        var at = _seek.Preview ?? _positionS;
         _positionText.Text = PlayerRules.Clock(at);
         _seekBar.Show(at, _durationS, _cacheS);
         ShowMiniProgress();
@@ -1450,7 +1466,7 @@ internal sealed partial class MpvPlayerPage : Grid
     private void WatchSegments()
     {
         if (_durationS <= 0 || _switching || _finished || _segmentSession is not { } session ||
-            _pendingSeek is not null || _countdown is not null || _error.Visibility == Visibility.Visible ||
+            _seek.Preview is not null || _countdown is not null || _error.Visibility == Visibility.Visible ||
             ActualPosition() is not long actual) { ShowSkip(null); return; }
         if (!_segmentsAsked && _context is { } context)
         {
@@ -1508,17 +1524,31 @@ internal sealed partial class MpvPlayerPage : Grid
         return true;
     }
 
-    private bool SeekChecked(long targetMs)
+    private bool SeekChecked(long targetMs) => SubmitSeek(targetMs / 1000.0);
+
+    private bool SubmitSeek(double seconds)
     {
+        CancelPreviewSeek();
         try
         {
-            // An ignored command produces no PlaybackRestarted event. Keep reading
-            // the confirmed clock; ActualPosition excludes an in-progress seek.
-            if (_mpv?.Seek(targetMs / 1000.0) == true) return true;
+            if (_mpv is { } player && _seek.Submit(seconds, Environment.TickCount64, player.Seek))
+            {
+                PauseMask();
+                return true;
+            }
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { MpvTrace.Write($"seek: {e.GetType().Name}"); }
-        _segmentSession?.SeekFailed();
+        catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Fault("Player.Seek", e); }
+        SeekFailed(null);
         return false;
+    }
+
+    private void SeekFailed(int? code)
+    {
+        AppLog.Write($"operation=playback stage=seek outcome=rejected errorCode={code?.ToString() ?? "submit"}");
+        _segmentSession?.SeekFailed();
+        UpdateMask();
+        ShowTimes();
+        Toast("跳转失败，已保留当前播放位置");
     }
 
     private void ShowSkip(SkipAction? action)
@@ -1746,13 +1776,11 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_durationS > 0) seconds = Math.Clamp(seconds, 0, Math.Max(0, _durationS - 1));
         if (_finished && _stream is { } stream)
         {
+            CancelPreviewSeek();
             _ = HandOver(() => stream.Replay((long)(seconds * 1000)), notice: "正在重新播放…");
             return;
         }
-        _segmentSession?.ManualSeek();
-        _clockReady = false;
-        PauseMask();
-        _mpv.Seek(seconds);
+        if (SubmitSeek(seconds)) _segmentSession?.ManualSeek();
         ShowTimes();
     }
 
@@ -1760,24 +1788,35 @@ internal sealed partial class MpvPlayerPage : Grid
     private void SeekBy(double seconds)
     {
         if (!_loaded) return;
-        var target = Math.Max(0, (_pendingSeek ?? _positionS) + seconds);
+        var target = Math.Max(0, (_seek.Preview ?? _positionS) + seconds);
         if (_durationS > 0) target = Math.Min(target, Math.Max(0, _durationS - 1));
-        _pendingSeek = target;
+        _seek.Schedule(target, Environment.TickCount64);
         _seekText.Text = PlayerRules.Clock(target);
         _seekThumb.Show(target);
         _seekGlass.Visibility = Visibility.Visible;
         ShowOsd();
         ShowTimes();
         _seekTimer.Stop();
+        _seekTimer.Interval = TimeSpan.FromMilliseconds(PlaybackSeek.PreviewMs);
         _seekTimer.Start();
+    }
+
+    private void CancelPreviewSeek()
+    {
+        _seekTimer.Stop();
+        _seek.CancelPreview();
+        _seekGlass.Visibility = Visibility.Collapsed;
     }
 
     private void CommitSeek()
     {
-        _seekGlass.Visibility = Visibility.Collapsed;
-        if (_pendingSeek is not { } target) return;
-        _pendingSeek = null;
-        SeekTo(target);
+        var now = Environment.TickCount64;
+        if (_seek.TakePreview(now) is { } target) SeekTo(target);
+        else if (_seek.Preview.HasValue)
+        {
+            _seekTimer.Interval = TimeSpan.FromMilliseconds(_seek.Remaining(now));
+            _seekTimer.Start();
+        }
     }
 
     private void SetRate(double rate)
@@ -1791,6 +1830,7 @@ internal sealed partial class MpvPlayerPage : Grid
         if (_mpv is null || !_loaded) return;
         if (_finished && _stream is { } stream)
         {
+            CancelPreviewSeek();
             _ = HandOver(() => stream.Replay(0), notice: "正在从头播放…");
             return;
         }
@@ -1990,7 +2030,7 @@ internal sealed partial class MpvPlayerPage : Grid
     // the position requested by seek is a checkpoint before playback restarts.
     private long? ActualPosition()
     {
-        if (!_loaded || !_clockReady || _mpv is not { } mpv || mpv.Get("seeking") == "yes") return null;
+        if (!_loaded || !_clockReady || _seek.Waiting || _mpv is not { } mpv || mpv.Get("seeking") == "yes") return null;
         return mpv.GetDouble("time-pos") is >= 0 and var at && double.IsFinite(at) ? (long)(at * 1000) : null;
     }
 

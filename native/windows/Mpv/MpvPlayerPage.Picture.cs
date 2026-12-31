@@ -123,7 +123,7 @@ internal sealed partial class MpvPlayerPage
             DisableMask();
             return;
         }
-        if (!_clockReady || _sampling) return;
+        if (!_clockReady || _seek.Waiting || _sampling) return;
         var mask = _danmaku.PersonMask ??= new PersonMask();
         _sampling = true;
         renderer.Analyze(new(() => mask.CanAccept, mask.Submit, mask.Clear));

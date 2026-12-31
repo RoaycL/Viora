@@ -36,6 +36,26 @@ internal static class PlayerRulesTest
         check(PlayerRules.Neighbour(all, "b1", 1) is null && PlayerRules.Neighbour(all, "s0", 1) is null, "the last episode does not lead to the specials");
         check(PlayerRules.Seasons(all).SequenceEqual([1, 2, 0]), "specials come last");
 
+        var current = new QueueEpisode("a", "owner", all[2] with { TmdbId = "101" });
+        var seasonTwo = new QueueEpisode("b", "peer", all[1]);
+        var unknown = current with { Item = current.Item with { SeasonNumber = null } };
+        var extra = new QueueEpisode("b", "peer", all[2] with { Id = "extra", EpisodeNumber = null });
+        check(new EpisodeQueue(current, [current, seasonTwo], null).Next == seasonTwo &&
+            new EpisodeQueue(unknown, [unknown, seasonTwo], null).Next is null &&
+            new EpisodeQueue(current, [current, extra, seasonTwo], null).Next is null,
+            "cross-season autoplay needs an established season and no hidden unnumbered entries");
+        var conflict = new QueueEpisode("b", "peer", current.Item with { TmdbId = "201" });
+        var third = new QueueEpisode("b", "peer", all[2] with { Id = "a3", EpisodeNumber = 3 });
+        check(new EpisodeQueue(current, [current, conflict, third], "b").Next is null,
+            "conflicting current provider IDs stop autoplay even with one undisputed next episode");
+
+        (long, string?, string?, bool)[] tracks = [(8, "English [en-GB]", "en_GB", false), (21, null, "zh", false), (30, null, "zh-Hans", true)];
+        check(SubtitlePick.Pick(tracks[..1], SubtitleDefault.ZhHans) == (false, null) &&
+            SubtitlePick.Pick(tracks[..2], SubtitleDefault.ZhHans) == (true, 21) &&
+            SubtitlePick.Pick(tracks, SubtitleDefault.ZhHans) == (true, 30) &&
+            SubtitlePick.Pick(tracks, SubtitleDefault.En) == (true, 8),
+            "GB is a language region and explicit simplified script beats generic Chinese");
+
         check(PlayerRules.Volume(0.98, 1.03, held: false) == 1 && PlayerRules.Volume(1, 1.05, held: false) == 1.05, "volume stops at 100% before the boost");
         check(PlayerRules.Volume(1, 1.05, held: true) == 1 && PlayerRules.Volume(1.98, 2.5, held: false) == 2, "a held key stays at 100%, the top is 200%");
         check(PlayerRules.StepRate(1, 1) == 1.25 && PlayerRules.StepRate(3, 1) == 3 && PlayerRules.StepRate(0.5, -1) == 0.5, "speed steps stay in range");

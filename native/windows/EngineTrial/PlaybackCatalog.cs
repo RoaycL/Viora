@@ -11,6 +11,7 @@ namespace Viora.WinUI.EngineTrial;
 internal sealed record QueueEpisode(string ServerId, string Owner, MediaItem Item, string ServerName = "")
 {
     public bool Is(string server, string id) => ServerId == server && Item.Id == id;
+    // Display bucket only. Never use the fallback for identity or autoplay.
     public int Season => Item.SeasonNumber ?? 1;
     public int? Number => Item.EpisodeNumber;
 }
@@ -24,6 +25,7 @@ internal sealed class EpisodeQueue
     public QueueEpisode? AfterGap { get; }
     public bool Incomplete { get; }
     private readonly HashSet<QueueEpisode> _ambiguous;
+    private readonly HashSet<int?> _unknownEnds;
 
     // This is one playback queue. Advancing to the next row does not need
     // another complete round of Episodes requests on every library.
@@ -32,6 +34,7 @@ internal sealed class EpisodeQueue
         Current = current;
         Items = previous.Items;
         _ambiguous = previous._ambiguous;
+        _unknownEnds = previous._unknownEnds;
         (Previous, Next, AfterGap) = Neighbours();
     }
 
@@ -39,7 +42,7 @@ internal sealed class EpisodeQueue
     {
         if (Incomplete) return null;
         var row = Items.FirstOrDefault(r => r.Is(episode.ServerId, episode.Item.Id) && r.Owner == episode.Owner &&
-            r.Item.SeriesId == episode.Item.SeriesId && r.Season == episode.Season && r.Number == episode.Number);
+            r.Item.SeriesId == episode.Item.SeriesId && r.Item.SeasonNumber == episode.Item.SeasonNumber && r.Number == episode.Number);
         return row is null ? null : new EpisodeQueue(this, row);
     }
 
@@ -55,7 +58,12 @@ internal sealed class EpisodeQueue
             .ThenByDescending(x => x.ServerId == preferred)
             .ThenByDescending(x => x.ServerId == current.ServerId)
             .ThenBy(x => x.ServerId, StringComparer.Ordinal).ThenBy(x => x.Item.Id, StringComparer.Ordinal).ToArray();
-        var slots = all.Where(x => x.Season >= 0 && x.Number is > 0).GroupBy(x => (x.Season, x.Number));
+        // Even rows omitted from the panel (an unnumbered copy on a peer)
+        // can disprove a season boundary. A missing season is never season 1.
+        static bool Numbered(QueueEpisode e) => e.Item.SeasonNumber is >= 0 && e.Number is > 0;
+        _unknownEnds = all.Where(e => !Numbered(e))
+            .Select(e => e.Item.SeasonNumber is >= 0 ? e.Item.SeasonNumber : null).ToHashSet();
+        var slots = all.Where(Numbered).GroupBy(x => (x.Item.SeasonNumber, x.Number));
         _ambiguous = [];
         var chosen = new List<QueueEpisode>();
         foreach (var group in slots)
@@ -70,7 +78,7 @@ internal sealed class EpisodeQueue
             }
             else chosen.Add(first);
         }
-        Items = chosen.Concat(all.Where(x => x.ServerId == current.ServerId && x.Number is null or <= 0))
+        Items = chosen.Concat(all.Where(x => x.ServerId == current.ServerId && !Numbered(x)))
             .OrderBy(x => x.Season == 0 ? int.MaxValue : x.Season).ThenBy(x => x.Number ?? int.MaxValue).ToArray();
         (Previous, Next, AfterGap) = Neighbours();
     }
@@ -104,8 +112,14 @@ internal sealed class EpisodeQueue
             ? (previous, next, null) : (previous, null, next);
     }
 
-    private bool Adjacent(QueueEpisode a, QueueEpisode b) => a.Season == b.Season
-        ? (long?)a.Number + 1 == b.Number : !Incomplete && a.Season > 0 && (long)a.Season + 1 == b.Season && b.Number == 1;
+    private bool Adjacent(QueueEpisode a, QueueEpisode b)
+    {
+        if (a.Item.SeasonNumber is not int from || b.Item.SeasonNumber is not int to ||
+            a.Number is not > 0 || b.Number is not > 0) return false;
+        if (from == to) return (long?)a.Number + 1 == b.Number;
+        return !Incomplete && from > 0 && (long)from + 1 == to && b.Number == 1
+            && !_unknownEnds.Contains(null) && !_unknownEnds.Contains(from);
+    }
 }
 
 internal sealed record SourceBatch(PlayerSource[] Options, string[] Missed, bool RetryAll = false)

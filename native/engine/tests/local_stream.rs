@@ -202,7 +202,12 @@ async fn hls_playlists_and_segments_go_through_the_relay() {
         .split_once('/')
         .unwrap()
         .1;
-    assert!(list.contains("\nseg0.ts\n"), "{list}");
+    assert!(
+        list.contains(&format!(
+            "\n/{token_dir}/_root/v/api/v1/play/preset/abc/seg0.ts\n"
+        )),
+        "{list}"
+    );
     assert!(
         list.contains(&format!(
             "\n/{token_dir}/_root/v/api/v1/play/preset/abc/seg1.ts?x=1\n"
@@ -240,6 +245,57 @@ async fn hls_playlists_and_segments_go_through_the_relay() {
     assert!(out.starts_with("HTTP/1.1 404"), "{out}");
     assert_eq!(log.lock().unwrap().len(), before);
     stream.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_playlist_resolves_media_against_its_final_url() {
+    let (base, _) = common::serve_raw(Box::new(|seen| {
+        assert_eq!(seen.header("Authorization"), Some("tok"));
+        let body = match seen.target.as_str() {
+            "/start.m3u8" => return b"HTTP/1.1 302 Found\r\nLocation: /show/s1/index.m3u8?master=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/show/s1/index.m3u8?master=1" => "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/a.m3u8?lang=zh\"\n#EXT-X-STREAM-INF:BANDWIDTH=300000\nvideo.m3u8\n",
+            "/show/s1/video.m3u8" => return b"HTTP/1.1 302 Found\r\nLocation: /cuts/v/index.m3u8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            "/cuts/v/index.m3u8" => "#EXTM3U\n#EXT-X-MAP:URI=\"../init.mp4?v=1\"\n#EXTINF:6,\nseg.ts?x=a%2Fb&n=2\nhttps://cdn.example.org/elsewhere.ts\n",
+            "/cuts/v/seg.ts?x=a%2Fb&n=2" => "video",
+            "/cuts/init.mp4?v=1" => "init",
+            "/show/s1/audio/a.m3u8?lang=zh" => "#EXTM3U\nsound.aac\n",
+            "/show/s1/audio/sound.aac" => "audio",
+            other => panic!("unexpected upstream request {other}"),
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }));
+    let stream = local_stream(
+        PlaybackRequest {
+            url: format!("{base}/start.m3u8"),
+            headers: vec![Header {
+                name: "Authorization".into(),
+                value: "tok".into(),
+            }],
+        },
+        common::identity(),
+    )
+    .await
+    .unwrap();
+    let url = url::Url::parse(&stream.url()).unwrap();
+    let fetch = |path: &str| {
+        let response = get(url.join(path).unwrap().as_str(), "");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        response.split_once("\r\n\r\n").unwrap().1.to_owned()
+    };
+    let master = fetch("");
+    let audio = fetch(master.split('"').nth(1).unwrap());
+    assert_eq!(fetch(audio.lines().last().unwrap()), "audio");
+    let video = fetch(master.lines().last().unwrap());
+    assert_eq!(fetch(video.split('"').nth(1).unwrap()), "init");
+    assert_eq!(fetch(video.lines().nth(3).unwrap()), "video");
+    assert_eq!(
+        video.lines().last(),
+        Some("https://cdn.example.org/elsewhere.ts")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

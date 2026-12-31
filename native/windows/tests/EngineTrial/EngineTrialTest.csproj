@@ -17,6 +17,7 @@
     <Compile Include="../../HttpsMediaCursor.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.cs" />
     <Compile Include="../../EngineTrial/AppLog.cs" />
+    <Compile Include="../../EngineTrial/DetailMarks.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Home.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Feeds.cs" />
     <Compile Include="../../EngineTrial/EngineTrialSession.Player.cs" />
@@ -33,6 +34,8 @@
     <Compile Include="../../EngineTrial/DanmakuLoad.cs" />
     <Compile Include="../../EngineTrial/DanmakuLayout.cs" />
     <Compile Include="../../Mpv/SubtitleSession.cs" />
+    <Compile Include="../../Mpv/PlaybackSeek.cs" />
+    <Compile Include="../../Mpv/AudioSelection.cs" />
     <Compile Include="../../EngineTrial/EngineSettings.cs" />
     <Compile Include="../../EngineTrial/PosterCache.cs" />
   </ItemGroup>

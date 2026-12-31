@@ -225,15 +225,13 @@ internal sealed partial class MpvPlayerPage
         _menu.OpenPanel(new PlayerControlPanel(AudioPanel), RectOf(_audioButton.View), keyboard, width: 480);
     }
 
-    // A pick reaches mpv a moment later; the menu that stays open shows it at once.
-    private long? _audioPick;
+    private AudioSelection? _pendingAudio;
 
     /// <summary>The 音轨 panel: tracks as cards, then 音画同步 as a stepper.</summary>
     private void AudioPanel(PlayerControlPanel p)
     {
         var tracks = _mpv?.Tracks().Where(t => t.Type == "audio").ToList() ?? [];
-        var now = tracks.Any(t => t.Id == _audioPick) ? _audioPick : tracks.FirstOrDefault(t => t.Selected)?.Id;
-        var current = tracks.FirstOrDefault(t => t.Id == now);
+        var current = tracks.FirstOrDefault(t => t.Selected);
         p.Header("音轨", $"{tracks.Count} 条音轨{(current is null ? "" : " · 正在播放 " + TrackName(current))}");
         foreach (var t in tracks)
         {
@@ -241,34 +239,75 @@ internal sealed partial class MpvPlayerPage
             if (!string.IsNullOrWhiteSpace(t.Title) && !string.IsNullOrWhiteSpace(t.Language) && t.Language != "und") meta.Add(t.Language!);
             if (t.Channels is > 0 and var ch) meta.Add(ch switch { 1 => "单声道", 2 => "立体声", 6 => "5.1", 8 => "7.1", _ => $"{ch} 声道" });
             if (t.External) meta.Add("外挂");
-            p.Choice(TrackName(t), string.Join(" · ", meta), t.Codec?.ToUpperInvariant(), t.Id == now, () => { PickAudio(t); p.Refresh(); });
+            p.Choice(TrackName(t), string.Join(" · ", meta), t.Codec?.ToUpperInvariant(), t.Id == current?.Id, () => PickAudio(t.Id));
         }
         p.Divider();
         var spec = AdjustSpec.AudioDelay;
+        var delay = _mpv?.GetDouble("audio-delay");
         void Delay(double seconds)
         {
             var v = spec.Snap(seconds);
-            _mpv?.Set("audio-delay", Number(v));
-            _prefs.AudioDelayMs = (int)Math.Round(v * 1000);
+            if (_mpv is not { } player || !SetAudioDelay(player, v))
+            {
+                Toast("音画同步调整未生效，请重试");
+            }
+            else
+            {
+                try { _prefs.AudioDelayMs = (int)Math.Round(v * 1000); }
+                catch (EngineException e) { Toast("本次调整已生效，未能保存：" + EngineTrialSession.Describe(e)); }
+            }
             p.Refresh();
         }
-        p.Stepper("音画同步", PlayerRules.AudioDelay(_prefs.AudioDelayMs / 1000.0), way => Delay(_prefs.AudioDelayMs / 1000.0 + way * spec.Fine), () => Delay(0));
+        p.Stepper("音画同步", delay is { } d ? PlayerRules.AudioDelay(d) : "暂不可用",
+            way => Delay((delay ?? 0) + way * spec.Fine), () => Delay(0));
     }
 
-    private bool PickAudio(MpvTrack track)
+    private static bool SetAudioDelay(MpvPlayer player, double seconds)
     {
-        if (_mpv?.SelectAudio(track.Id) != true) { Toast("切换音轨失败"); return false; }
-        _audioPick = track.Id;
-        _subtitles.RememberAudio(track);
-        return true;
+        if (AudioSelection.ApplyDelay(seconds, v => player.Set("audio-delay", Number(v)),
+            () => player.GetDouble("audio-delay"))) return true;
+        AppLog.Write("operation=playback stage=audioDelay outcome=unconfirmed");
+        return false;
+    }
+
+    private void PickAudio(long id, bool announce = false, bool remember = true)
+    {
+        _pendingAudio = null;
+        if (!_loaded || _mpv?.SelectAudio(id) != true)
+        {
+            AppLog.Write($"operation=playback stage=selectAudio outcome=rejected track={id}");
+            Toast("切换音轨失败");
+            return;
+        }
+        _pendingAudio = new(id, Environment.TickCount64, announce, remember);
+        CheckAudioSelection();
+    }
+
+    // Check immediately, then only while a request is pending on the existing 250 ms UI tick.
+    private void CheckAudioSelection()
+    {
+        if (_pendingAudio is not { } pending || !_loaded || _mpv is not { } player) return;
+        if (pending.Confirmed(player.Tracks()) is { } track)
+        {
+            if (pending.Remember) _subtitles.RememberAudio(track);
+            if (pending.Announce) Toast("音轨：" + track.Label);
+        }
+        else
+        {
+            if (!pending.Expired(Environment.TickCount64)) return;
+            AppLog.Write($"operation=playback stage=selectAudio outcome=unconfirmed track={pending.Id}");
+            Toast("未能确认音轨切换，已保留原有偏好");
+        }
+        _pendingAudio = null;
+        _menu.RefreshPanel(AudioPanel);
     }
 
     private void CycleAudio()
     {
         var tracks = _mpv?.Tracks().Where(t => t.Type == "audio").ToList() ?? [];
         if (tracks.Count == 0) return;
-        var next = tracks[(tracks.FindIndex(t => t.Selected) + 1) % tracks.Count];
-        if (PickAudio(next)) Toast("音轨：" + next.Label);
+        var index = tracks.FindIndex(t => _pendingAudio is { } pending ? t.Id == pending.Id : t.Selected);
+        PickAudio(tracks[(index + 1) % tracks.Count].Id, announce: true);
     }
 
     // ---- 字幕 ----

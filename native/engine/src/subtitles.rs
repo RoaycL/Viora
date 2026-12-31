@@ -41,6 +41,72 @@ impl SubtitleLanguage {
     }
 }
 
+/// Pass only track labels, not playback URLs or the full media graph.
+#[derive(uniffi::Record)]
+pub struct SubtitleHint {
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub external: bool,
+}
+
+impl SubtitleHint {
+    fn scores(&self) -> viora_core::subtitles::SubtitleScores {
+        viora_core::subtitles::classify(
+            self.language.as_deref().unwrap_or_default(),
+            self.title.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
+#[derive(uniffi::Enum)]
+pub enum SubtitleTarget {
+    Simplified,
+    Traditional,
+    English,
+}
+
+/// Index in the supplied snapshot, or keep the player's own choice.
+#[uniffi::export]
+pub fn preferred_subtitle_track(tracks: Vec<SubtitleHint>, target: SubtitleTarget) -> Option<u32> {
+    tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, track)| {
+            let scores = track.scores();
+            let score = match target {
+                SubtitleTarget::Simplified => scores.simplified,
+                SubtitleTarget::Traditional => scores.traditional,
+                SubtitleTarget::English => scores.english,
+            };
+            (score > 0).then_some((score, !track.external, std::cmp::Reverse(i)))
+        })
+        .max()
+        .map(|(_, _, i)| i.0 as u32)
+}
+
+#[derive(uniffi::Record)]
+pub struct SubtitleSourceHints {
+    pub tracks: Vec<SubtitleHint>,
+}
+
+/// One call per panel, with one flag per source in the same order.
+#[uniffi::export]
+pub fn preferred_subtitle_sources(sources: Vec<SubtitleSourceHints>, bilingual: bool) -> Vec<bool> {
+    sources
+        .iter()
+        .map(|source| {
+            source.tracks.iter().any(|track| {
+                let scores = track.scores();
+                if bilingual {
+                    scores.bilingual
+                } else {
+                    scores.simplified > 0 || scores.traditional > 0
+                }
+            })
+        })
+        .collect()
+}
+
 /// What to find subtitles for: for an episode, the series' ids plus numbers.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct SubtitleQuery {
@@ -234,19 +300,16 @@ pub fn episode_of(file_name: &str) -> Option<(Option<i32>, i32)> {
 
 fn file_score(name: &str, language: Option<SubtitleLanguage>) -> i32 {
     let n = name.to_lowercase();
-    let chs = n.contains("chs")
-        || n.contains('简')
+    // A pack can mix en-GB, zh-Hant and zh-Hans. Keep filename-only
+    // aliases separate from region tags and from incidental words in a title.
+    let scores = viora_core::subtitles::classify("", &n);
+    let cht = scores.traditional > 0 || find_word(&n, "tc", false, true);
+    let chs = scores.simplified >= 3
+        || (!cht && find_word(&n, "zh", true, true))
         || find_word(&n, "sc", false, true)
-        || n.contains(".zh")
-        || n.contains("gb");
-    let cht = n.contains("cht")
-        || n.contains('繁')
-        || find_word(&n, "tc", false, true)
-        || n.contains("big5");
-    let eng = find_word(&n, "en", true, true)
-        || find_word(&n, "eng", true, true)
-        || n.contains("english")
-        || n.contains('英');
+        || n.split('.').any(|tag| tag == "gb");
+    let eng =
+        scores.english > 0 || find_word(&n, "en", true, true) || find_word(&n, "eng", true, true);
     let mut s = 0;
     if language == Some(SubtitleLanguage::English) {
         if eng {
@@ -300,14 +363,11 @@ pub fn pick_file(
             return None;
         }
     }
-    // Stable: the first of the best.
-    let mut best = text[0];
-    for &i in &text[1..] {
-        if file_score(&names[i], language) > file_score(&names[best], language) {
-            best = i;
-        }
-    }
-    Some(best)
+    // Score each candidate once, retaining the first equally good file.
+    text.into_iter()
+        .map(|i| (file_score(&names[i], language), std::cmp::Reverse(i)))
+        .max()
+        .map(|(_, i)| i.0)
 }
 
 /// UTF-8 BOM dropped, UTF-16 (with BOM) converted; anything else unchanged.
@@ -1015,6 +1075,21 @@ mod tests {
         );
         let plain: Vec<String> = ["a.srt", "b.srt"].iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(pick_file(&plain, None, Some(1), Some(3)), Some(0));
+    }
+
+    #[test]
+    fn subtitle_packs_distinguish_english_regions_and_chinese_scripts() {
+        let names = ["Show.en-GB.ass", "Show.zh-Hant.ass", "Show.zh-Hans.srt"].map(String::from);
+        assert_eq!(
+            pick_file(&names, Some(SubtitleLanguage::Chinese), None, None),
+            Some(2)
+        );
+        assert_eq!(
+            pick_file(&names, Some(SubtitleLanguage::English), None, None),
+            Some(0)
+        );
+        let encoded = ["Show.en_GB.ass", "Show.GB.srt"].map(String::from);
+        assert_eq!(pick_file(&encoded, None, None, None), Some(1));
     }
 
     #[test]

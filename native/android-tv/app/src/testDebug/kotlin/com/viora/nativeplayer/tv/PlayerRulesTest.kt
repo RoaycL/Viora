@@ -206,6 +206,59 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun missingMetadataOrContradictoryIdsAtEitherEndBlockAutoplay() {
+        val first = item(ItemKind.EPISODE, 1, 8).copy(tmdbId = "101")
+        val now = version("a", 1920, item = first)
+        val own = EpisodeRef("a", now.accountScope, first)
+        val other = EpisodeRef("b", "scope-b", first.copy(tmdbId = "201"))
+        val unknown = other.copy(server = "c", item = first.copy(tmdbId = null))
+        val next = other.copy(item = first.copy(id = "9", episodeNumber = 9, tmdbId = "209"))
+        val season = other.copy(item = item(ItemKind.EPISODE, 2, 1))
+        for (rows in listOf(listOf(own, unknown, other, next), listOf(next, other, unknown, own))) {
+            val queue = episodeSlots(now, rows)
+            val target = queue.neighbour(now, 1)!!
+            assertEquals(next, target.primary)
+            assertEquals(false, target.follows(first))
+            assertEquals(rows.toSet(), queue.flatMap { it.copies }.toSet())
+        }
+        val conflict = next.copy(server = "c", item = next.item.copy(tmdbId = "309"))
+        assertEquals(false, episodeSlots(now, listOf(own, next, conflict)).neighbour(now, 1)!!.follows(first))
+        val missing = now.copy(item = first.copy(seasonNumber = null))
+        val entries = listOf(own.copy(item = missing.item), season)
+        assertEquals(false, episodeSlots(missing, entries).neighbour(missing, 1)!!.follows(missing.item))
+        val unnumbered = other.copy(item = first.copy(id = "extra", episodeNumber = null))
+        assertEquals(false, episodeSlots(now, listOf(own, unnumbered, season)).neighbour(now, 1)!!.follows(first))
+    }
+
+    @Test
+    fun chineseLanguageEvidenceIsIndependentOfRegionAndBilingualLabels() {
+        val uk = SubtitlePick.Track(9, "English [en-GB]", "en_GB", false)
+        val plain = SubtitlePick.Track(21, null, "zh", false)
+        val simplified = SubtitlePick.Track(30, null, "zh-Hans", true)
+        assertEquals(21, SubtitlePick.pick(listOf(uk, plain), SubtitleDefault.ZH_HANS))
+        assertEquals(30, SubtitlePick.pick(listOf(plain, simplified), SubtitleDefault.ZH_HANS))
+        assertEquals(9, SubtitlePick.pick(listOf(plain, uk), SubtitleDefault.EN))
+        assertNull(SubtitlePick.pick(listOf(uk), SubtitleDefault.ZH_HANS))
+
+        fun cut(id: String, label: String, lang: String, rate: Long, width: Int = 1920): PlayerSource {
+            val version = version("a", width, rate)
+            val video = version.source.streams.single()
+            val sub = video.copy(kind = StreamKind.SUBTITLE, title = label, language = lang)
+            return version.copy(source = version.source.copy(id = id, streams = listOf(video, sub)))
+        }
+        val es = cut("es", "English/Spanish Bilingual", "es", 9_000_000)
+        val cn = cut("cn", "简体中文", "zh", 4_000_000)
+        val dual = cut("dual", "中英双语", "zh", 3_000_000, 1280)
+        assertEquals(cn, PlayerRules.rank(listOf(es, cn), null, SourceOrder.SUBTITLE).first())
+        assertEquals(true, PlayerRules.preferredSubtitle(es.source, bilingual = true))
+        for (input in listOf(listOf(cn, dual), listOf(dual, cn))) {
+            val panel = PlayerRules.rank(input, null, SourceOrder.BILINGUAL)
+            assertEquals(dual, panel.first())
+            assertEquals(dual, PlayerRules.episodeVersion(panel, cn.source, SourceOrder.BILINGUAL))
+        }
+    }
+
+    @Test
     fun refreshedSubtitleListKeepsLocalFilesAndRebindsServerTracksToNewUrls() {
         val primary = EngineBrowser.Subtitle("https://old/1", "text/vtt", "zh", "中文", true, 1)
         val second = primary.copy(url = "https://old/2", streamIndex = 2)

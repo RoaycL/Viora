@@ -2,11 +2,11 @@ package com.viora.nativeplayer.tv
 
 import uniffi.viora_engine.ItemKind
 import uniffi.viora_engine.MediaItem
-import uniffi.viora_engine.samePlaybackItem
 
 /** File IDs are unique only within an account. Season/episode numbers belong to a confirmed series. */
 internal data class EpisodeRef(val server: String, val scope: String, val item: MediaItem) {
     fun matches(o: PlayerSource) = server == o.serverId && scope == o.accountScope && item.id == o.item.id
+    val numbered get() = (item.seasonNumber ?: -1) >= 0 && (item.episodeNumber ?: 0) > 0
 }
 
 internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean, private val canCrossSeason: Boolean) {
@@ -16,8 +16,8 @@ internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean,
 
     /** Gaps and unnumbered or contradictory entries need an explicit choice before jumping. */
     fun follows(current: MediaItem): Boolean {
-        val season = item.seasonNumber ?: 1
-        val from = current.seasonNumber ?: 1
+        val season = item.seasonNumber ?: return false
+        val from = current.seasonNumber ?: return false
         val number = item.episodeNumber ?: return false
         val previous = current.episodeNumber ?: return false
         if (ambiguous || number <= 0 || previous <= 0 || season < 0 || from < 0) return false
@@ -26,25 +26,37 @@ internal class EpisodeSlot(val copies: List<EpisodeRef>, val ambiguous: Boolean,
     }
 }
 
+// Parent/season/episode have already matched. Compare each provider once,
+// so an ID-less copy cannot bridge incompatible IDs or trigger pairwise FFI.
+private inline fun List<EpisodeRef>.conflictingId(field: (MediaItem) -> String?): Boolean {
+    var known: String? = null
+    for (copy in this) {
+        val id = field(copy.item)?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+        if (known != null && id != known) return true
+        known = id
+    }
+    return false
+}
+
 /** Group after parent matching. No other server may override a conflicting file on the home server. */
 internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: Boolean = true): List<EpisodeSlot> {
-    // A synthetic current item cannot prove the end of a season after the primary server failed.
-    val canCrossSeason = complete && entries.any { it.matches(o) }
     val unique = (listOf(EpisodeRef(o.serverId, o.accountScope, o.item)) + entries)
         .filter { it.item.kind == ItemKind.EPISODE }
         .distinctBy { Triple(it.server, it.scope, it.item.id) }
-        .sortedWith(compareBy({ it.server != o.serverId }, { it.server }, { it.item.seriesId }))
-    val numbered = unique.filter { it.item.episodeNumber != null }
-        .groupBy { (it.item.seasonNumber ?: 1) to it.item.episodeNumber }
-    val slots = numbered.values.map { candidates ->
-        val first = candidates.first()
-        val same = mutableListOf(first)
-        for (other in candidates.drop(1)) {
-            if (same.all { samePlaybackItem(it.item, other.item, true) }) same += other
-        }
-        EpisodeSlot(same, same.size != candidates.size, canCrossSeason)
+        .sortedWith(compareBy({ it.server != o.serverId }, { it.server }, { it.item.seriesId }, { it.item.id }))
+    val (numbered, unknown) = unique.partition { it.numbered }
+    // An unknown season, a missing episode number in the outgoing season, or
+    // a partial response means the last numbered episode may not be the finale.
+    val canCrossSeason = complete && entries.any { it.matches(o) } &&
+        unknown.none { (it.item.seasonNumber ?: -1) < 0 }
+    val unknownEnds = unknown.mapTo(mutableSetOf()) { it.item.seasonNumber }
+    val slots = numbered.groupBy { it.item.seasonNumber to it.item.episodeNumber }.flatMap { (key, candidates) ->
+        val conflict = candidates.size > 1 && (candidates.conflictingId { it.tmdbId } ||
+            candidates.conflictingId { it.imdbId } || candidates.conflictingId { it.tvdbId })
+        if (conflict) candidates.map { EpisodeSlot(listOf(it), true, false) }
+        else listOf(EpisodeSlot(candidates, false, canCrossSeason && key.first?.minus(1) !in unknownEnds))
     }
-    val unnamed = unique.filter { it.server == o.serverId && it.item.episodeNumber == null }.map { EpisodeSlot(listOf(it), true, false) }
+    val unnamed = unknown.filter { it.server == o.serverId }.map { EpisodeSlot(listOf(it), true, false) }
     return (slots + unnamed).sortedWith(compareBy(
         { if (it.item.seasonNumber == 0) Int.MAX_VALUE else it.item.seasonNumber ?: 1 },
         { it.item.episodeNumber ?: Int.MAX_VALUE },
@@ -53,6 +65,12 @@ internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: 
 
 internal fun List<EpisodeSlot>.neighbour(o: PlayerSource, step: Int): EpisodeSlot? {
     val current = indexOfFirst { it.contains(o) }
-    if (current < 0) return null
-    return getOrNull(current + step)?.takeIf { (it.item.seasonNumber == 0) == (o.item.seasonNumber == 0) }
+    if (current < 0 || step == 0) return null
+    var index = current + step
+    // Keep conflicting copies in the panel, but never treat one as another episode.
+    while (index in indices && this[index].item.seasonNumber == o.item.seasonNumber &&
+        this[index].item.episodeNumber == o.item.episodeNumber) index += step
+    val target = getOrNull(index)?.takeIf { (it.item.seasonNumber == 0) == (o.item.seasonNumber == 0) } ?: return null
+    // A conflict at either end requires confirmation, including on queue reuse.
+    return if (this[current].ambiguous) EpisodeSlot(target.copies, true, false) else target
 }

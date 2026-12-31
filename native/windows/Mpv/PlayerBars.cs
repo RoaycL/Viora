@@ -31,6 +31,7 @@ internal sealed class PlayerSeekBar : Grid
     private double? _hover, _drag, _shown;
     private IReadOnlyList<double> _markSeconds = [];
 
+    public event Action? DragStarted;
     public event Action<double>? Seek;
     private FrameworkElement? _infoPanel;
     internal FrameworkElement? InfoPanel
@@ -73,6 +74,7 @@ internal sealed class PlayerSeekBar : Grid
             e.Handled = true;
             if (_length <= 0 || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
             if (!CapturePointer(e.Pointer)) return;
+            DragStarted?.Invoke();
             _drag = At(e);
             Draw();
         };
