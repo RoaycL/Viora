@@ -139,6 +139,28 @@ static async Task Check(string mode, string clip, bool enhanced)
     Console.WriteLine($"PASS requested={mode} actual={renderer.PathName} fallback={mode != renderer.PathName} firstPresentMs={afterLoaded} " +
                       $"seeks=2 resizes=3 probes={frames.Length} readbacks={frames.Count(f => f.HasValue)}");
 
+    // Popup frosted glass: blurred inside the area only, in the right orientation, and gone again after.
+    // The paused frame is blue above y=180 and red below; the area starts just above the edge.
+    uint[]? column = null;
+    renderer.TestColumn = c => Volatile.Write(ref column, c);
+    int Mixed()
+    {
+        var c = Volatile.Read(ref column) ?? throw new InvalidOperationException("No column read back");
+        return c.Skip(190).Take(70).Count(p => (p & 255) > 50 && (p >> 16 & 255) > 50);
+    }
+    await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
+    var sharp = Mixed();
+    renderer.Blur([new MpvBlur.Area(160, 176, 320, 180, 24)]);
+    await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
+    var soft = Mixed();
+    renderer.Blur(null);
+    await renderer.Probe().WaitAsync(TimeSpan.FromSeconds(5));
+    var cleared = Mixed();
+    renderer.TestColumn = null;
+    if (sharp > 2 || soft < 8 || cleared > 2)
+        throw new InvalidOperationException($"Popup blur wrong: mixed rows sharp={sharp} blurred={soft} cleared={cleared}");
+    Console.WriteLine($"PASS popup blur requested={mode} mixed rows {sharp} → {soft} → {cleared}");
+
     if (mode == "finish") await SubtitleTrackTest.Run(player, clip);
     if (mode == "direct" && enhanced)
     {

@@ -421,6 +421,11 @@ internal sealed partial class ShellWindow
                                     mpv.ShotOpen(view);
                                     await Shot($"5b-player-{view.Replace('>', '-')}", 2, mpv);
                                 }
+                                // The real picture under an open popup: the renderer frosts it (XAML shots show the video black).
+                                mpv.ShotOpen("slider-done");
+                                mpv.ShotOpen("subtitles");
+                                await Task.Delay(800);
+                                await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame-frosted.bmp"));
                                 mpv.ShotOpen("slider-done");
                                 var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
                                 Note($"mpv picture: {(probe is { } p ? $"top 0x{p.Top:X8} bottom 0x{p.Bottom:X8}" : "none")}");
