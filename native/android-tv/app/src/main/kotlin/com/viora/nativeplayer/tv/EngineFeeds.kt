@@ -551,10 +551,8 @@ internal suspend fun EngineBrowser.sourcesEverywhere(
     suspend fun fetch(copy: ServerItem) {
         val id = copy.serverId
         if (only != null && id !in only) return
-        if (copy !== home && unreachable(id)) {
-            failed.add(id)
-            return
-        }
+        // Another server that stopped answering is skipped until a background check finds it.
+        if (copy !== home && unreachable(id)) return
         try {
             val sources = withTimeoutOrNull(SIDE_TIMEOUT_MS) {
                 val account = on(id)
@@ -632,6 +630,8 @@ internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSl
     val missed = ConcurrentLinkedQueue<String>()
     val home = ServerItem(o.serverId, o.item)
     suspend fun load(id: String, parent: String) {
+        // Another server that stopped answering is skipped until a background check finds it.
+        if (id != o.serverId && unreachable(id)) return
         val items = quietly {
             val account = on(id)
             val scope = scopeOf(id)

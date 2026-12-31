@@ -131,14 +131,33 @@ impl From<reqwest::Error> for EngineError {
     }
 }
 
-/// Same status mapping as the shared playback rules.
+/// Same status mapping as the shared playback rules, except that a gateway
+/// saying the media server behind it can't be reached (502, Cloudflare
+/// 520-524 and 530) is the server being unreachable, not a server error.
 pub(crate) fn check_status(status: u16) -> Result<(), EngineError> {
     match status {
         200..=299 => Ok(()),
+        502 | 520..=524 | 530 => Err(EngineError::Transport(String::new())),
         s => viora_core::emby_playback::classify_status(i32::from(s))
             .map_err(EngineError::from)
             .and(Err(EngineError::InvalidResponse(format!(
                 "unexpected HTTP {s}"
             )))),
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn gateway_errors_mean_unreachable() {
+        for s in [502, 520, 522, 523, 524, 530] {
+            assert!(matches!(check_status(s), Err(EngineError::Transport(_))), "{s}");
+        }
+        assert!(matches!(check_status(500), Err(EngineError::ServerError(_))));
+        assert!(matches!(check_status(503), Err(EngineError::ServerError(_))));
+        assert!(matches!(check_status(504), Err(EngineError::Timeout(_))));
+        assert!(check_status(204).is_ok());
     }
 }
