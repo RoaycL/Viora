@@ -49,6 +49,20 @@ internal static class PlayerRulesTest
         check(new EpisodeQueue(current, [current, conflict, third], "b").Next is null,
             "conflicting current provider IDs stop autoplay even with one undisputed next episode");
 
+        var sparse = current with { Item = current.Item with { TmdbId = null } };
+        var bridge = sparse with { ServerId = "c", Owner = "third" };
+        var changed = current with { Item = current.Item with { TmdbId = "201" } };
+        foreach (var input in new[] { new[] { current, bridge, conflict, third }, new[] { third, conflict, bridge, current } })
+        {
+            var refreshed = new EpisodeQueue(sparse, input, "b");
+            check(refreshed.Next is null && refreshed.Items.Length == 4 && refreshed.Items.Contains(conflict)
+                && refreshed.Items.Count(e => e.Is("a", sparse.Item.Id)) == 1,
+                "a sparse playing snapshot cannot hide the listing's provider ID behind another unknown copy");
+        }
+        check(new EpisodeQueue(current, [changed, third], null).Next is null &&
+            new EpisodeQueue(sparse, [current, third], null).Next == third,
+            "a changed ID for the playing file blocks autoplay, while filling in a missing ID is safe");
+
         (long, string?, string?, bool)[] tracks = [(8, "English [en-GB]", "en_GB", false), (21, null, "zh", false), (30, null, "zh-Hans", true)];
         check(SubtitlePick.Pick(tracks[..1], SubtitleDefault.ZhHans) == (false, null) &&
             SubtitlePick.Pick(tracks[..2], SubtitleDefault.ZhHans) == (true, 21) &&

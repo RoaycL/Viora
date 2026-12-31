@@ -674,11 +674,14 @@ internal sealed partial class ShellWindow
         {
             if (!_open || _home is null) return;
             var favorite = field == _marks.Favorite;
+            var server = _home.ServerId;
+            var account = Engine.AccountOf(server);
+            bool Current() => !_shell._exiting && ReferenceEquals(account, Engine.AccountOf(server));
             try
             {
-                await field.Set(value, wanted => favorite
-                    ? Engine.SetFavorite(_home.ServerId, _home.Item, wanted)
-                    : Engine.SetPlayed(_home.ServerId, _home.Item, wanted),
+                await field.Set(value, Current, wanted => favorite
+                    ? Engine.SetFavorite(server, _home.Item, wanted)
+                    : Engine.SetPlayed(server, _home.Item, wanted),
                     confirmed =>
                     {
                         var item = _home.Item with { UserData = _marks.Apply(field, _home.Item.UserData, confirmed) };
@@ -690,11 +693,11 @@ internal sealed partial class ShellWindow
                         if (field.Pending == confirmed)
                             _shell.SayOnHome(favorite ? confirmed ? "已收藏" : "已取消收藏"
                                 : confirmed ? "已标记为已看" : "已标记为未看");
-                    }, () => ShowButtons());
+                    }, () => { if (Current()) ShowButtons(); });
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
-                if (!_shell._exiting) _shell.SayOnHome("操作失败：" + EngineTrialSession.Describe(e));
+                if (Current()) _shell.SayOnHome("操作失败：" + EngineTrialSession.Describe(e));
             }
         }
 

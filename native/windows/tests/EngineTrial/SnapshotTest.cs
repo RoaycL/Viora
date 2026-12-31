@@ -34,7 +34,7 @@ internal sealed class SnapshotTest
             var id = password == "replacement" ? "new" : "old";
             data = new { AccessToken = "session-" + id, User = new { Id = id } };
         }
-        else if (path.StartsWith("/emby/Users/old/FavoriteItems/")) data = new { };
+        else if (path.StartsWith("/emby/Users/old/FavoriteItems/") || path.StartsWith("/emby/Users/old/PlayedItems/")) data = new { };
         else if (path.EndsWith("/Views"))
         {
             if (_reply == Reply.LoginUnavailable)
@@ -189,13 +189,53 @@ internal sealed class SnapshotTest
         _reply = Reply.Full;
         await session.HistoryEverywhere();
         var firstFavorite = (await session.FavoritesEverywhere()).Titles.Single().Copies.Single().Item;
-        var extra = firstFavorite with { Id = "second", Name = "second" };
-        await session.SetFavorite(session.ServerId!, extra, true);
-        _reply = Reply.Unavailable;
-        check((await session.FavoritesEverywhere()).Titles.Count == 2, "a confirmed new favorite survives a failing refresh");
+        var extra = firstFavorite with { Id = "second", Name = "second", UserData = new UserData(123000, false, false, 500) };
+        // Hold a favorite reply on the dispatcher without blocking the loopback listener.
+        async Task DelayAdd(Func<Task> during)
+        {
+            var delayed = new PausedDispatcher();
+            var prior = SynchronizationContext.Current;
+            Task adding;
+            SynchronizationContext.SetSynchronizationContext(delayed);
+            try { adding = session.SetFavorite(session.ServerId!, extra, true); }
+            finally { SynchronizationContext.SetSynchronizationContext(prior); }
+            var confirm = await delayed.Pending.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            try { await during(); }
+            finally { confirm(); }
+            await adding.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        await DelayAdd(async () =>
+        {
+            _reply = Reply.Unavailable;
+            await session.SetPlayed(session.ServerId!, extra, true);
+            check((await session.FavoritesEverywhere()).Titles is [{ Copies: [{ Item.Id: "favorite" }] }],
+                "a played mark alone cannot add a movie to the favorites snapshot");
+        });
+        var updated = (await session.FavoritesEverywhere()).Titles;
+        check(updated.Count == 2 && updated.SelectMany(row => row.Copies).Single(copy => copy.Item.Id == extra.Id)
+                .Item.UserData == new UserData(0, true, true, 500),
+            "late favorite success preserves a confirmed played mark in the offline snapshot");
+        await session.SetPlayed(session.ServerId!, extra, false);
+        var reversed = (await session.FavoritesEverywhere()).Titles.SelectMany(row => row.Copies).Select(copy => copy.Item).ToList();
+        check(reversed.Single(row => row.Id == extra.Id).UserData == new UserData(0, false, true, 500) &&
+            reversed.Single(row => row.Id == firstFavorite.Id).UserData == firstFavorite.UserData,
+            "marking unwatched updates only the existing favorite and keeps its other fields");
         await Task.WhenAll(session.SetFavorite(session.ServerId!, firstFavorite, false), session.SetFavorite(session.ServerId!, extra, false));
         check(await session.FavoritesEverywhere() is ([], ["Snapshot"]),
             "removing the last two favorites in parallel leaves a confirmed empty snapshot on a 503");
+        try
+        {
+            await DelayAdd(async () =>
+            {
+                session.Settings.EnableParental(12, "1234", blockUnrated: true);
+                _reply = Reply.Empty;
+                await session.FavoritesEverywhere();
+            });
+            _reply = Reply.Unavailable;
+            check(await session.FavoritesEverywhere() is ([], ["Snapshot"]),
+                "a delayed unrestricted favorite cannot populate a new parental snapshot");
+        }
+        finally { session.Settings.DisableParental("1234"); }
         _reply = Reply.Full;
         await session.FavoritesEverywhere();
         IReadOnlyList<AggregatedTitle>? shown = null;

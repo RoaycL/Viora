@@ -13,15 +13,15 @@ internal sealed class DetailMarks
         public int Revision { get; private set; }
 
         // Serialize rapid reversals of the same flag. Favorite and played may finish independently.
-        public async Task Set(bool value, Func<bool, Task> send, Action<bool> commit, Action render)
+        public async Task Set(bool value, Func<bool> current, Func<bool, Task> send, Action<bool> commit, Action render)
         {
             var running = Pending.HasValue;
             Pending = value;
-            render();
-            if (running) return;
+            if (running) { render(); return; }
             try
             {
-                while (Pending is bool wanted)
+                render();
+                while (Pending is bool wanted && current())
                 {
                     try { await send(wanted); }
                     catch (Exception e) when (e is not OutOfMemoryException && Pending != wanted)
@@ -29,6 +29,7 @@ internal sealed class DetailMarks
                         // Even if the previous reply timed out, send the user's latest intent.
                         continue;
                     }
+                    if (!current()) return;
                     Revision++;
                     commit(wanted);
                     if (Pending == wanted) return;

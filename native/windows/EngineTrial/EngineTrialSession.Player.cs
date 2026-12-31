@@ -290,7 +290,7 @@ internal sealed partial class EngineTrialSession
         return Read();
     }
 
-    private ServerAccount? AccountOf(string server) => server == ServerId ? _account : _others.TryGetValue(server, out var side) ? side.Account : null;
+    internal ServerAccount? AccountOf(string server) => server == ServerId ? _account : _others.TryGetValue(server, out var side) ? side.Account : null;
 
     public async Task<MediaItem[]> EpisodesOf(ServerItem series)
     {
@@ -365,14 +365,11 @@ internal sealed partial class EngineTrialSession
         return await account.Item(id);
     }
 
-    public async Task SetFavorite(string server, MediaItem item, bool favorite)
-    {
-        var account = On(server);
-        await account.SetFavorite(item.Id, favorite);
-        if (ReferenceEquals(account, AccountOf(server))) await AdjustFavorites(server, item, favorite);
-    }
+    public Task SetFavorite(string server, MediaItem item, bool favorite) =>
+        SetItemMark(server, item, favorite, isFavorite: true);
 
-    public Task SetPlayed(string server, MediaItem item, bool played) => On(server).SetPlayed(item.Id, played);
+    public Task SetPlayed(string server, MediaItem item, bool played) =>
+        SetItemMark(server, item, played, isFavorite: false);
 
     public async Task<PlaybackRequest?> Picture(string server, MediaItem item, uint width, bool backdrop = false) => await CardAccount(server) is not { } account ? null
         : backdrop ? await account.BackdropRequest(item, width) : await account.ImageRequest(item, width);
@@ -425,25 +422,25 @@ internal sealed partial class EngineTrialSession
         return found.DistinctBy(r => r.Source).ToList();
     }
 
-    /// <summary>A whole series' episodes, for 选集 and 下一集.</summary>
-    private async Task<MediaItem[]> OwnEpisodes(TrialPlayback playback)
+    /// <summary>Downloaded episodes are a subset, even when they include the current file.</summary>
+    private async Task<(MediaItem[] Items, bool FromServer)> OwnEpisodes(TrialPlayback playback)
     {
-        if (playback.Item.SeriesId is not { Length: > 0 } id) return [];
+        if (playback.Item.SeriesId is not { Length: > 0 } id) return ([], false);
         var account = PlaybackAccount(playback);
         if (playback.Download is not { } entry)
-            return account is null ? [] : await account.Episodes(id, null);
-        if (!AllowsPlayback(playback)) return [];
+            return account is null ? ([], false) : (await account.Episodes(id, null), true);
+        if (!AllowsPlayback(playback)) return ([], false);
         if (account is not null)
         {
             try
             {
                 var episodes = await account.Episodes(id, null).WaitAsync(TimeSpan.FromSeconds(3));
-                if (!AllowsPlayback(playback)) return [];
-                if (episodes.Any(e => e.Id == entry.Item.Id)) return episodes;
+                if (!AllowsPlayback(playback)) return ([], false);
+                if (episodes.Any(e => e.Id == entry.Item.Id)) return (episodes, true);
             }
             catch (Exception e) when (e is EngineException or TimeoutException) { }
         }
-        return await Task.Run(() => _store.DownloadedEpisodes(entry.ServerId, entry.Account, id));
+        return (await Task.Run(() => _store.DownloadedEpisodes(entry.ServerId, entry.Account, id)), false);
     }
 
     // ---- 弹幕: search by hand, pick an episode, shift. ----

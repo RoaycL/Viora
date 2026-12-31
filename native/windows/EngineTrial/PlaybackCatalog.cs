@@ -52,8 +52,11 @@ internal sealed class EpisodeQueue
         Incomplete = incomplete;
         // Stable order independent of network completion. Keep unnumbered entries available
         // for manual selection on the originating server, never for unattended playback.
-        var all = episodes.Prepend(current).DistinctBy(x => (x.ServerId, x.Item.Id))
-            .Where(x => x.Item.Kind == ItemKind.Episode)
+        // A playback snapshot may lack IDs the episode listing supplies later.
+        // One row per file for the panel, but all observations for identity checks.
+        static (string, string, string) FileKey(QueueEpisode row) => (row.ServerId, row.Owner, row.Item.Id);
+        var reports = episodes.Prepend(current).Where(x => x.Item.Kind == ItemKind.Episode).ToLookup(FileKey);
+        var all = reports.Select(file => file.First())
             .OrderByDescending(x => x == current)
             .ThenByDescending(x => x.ServerId == preferred)
             .ThenByDescending(x => x.ServerId == current.ServerId)
@@ -71,7 +74,7 @@ internal sealed class EpisodeQueue
             var first = group.First();
             // All members already have the same season and episode. An
             // ID-less row must not bridge incompatible provider IDs.
-            if (ConflictingIds(group))
+            if (ConflictingIds(group.SelectMany(row => reports[FileKey(row)]), first))
             {
                 _ambiguous.UnionWith(group);
                 chosen.AddRange(group);
@@ -83,11 +86,12 @@ internal sealed class EpisodeQueue
         (Previous, Next, AfterGap) = Neighbours();
     }
 
-    private static bool ConflictingIds(IEnumerable<QueueEpisode> group)
+    private static bool ConflictingIds(IEnumerable<QueueEpisode> group, QueueEpisode first)
     {
         string? tmdb = null, imdb = null, tvdb = null;
         foreach (var row in group)
-            if (Conflict(ref tmdb, row.Item.TmdbId) || Conflict(ref imdb, row.Item.ImdbId) ||
+            if (row.Item.SeasonNumber != first.Item.SeasonNumber || row.Number != first.Number ||
+                Conflict(ref tmdb, row.Item.TmdbId) || Conflict(ref imdb, row.Item.ImdbId) ||
                 Conflict(ref tvdb, row.Item.TvdbId)) return true;
         return false;
 
@@ -337,14 +341,13 @@ internal sealed partial class EngineTrialSession
         var others = new List<QueueEpisode>();
         var incomplete = false;
         var own = Local();
-        async Task<MediaItem[]> Local()
+        async Task<(MediaItem[] Items, bool FromServer)> Local()
         {
             try { return await OwnEpisodes(playback).WaitAsync(SideTimeout, stop); }
             catch (Exception e) when (e is EngineException or TimeoutException)
             {
-                incomplete = true;
                 AppLog.Write($"operation=playback_queue stage=current errorCode={e.GetType().Name}");
-                return [];
+                return ([], false);
             }
         }
         var wide = Wide();
@@ -361,10 +364,10 @@ internal sealed partial class EngineTrialSession
                 AppLog.Write($"operation=playback_queue stage=series errorCode={e.GetType().Name}");
             }
         }
-        var list = await own;
+        var (list, fromServer) = await own;
         stop.ThrowIfCancellationRequested();
         if (!EpisodeAllowed(current, here)) throw new FormException("播放账号已变更，请重新打开剧集");
-        if (!list.Any(e => e.Id == current.Item.Id && (string.IsNullOrEmpty(e.SeriesId) || e.SeriesId == current.Item.SeriesId)))
+        if (!fromServer || !list.Any(e => e.Id == current.Item.Id && (string.IsNullOrEmpty(e.SeriesId) || e.SeriesId == current.Item.SeriesId)))
             incomplete = true;
         var local = list.Where(i => string.IsNullOrEmpty(i.SeriesId) || i.SeriesId == current.Item.SeriesId)
             .Select(i => new QueueEpisode(here, current.Owner, i, current.ServerName)).ToArray();

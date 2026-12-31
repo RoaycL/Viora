@@ -8,8 +8,9 @@ internal static class DetailMarksTest
         var marks = new DetailMarks();
         var item = new UserData(123000, false, false, 500);
         var revision = marks.Revision;
+        bool sameAccount = true;
         Task Write(DetailMarks.Field field, bool value, Func<bool, Task> send) =>
-            field.Set(value, send, v => item = marks.Apply(field, item, v), () => { });
+            field.Set(value, () => sameAccount, send, v => item = marks.Apply(field, item, v), () => { });
         var late = new TaskCompletionSource();
         var favorite = Write(marks.Favorite, true, _ => late.Task);
         await Write(marks.Played, true, _ => Task.CompletedTask);
@@ -38,5 +39,15 @@ internal static class DetailMarksTest
         catch (IOException) { }
         check(calls.SequenceEqual([true, false]) && item.Favorite && marks.Favorite.Pending is null,
             "a failed reversal falls back to the most recent confirmed value");
+
+        calls.Clear();
+        first = new TaskCompletionSource();
+        var switching = Write(marks.Favorite, false, Send);
+        await Write(marks.Favorite, true, Send);
+        sameAccount = false;
+        first.SetResult();
+        await switching;
+        check(calls.SequenceEqual([false]) && marks.Favorite.Pending is null && item.Favorite,
+            "a queued reversal cannot be replayed against the next account on the server");
     }
 }

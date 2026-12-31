@@ -40,9 +40,12 @@ private inline fun List<EpisodeRef>.conflictingId(field: (MediaItem) -> String?)
 
 /** Group after parent matching. No other server may override a conflicting file on the home server. */
 internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: Boolean = true): List<EpisodeSlot> {
-    val unique = (listOf(EpisodeRef(o.serverId, o.accountScope, o.item)) + entries)
-        .filter { it.item.kind == ItemKind.EPISODE }
-        .distinctBy { Triple(it.server, it.scope, it.item.id) }
+    // The playing snapshot and the later listing can supply different IDs
+    // for the same file. Keep all observations while displaying just one row.
+    fun fileKey(row: EpisodeRef) = Triple(row.server, row.scope, row.item.id)
+    val reports = (listOf(EpisodeRef(o.serverId, o.accountScope, o.item)) + entries)
+        .filter { it.item.kind == ItemKind.EPISODE }.groupBy(::fileKey)
+    val unique = reports.values.map { it.first() }
         .sortedWith(compareBy({ it.server != o.serverId }, { it.server }, { it.item.seriesId }, { it.item.id }))
     val (numbered, unknown) = unique.partition { it.numbered }
     // An unknown season, a missing episode number in the outgoing season, or
@@ -51,8 +54,11 @@ internal fun episodeSlots(o: PlayerSource, entries: List<EpisodeRef>, complete: 
         unknown.none { (it.item.seasonNumber ?: -1) < 0 }
     val unknownEnds = unknown.mapTo(mutableSetOf()) { it.item.seasonNumber }
     val slots = numbered.groupBy { it.item.seasonNumber to it.item.episodeNumber }.flatMap { (key, candidates) ->
-        val conflict = candidates.size > 1 && (candidates.conflictingId { it.tmdbId } ||
-            candidates.conflictingId { it.imdbId } || candidates.conflictingId { it.tvdbId })
+        val observed = if (candidates.size == 1) reports.getValue(fileKey(candidates.first()))
+            else candidates.flatMap { reports.getValue(fileKey(it)) }
+        val conflict = observed.size > 1 && (observed.any {
+            it.item.seasonNumber != key.first || it.item.episodeNumber != key.second
+        } || observed.conflictingId { it.tmdbId } || observed.conflictingId { it.imdbId } || observed.conflictingId { it.tvdbId })
         if (conflict) candidates.map { EpisodeSlot(listOf(it), true, false) }
         else listOf(EpisodeSlot(candidates, false, canCrossSeason && key.first?.minus(1) !in unknownEnds))
     }

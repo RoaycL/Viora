@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 
 namespace Viora.WinUI.Mpv;
 
@@ -11,7 +12,9 @@ internal sealed class PlaybackSeek
     private long _due;
     private ulong _sequence, _active;
     private long _issued;
-    public bool Waiting => _active != 0;
+    // The mpv event thread snapshots this before queuing a restart to the UI.
+    public ulong Ticket => Volatile.Read(ref _active);
+    public bool Waiting => Ticket != 0;
 
     public void Schedule(double seconds, long now)
     {
@@ -34,21 +37,31 @@ internal sealed class PlaybackSeek
     public bool Submit(double seconds, long now, Func<double, ulong, bool> send)
     {
         CancelPreview();
+        if (!double.IsFinite(seconds)) return false;
+        var previous = Ticket;
         var ticket = ++_sequence;
-        if (!double.IsFinite(seconds) || !send(seconds, ticket)) return false;
-        _active = ticket;
-        _issued = now;
-        return true;
+        Volatile.Write(ref _active, ticket);
+        var sent = false;
+        try
+        {
+            sent = send(seconds, ticket);
+            if (sent) _issued = now;
+            return sent;
+        }
+        finally
+        {
+            if (!sent) Volatile.Write(ref _active, previous);
+        }
     }
 
-    public bool Reject(ulong ticket)
+    public bool Finish(ulong ticket)
     {
-        if (ticket == 0 || ticket != _active) return false;
-        Restarted();
+        if (ticket == 0 || ticket != Ticket) return false;
+        Reset();
         return true;
     }
 
-    public void Restarted() => _active = 0;
+    public void Reset() => Volatile.Write(ref _active, 0);
 
     // Ignored commands need not produce a restart. Only the player's real
     // clock can resume reporting, even when the target was never reached.

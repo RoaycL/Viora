@@ -93,6 +93,14 @@ internal sealed class PlayerSeekBar : Grid
         PointerCaptureLost += (_, _) => { if (_drag is null) return; _drag = null; Draw(); };
     }
 
+    public void CancelDrag()
+    {
+        if (_drag is null) return;
+        _drag = _hover = null;
+        ReleasePointerCaptures();
+        Draw();
+    }
+
     private static Rectangle Bar(uint color) => new() { Fill = PlayerUi.Brush(color) };
 
     private double At(PointerRoutedEventArgs e) => ActualWidth > 0 ? Math.Clamp(e.GetCurrentPoint(this).Position.X / ActualWidth, 0, 1) : 0;

@@ -92,19 +92,74 @@ internal sealed partial class EngineTrialSession
         }
     }
 
-    // A confirmed unfavorite must also disappear when a later refresh fails.
-    // Edit only this server's existing complete snapshot, never seed a partial one.
-    private Task AdjustFavorites(string id, MediaItem item, bool favorite)
+    // Played may be confirmed while an add is still in flight and the item
+    // isn't in Favorites yet. Keep that confirmation only until the add ends.
+    private sealed class FavoriteAdd(ServerAccount account, string id, string parental)
     {
-        if (FeedOwner(id) is not { } owner) return Task.CompletedTask;
+        public bool? Played;
+        public bool Matches(ServerAccount other, string item, string scope) =>
+            ReferenceEquals(account, other) && id == item && parental == scope;
+    }
+    private readonly List<FavoriteAdd> _addingFavorites = [];
+
+    private async Task SetItemMark(string server, MediaItem item, bool value, bool isFavorite)
+    {
+        var account = On(server);
+        var parental = Settings.ParentalScope;
+        var add = isFavorite && value ? new FavoriteAdd(account, item.Id, parental) : null;
+        if (add is not null) lock (_feedWrites) _addingFavorites.Add(add);
+        try
+        {
+            if (isFavorite) await account.SetFavorite(item.Id, value);
+            else await account.SetPlayed(item.Id, value);
+            try
+            {
+                if (parental != Settings.ParentalScope || !ReferenceEquals(account, AccountOf(server)) ||
+                    FeedOwner(server) is not { } owner) return;
+                Task write;
+                lock (_feedWrites)
+                {
+                    if (!isFavorite)
+                    {
+                        foreach (var pending in _addingFavorites)
+                            if (pending.Matches(account, item.Id, parental)) pending.Played = value;
+                    }
+                    write = AdjustFavorites(server, owner, item, isFavorite ? value : null, isFavorite ? add?.Played : value);
+                }
+                await write;
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                // The server has already committed. A disk failure must not revert the button.
+                AppLog.Write($"operation=feed stage=adjustFavorites outcome=failed errorCode={e.GetType().Name}");
+            }
+        }
+        finally
+        {
+            if (add is not null) lock (_feedWrites) _addingFavorites.Remove(add);
+        }
+    }
+
+    // Edit only this server's existing complete snapshot, never seed a partial one.
+    private Task AdjustFavorites(string id, string owner, MediaItem item, bool? favorite, bool? played)
+    {
         var request = BeginFeed(id, FeedKind.Favorites, Interlocked.Increment(ref _feedTurn));
         return CommitFeed(request, () =>
         {
             if (ReadFeed(request.File.Path, owner) is not { } before) return null;
-            var updated = before.Items.Where(i => i.Id != item.Id);
-            if (favorite)
-                updated = updated.Prepend(item with { UserData = (item.UserData ?? new UserData(0, false, false)) with { Favorite = true } });
-            return new(owner, updated.ToArray());
+            var rows = before.Items;
+            var i = Array.FindIndex(rows, row => row.Id == item.Id);
+            if (favorite == false)
+                return i < 0 ? null : new(owner, rows.Where(row => row.Id != item.Id).ToArray());
+            if (favorite is null && i < 0) return null;
+            var current = i < 0 ? item : rows[i];
+            var data = current.UserData ?? new UserData(0, false, true);
+            if (played is bool seen) data = data with { Played = seen, PositionMs = 0 };
+            if (favorite == true) data = data with { Favorite = true };
+            var updated = current with { UserData = data };
+            if (i < 0) return new(owner, [updated, .. rows]);
+            rows[i] = updated;
+            return before;
         });
     }
 

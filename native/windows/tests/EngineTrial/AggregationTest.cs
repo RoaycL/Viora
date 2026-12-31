@@ -25,6 +25,14 @@ internal static class AggregationTest
             var path = request.Url!.AbsolutePath.Replace("/emby/", "/");
             var show = "s" + name;
             var conflict = new { Tmdb = name == "B" ? "101" : "100", Imdb = "tt1234567" };
+            if (path == "/video.mp4")
+            {
+                var video = "VIDEO-BYTES-0123456789"u8.ToArray();
+                context.Response.ContentType = "video/mp4";
+                context.Response.ContentLength64 = video.Length;
+                await context.Response.OutputStream.WriteAsync(video);
+                return;
+            }
             object reply;
             if (path == "/Users/AuthenticateByName") reply = new { AccessToken = "local", User = new { Id = "u" + name } };
             else if (path == "/System/Info/Public") reply = new { Id = name, ServerName = name, Version = "4.8.0" };
@@ -171,7 +179,30 @@ internal static class AggregationTest
             var incomplete = await trial.PlaybackQueue(stream);
             check(incomplete.Incomplete && incomplete.AfterGap?.Season == 2 && incomplete.Next is null,
                 "a failed first-season request cannot turn the next season into the next episode");
-            fixture.MissingSeason = false;
+
+            // Downloads omit S1E3. The presence of S2E1 on disk cannot establish a season boundary.
+            var downloads = trial.Downloads(Path.Combine(dir.FullName, "downloads"));
+            try
+            {
+                var request = new PlaybackRequest(servers.Last().Prefixes.Single() + "video.mp4", []);
+                MediaItem[] selected = [ep, ep with { Id = "epA2", EpisodeNumber = 2 }, ep with { Id = "epA21", SeasonNumber = 2 }];
+                foreach (var item in selected)
+                    await downloads.Add(a, queue.Current.Owner, item, stream.Source with { ItemId = item.Id }, request);
+                for (var i = 0; i < 100 && downloads.Entries().Any(d => d.State != DownloadState.Done); i++)
+                    await Task.Delay(50);
+                TrialPlayback Local(string id) => EngineTrialSession.Offline(
+                    downloads.Entries().Single(d => d.Item.Id == id && d.State == DownloadState.Done));
+                var firstLocal = await trial.PlaybackQueue(Local("epA1"));
+                var lastLocal = await trial.PlaybackQueue(Local("epA2"));
+                check(firstLocal.Incomplete && firstLocal.Next?.Number == 2 &&
+                    lastLocal.Incomplete && lastLocal.Next is null && lastLocal.AfterGap?.Season == 2,
+                    "offline fallback continues adjacent downloads but cannot infer the last episode of a season");
+                fixture.MissingSeason = false;
+                var refreshed = await trial.PlaybackQueue(Local("epA1"), previous: firstLocal);
+                check(!refreshed.Incomplete && refreshed.AfterGap?.Number == 3,
+                    "a local file uses the complete episode list again when the server recovers");
+            }
+            finally { trial.CloseDownloads(); }
             check((await trial.PlaybackQueue(stream)).Next?.Is(b, "epB2") == true, "the missing season is recoverable");
 
             // A slow library must not hold back this server's own episodes in 选集.

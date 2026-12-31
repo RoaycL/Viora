@@ -450,7 +450,8 @@ internal sealed partial class MpvPlayerPage : Grid
                 owner.Item.SeriesId is { Length: > 0 } series ? "series/" + series : "item/" + owner.Item.Id)
             : null);
         CancelPreviewSeek();
-        _seek.Restarted();
+        _seekBar.CancelDrag();
+        _seek.Reset();
         _error.Visibility = Visibility.Collapsed;
         _title.Text = _miniTitle.Text = stream.Title;
         if (newViewing) Reset(stream);
@@ -768,16 +769,17 @@ internal sealed partial class MpvPlayerPage : Grid
         mpv.CacheChanged += s => { if (ReferenceEquals(_mpv, mpv)) _cacheS = s; };
         mpv.PausedChanged += p => Ui(() => { _paused = p; ShowPlaying(); if (p) ShowOsd(); Report(); });
         // Capture on mpv's event thread, before any dispatcher delay.
-        void Timed(Action<long> action)
+        void Timed(Action<long, ulong> action)
         {
             var at = Environment.TickCount64;
-            Ui(() => action(at));
+            var ticket = _seek.Ticket;
+            Ui(() => action(at, ticket));
         }
         mpv.SeekRejected += (ticket, code) => Ui(() =>
         {
-            if (_seek.Reject(ticket)) SeekFailed(code);
+            if (_seek.Finish(ticket)) SeekFailed(code);
         });
-        mpv.PlaybackRestarted += () => Timed(at =>
+        mpv.PlaybackRestarted += () => Timed((at, ticket) =>
         {
             if (_openingMedia is null && _startup?.StartDelay(at) is long delay && _context is { } context)
                 _engine.SampleLine(context.Playback, delay);
@@ -787,7 +789,7 @@ internal sealed partial class MpvPlayerPage : Grid
                 if (_candidateLoaded) opening.TrySetResult(true);
                 return;
             }
-            _seek.Restarted();
+            _seek.Finish(ticket);
             _clockReady = true;
             UpdateMask();
             Report();
@@ -1391,7 +1393,7 @@ internal sealed partial class MpvPlayerPage : Grid
             player.Get("seeking") == "no" && player.GetDouble("time-pos") is >= 0)
         {
             AppLog.Write("operation=playback stage=seek outcome=clockRestoredWithoutRestart");
-            _seek.Restarted();
+            _seek.Reset();
             UpdateMask();
         }
         var waiting = _error.Visibility == Visibility.Collapsed && (_buffering || !_loaded);

@@ -272,7 +272,6 @@ internal sealed partial class MpvPlayerPage
 
     private void PickAudio(long id, bool announce = false, bool remember = true)
     {
-        _pendingAudio = null;
         if (!_loaded || _mpv?.SelectAudio(id) != true)
         {
             AppLog.Write($"operation=playback stage=selectAudio outcome=rejected track={id}");

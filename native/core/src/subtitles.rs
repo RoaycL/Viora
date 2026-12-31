@@ -67,8 +67,32 @@ pub fn classify(language: &str, title: &str) -> SubtitleScores {
     let hans = explicit_hans
         || matches!(lang, "chs" | "zhs")
         || matches!(script, Some("cn" | "sg" | "hans"));
-    let chinese =
-        zh || hans || hant || hints(&["中", "chinese", "国语", "國語", "普通话", "普通話"]);
+    // A standalone 中 can label a track, but e.g. 中美洲 is a region.
+    let chinese = zh
+        || hans
+        || hant
+        || hints(&[
+            "中文",
+            "中字",
+            "中英",
+            "英中",
+            "中日",
+            "日中",
+            "中韩",
+            "韩中",
+            "中韓",
+            "韓中",
+            "中双语",
+            "中雙語",
+            "chinese",
+            "国语",
+            "國語",
+            "普通话",
+            "普通話",
+        ])
+        || title
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|part| part == "中");
     let english = matches!(lang, "eng" | "en") || hints(&["english", "英"]);
     SubtitleScores {
         // Explicit script beats generic Chinese, which in turn beats
@@ -244,6 +268,13 @@ mod tests {
         let dual = classify("es", "English/Spanish Bilingual");
         assert!(dual.bilingual);
         assert_eq!((dual.simplified, dual.traditional), (0, 0));
+        for title in ["西班牙语（中美洲）", "英语（中东）", "English [中等字号]"]
+        {
+            assert_eq!(classify("es", title).simplified, 0, "{title}");
+        }
+        for title in ["中英双语", "[中]", "中字", "日中双语", "中文", "中 / 英"] {
+            assert!(classify("und", title).simplified > 0, "{title}");
+        }
     }
 
     #[test]

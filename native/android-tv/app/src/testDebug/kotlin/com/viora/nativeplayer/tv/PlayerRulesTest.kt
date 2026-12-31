@@ -231,6 +231,27 @@ class PlayerRulesTest {
     }
 
     @Test
+    fun theCurrentFileKeepsIdEvidenceFromBothPlaybackAndTheEpisodeList() {
+        val sparse = item(ItemKind.EPISODE, 1, 1)
+        val now = version("a", 1920, item = sparse)
+        val own = EpisodeRef("a", now.accountScope, sparse.copy(tmdbId = "101"))
+        val peer = EpisodeRef("b", "scope-b", sparse.copy(tmdbId = "201"))
+        val bridge = EpisodeRef("c", "scope-c", sparse)
+        val next = peer.copy(item = item(ItemKind.EPISODE, 1, 2))
+        for (input in listOf(listOf(own, bridge, peer, next), listOf(next, peer, bridge, own))) {
+            val queue = episodeSlots(now, input)
+            assertEquals(false, queue.neighbour(now, 1)!!.follows(now.item))
+            assertEquals(4, queue.size)
+            assertEquals(1, queue.count { it.contains(now) })
+            assertEquals(true, queue.any { it.primary == peer })
+        }
+        val changed = now.copy(item = sparse.copy(tmdbId = "201"))
+        val listing = listOf(own, next)
+        assertEquals(false, episodeSlots(changed, listing).neighbour(changed, 1)!!.follows(changed.item))
+        assertEquals(true, episodeSlots(now, listing).neighbour(now, 1)!!.follows(now.item))
+    }
+
+    @Test
     fun chineseLanguageEvidenceIsIndependentOfRegionAndBilingualLabels() {
         val uk = SubtitlePick.Track(9, "English [en-GB]", "en_GB", false)
         val plain = SubtitlePick.Track(21, null, "zh", false)
