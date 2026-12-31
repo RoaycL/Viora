@@ -370,7 +370,9 @@ impl ServerAccount {
     /// signs in again by itself (Emby, Jellyfin, fnOS) instead of failing
     /// until the user signs in by hand. Memory only; `login` keeps it too.
     pub async fn remember_password(&self, password: String) {
-        match &mut *self.client.write().await {
+        // A read guard: an index sync holds one for minutes, and a waiting
+        // writer would stall every other call on this account meanwhile.
+        match &*self.client.read().await {
             Client::Emby(c) => c.remember_password(&password),
             Client::Fnos(c) => c.remember_password(&password),
             Client::Plex(_) => {}
