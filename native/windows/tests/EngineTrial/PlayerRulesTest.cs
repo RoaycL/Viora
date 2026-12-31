@@ -144,10 +144,11 @@ internal static class PlayerRulesTest
         check(session.Mark("A", Item("e2", ItemKind.Episode, season: 1, episode: 2)).IntroEndMs == 90_000, "a mark serves the whole season");
         check(session.Mark("A", Item("e3", ItemKind.Episode, season: 2, episode: 1)).IsEmpty, "another season has its own");
         var copy = episode with { Id = "other", SeriesId = "show-b" };
-        check(session.Mark("B", copy).IntroEndMs == 90_000, "the same series on another server shares the mark");
+        check(session.Mark("B", copy).IsEmpty, "a same-name series without verified parent IDs has its own mark");
         session.SaveMark("B", copy, new ManualMark(null, 30_000, null));
-        check(session.Mark("A", episode).IntroEndMs == 30_000 && session.MarkCount == 1, "editing updates one shared mark");
+        check(session.Mark("A", episode).IntroEndMs == 90_000 && session.MarkCount == 2, "a second cold library cannot overwrite the first mark");
         session.SaveMark("A", episode, new ManualMark());
-        check(session.Mark("B", copy).IsEmpty && session.MarkCount == 0, "clearing the season removes its shared mark");
+        check(session.Mark("B", copy).IntroEndMs == 30_000 && session.MarkCount == 1, "clearing the first season leaves the second library alone");
+        session.SaveMark("B", copy, new ManualMark());
     }
 }

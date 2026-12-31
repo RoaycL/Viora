@@ -54,6 +54,17 @@ internal sealed partial class MpvPlayerPage
                 ? new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu(_menuKeyboard)) { Value = DanmakuStatus, ClosesAll = true, Opens = true }
                 : new("弹幕", PlayerIcons.ChatOutlined, () => OpenDanmakuMenu()) { Value = DanmakuStatus });
             items.Add(new("切换资源（所有服务器）", PlayerIcons.SwapHoriz, OpenSources) { ClosesAll = true, Opens = true });
+            if (context.Reopen is { } reopen && _engine.Record(context.ServerId)?.Lines is { Length: > 1 } lines)
+            {
+                var current = context.Playback.Session?.LineId;
+                items.Add(Sub("本次播放线路", PlayerIcons.SwapHoriz, lines.FirstOrDefault(l => l.Id == current)?.Name ?? "",
+                    "切换线路 · 仅本次播放", () => lines.Select(l => PlayerMenuItem.Option(
+                        l.Name + (l.LatencyMs is { } ms ? $" · {ms} ms" : ""), l.Id == current, () =>
+                        {
+                            if (l.Id != current && ReferenceEquals(context, _context))
+                                _ = HandOver(() => reopen(l.Id), sameTitle: true, notice: "正在切换播放线路…");
+                        }) with { ClosesAll = true }).ToList()));
+            }
             if (IsEpisode) items.Add(new("选集", PlayerIcons.VideoLibraryOutlined, OpenEpisodes) { ClosesAll = true, Opens = true });
         }
         items.Add(Sub("倍速", PlayerIcons.Speed, $"{PlayerRules.Rate(_rate)}x", "倍速", RateItems));
@@ -778,18 +789,11 @@ internal sealed partial class MpvPlayerPage
     {
         if (_panel is PlayerSourcesPanel) { ClosePanel(); return; }
         if (_context is not { } context || _stream is not { } stream || _switching) return;
-        IReadOnlyList<PlayerSource> known = context.Sources;
-        Task<IReadOnlyList<PlayerSource>>? more;
-        // Opened from a detail page: it has already asked every server, so show what it lists.
-        if (context.Listed?.Invoke(context.VersionKey) is { } listed)
-            (known, more) = ([.. listed.Known, .. context.Sources], listed.All);
-        else
-        {
-            // Asked once per title: other servers may need signing in and an index update.
-            if (_elsewhere is null || _elsewhere.IsFaulted || _elsewhere.IsCanceled) _elsewhere = _engine.SourcesEverywhere(context.Playback);
-            more = _elsewhere;
-        }
-        OpenPanel(new PlayerSourcesPanel(context.VersionKey, known, more, RecoveryPosition(stream), Runtime(context), ClosePanel, option =>
+        var known = _engine.Ranked(KnownSources(context), context.ServerId);
+        if (!context.Playback.Offline) _elsewhere ??= new(_engine, context.Playback);
+        SourceSearch RetrySources(SourceBatch previous) => _elsewhere = new(_engine, context.Playback, previous);
+        OpenPanel(new PlayerSourcesPanel(context.VersionKey, known, _elsewhere, RetrySources, _engine, context.ServerId,
+            RecoveryPosition(stream), Runtime(context), ClosePanel, option =>
         {
             ClosePanel();
             if (!ReferenceEquals(_context, context) || _switching ||
@@ -801,10 +805,15 @@ internal sealed partial class MpvPlayerPage
     private void OpenEpisodes()
     {
         if (_context is not { } context || !IsEpisode) return;
-        OpenPanel(new PlayerEpisodesPanel(Episodes(context), context.Item.Id, context.Picture, episode =>
+        if (_episodes is { IsCompletedSuccessfully: true, Result.Incomplete: true })
+        {
+            _episodes = null;
+            _ = FindNeighbours(context);
+        }
+        OpenPanel(new PlayerEpisodesPanel(Episodes(context), context.Picture, episode =>
         {
             ClosePanel();
-            if (episode.Id != context.Item.Id) _ = GoTo(episode);
+            if (ReferenceEquals(_context, context) && !episode.Is(context.ServerId, context.Item.Id)) _ = GoTo(episode);
         }));
     }
 }

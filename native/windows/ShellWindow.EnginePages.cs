@@ -48,17 +48,18 @@ internal sealed partial class ShellWindow
     }
 
     /// <summary>观看记录's card: how far on the picture, when and where below. Right click opens the series at that episode.</summary>
-    private MediaCard WatchedCard(ServerItem o, string? server = null)
+    private MediaCard WatchedCard(ServerItem o, string server = "")
     {
         var item = o.Item;
         var at = item.UserData?.PositionMs ?? 0;
         var played = item.UserData?.Played == true;
         var left = item.RuntimeMs is { } length && at > 0 && !played ? length - at : 0;
-        var when = PlayerRules.Ago(Engine.LastPlayedOf(o), DateTimeOffset.Now);
+        // Feed reads already merged the local bookmark on a worker.
+        var when = PlayerRules.Ago(item.UserData?.LastPlayedMs ?? 0, DateTimeOffset.Now);
         return new MediaCard(KeyOf(o), item.Kind == ItemKind.Episode ? item.SeriesName ?? item.Name : item.Name, () => PlayOn(o))
         {
             Suffix = item is { Kind: ItemKind.Episode, SeasonNumber: { } season, EpisodeNumber: { } number } ? $"第 {season} 季 · {number} 集" : null,
-            Subtitle = string.Join(" · ", new[] { when.Length > 0 ? when : left > 0 ? "剩 " + PlayerRules.Duration(left) : "", server ?? Engine.ServerName(o.ServerId) }.Where(s => s.Length > 0)),
+            Subtitle = string.Join(" · ", new[] { when.Length > 0 ? when : left > 0 ? "剩 " + PlayerRules.Duration(left) : "", server }.Where(s => s.Length > 0)),
             Caption = played ? "已看完" : at > 0 ? "看到 " + PlayerRules.Clock(at / 1000.0) : null,
             Progress = played ? 1 : item.RuntimeMs is > 0 and var total && at > 0 ? (double)at / total : null,
             Play = () => PlayOn(o), Menu = () => OpenWatched(item, o.ServerId), Picture = () => WideArt(o),
@@ -206,10 +207,18 @@ internal sealed partial class ShellWindow
         {
             var movies = servers.Sum(s => (long)(s.MovieCount ?? 0));
             var series = servers.Sum(s => (long)(s.SeriesCount ?? 0));
-            var add = Pill("添加服务器", PlayerIcons.Add, () => shell.EditServer(null));
+            static Button ActionPill(string text, string icon, Action? click)
+            {
+                var button = Pill(text, icon, click);
+                // Both actions reserve five characters, including during a speed test.
+                button.Width = 224;
+                PillLine(button).HorizontalAlignment = HorizontalAlignment.Center;
+                return button;
+            }
+            var add = ActionPill("添加服务器", PlayerIcons.Add, () => shell.EditServer(null));
             var stops = new List<(string, Control)> { ("add", add) };
             if (servers.Length > 0)
-                stops.Add(("probe", Pill(_probing ? "测速中…" : "测速全部", PlayerIcons.Speed, _probing ? null : () => _ = ProbeAll(quiet: false))));
+                stops.Add(("probe", ActionPill(_probing ? "测速中…" : "测速全部", PlayerIcons.Speed, _probing ? null : () => _ = ProbeAll(quiet: false))));
             var (view, _) = Header("资源库", servers.Length > 0 ? $"{servers.Length} 台服务器 · 电影 {movies:N0} · 剧集 {series:N0}" : "", 24, 40, stops.Select(s => s.Item2).ToArray());
             Set(_head!, Placed("head", view, stops, toTop: true));
         }
@@ -502,7 +511,7 @@ internal sealed partial class ShellWindow
             var servers = Engine.VisibleServers();
             if (_probing || servers.Length == 0) return;
             _probing = true;
-            Draw();
+            DrawHead(servers);
             if (!quiet) shell.SayOnHome($"正在测速 {servers.Length} 台服务器…");
             await Task.WhenAll(servers.Select(async s =>
             {
@@ -784,7 +793,8 @@ internal sealed partial class ShellWindow
         private TextBlock? _note;
         private Wall? _wall;
         private int _asked;
-        private ServerItem[] _shown = [];
+        private Func<int, ServerItem>? _shown;
+        private IReadOnlyDictionary<string, string>? _names;
 
         public override void Start()
         {
@@ -813,25 +823,36 @@ internal sealed partial class ShellWindow
             }
         }
 
-        protected void Show(string note, ServerItem[] items, FrameworkElement? nothing)
+        protected void Show(string note, int count, Func<int, ServerItem> item, FrameworkElement? nothing,
+            IReadOnlyDictionary<string, string>? names = null)
         {
             _note!.Text = note;
-            // A batch contains all replies so far plus the remaining
-            // snapshots. Let later batches through without rebuilding equal rows.
-            if (_wall is not null && EngineTrialSession.SameItems(_shown, items)) return;
-            _shown = items;
-            if (items.Length == 0)
+            if (count == 0)
             {
                 if (nothing is null) return;
+                _shown = null;
+                _names = null;
                 _wall = null;
                 RemoveRow("wall", _body!);
                 _body!.Children.Add(nothing);
                 return;
             }
+            bool Unchanged(int index)
+            {
+                var row = item(index);
+                return _shown is not null && EngineTrialSession.SameItem(_shown(index), row)
+                    && _names?.GetValueOrDefault(row.ServerId) == names?.GetValueOrDefault(row.ServerId);
+            }
+            MediaCard Build(int index)
+            {
+                var row = item(index);
+                return names is null ? shell.PosterCard(row) : shell.WatchedCard(row, names.GetValueOrDefault(row.ServerId, ""));
+            }
             var first = _wall is null;
             _wall ??= NewWall(_body!, "wall", shape);
-            _wall.Show(items.Length, i => shape == MediaCardShape.Poster ? shell.PosterCard(items[i]) : shell.WatchedCard(items[i]),
-                i => KeyOf(items[i]));
+            _wall.Show(count, Build, i => KeyOf(item(i)), Unchanged);
+            _shown = item;
+            _names = names;
             if (first && shell.TopRows == this) FocusFirst(shell._keyboard ? FocusState.Keyboard : FocusState.Programmatic);
         }
 
@@ -842,15 +863,15 @@ internal sealed partial class ShellWindow
     {
         protected override async Task Load(int turn)
         {
-            static ServerItem[] Copies(IReadOnlyList<AggregatedTitle> titles) => titles.Select(t => t.Copies[0]).ToArray();
             var (titles, missed) = await Shell.Engine.FavoritesEverywhere(part =>
             {
-                if (Current(turn)) Show($"{part.Count} 部作品 · 同步中", Copies(part), null);
+                if (Current(turn)) Show($"{part.Count} 部作品 · 同步中", part.Count, i => part[i].Copies[0], null);
             });
             if (!Current(turn)) return;
-            Show($"{titles.Count} 部作品{Missing(missed)}", Copies(titles), missed.Count > 0
-                ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整收藏", "有服务器没有响应，请稍后刷新", 80)
-                : Hint(PlayerIcons.FavoriteBorder, "还没有收藏", "在作品详情页点「收藏」，就会出现在这里", 80));
+            Show($"{titles.Count} 部作品{Missing(missed)}", titles.Count, i => titles[i].Copies[0],
+                titles.Count > 0 ? null : missed.Count > 0
+                    ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整收藏", "有服务器没有响应，请稍后刷新", 80)
+                    : Hint(PlayerIcons.FavoriteBorder, "还没有收藏", "在作品详情页点「收藏」，就会出现在这里", 80));
         }
     }
 
@@ -858,14 +879,19 @@ internal sealed partial class ShellWindow
     {
         protected override async Task Load(int turn)
         {
-            static string Note(IReadOnlyList<ServerItem> a, IReadOnlyList<ServerItem> b) => $"继续观看 {a.Count} · 最近看过 {b.Count}";
-            var (resume, played, missed) = await Shell.Engine.HistoryEverywhere((a, b) =>
+            var engine = Shell.Engine;
+            var names = await Task.Run(() => engine.VisibleServers().ToDictionary(s => s.Id, s => s.Name.Length > 0 ? s.Name : s.Username));
+            if (!Current(turn)) return;
+            void Display(IReadOnlyList<ServerItem> a, IReadOnlyList<ServerItem> b, string suffix, FrameworkElement? nothing) =>
+                Show($"继续观看 {a.Count} · 最近看过 {b.Count}{suffix}", a.Count + b.Count,
+                    i => i < a.Count ? a[i] : b[i - a.Count], nothing, names);
+            var (resume, played, missed) = await engine.HistoryEverywhere((a, b) =>
             {
-                if (Current(turn)) Show(Note(a, b) + " · 同步中", [.. a, .. b], null);
+                if (Current(turn)) Display(a, b, " · 同步中", null);
             });
             if (!Current(turn)) return;
-            Show(Note(resume, played) + Missing(missed), [.. resume, .. played],
-                missed.Count > 0 ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整观看记录", "有服务器没有响应，请稍后刷新", 80)
+            Display(resume, played, Missing(missed), resume.Count + played.Count > 0 ? null
+                : missed.Count > 0 ? Hint(PlayerIcons.CloudOff, "暂时无法获取完整观看记录", "有服务器没有响应，请稍后刷新", 80)
                 : Hint(PlayerIcons.History, "还没有观看记录", "看过的电影和剧集会出现在这里，下次从上次停下的地方接着看", 80));
         }
     }

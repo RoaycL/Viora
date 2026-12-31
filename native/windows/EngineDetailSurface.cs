@@ -274,7 +274,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
 
     /// <param name="empty">What to say when nothing was found; null hides the whole part.</param>
     public void Sources(IReadOnlyList<PlayerSource> options, PlayerSource? chosen, bool loading, string? caption, string? empty,
-        Action<PlayerSource> choose, Action<PlayerSource> play)
+        Action<PlayerSource> choose, Action<PlayerSource> play, int missed, Action retry)
     {
         var show = options.Count > 0 || loading || empty is not null;
         _sourceHead.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
@@ -288,7 +288,7 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         if (facts.Length > 0) _sourceHead.Children.Add(Words(facts, 20, PlayerUi.TextTertiary));
         if (options.Count == 0)
         {
-            Set("groups", !show ? null : Buttons("groups", [("none", loading ? Chip("正在获取资源", false, () => { }) : Pill(empty!, null, () => { }))]));
+            Set("groups", !show ? null : Buttons("groups", [("none", loading ? Chip("正在获取资源", false, () => { }) : Pill(empty!, null, missed > 0 ? retry : null))]));
             Set("sources", null);
             Set("more", null);
             _info.Visibility = Visibility.Collapsed;
@@ -297,9 +297,11 @@ internal sealed class EngineDetailSurface : EngineRowsPage
         var groups = Groups.Where(g => options.Any(o => PlayerRules.ResolutionGroup(o.Source) == g)).ToArray();
         chosen ??= options[0];
         var group = _group is { } g0 && groups.Contains(g0) ? g0 : PlayerRules.ResolutionGroup(chosen.Source);
-        void Again() => Sources(options, chosen, loading, caption, empty, choose, play);
-        Set("groups", Buttons("groups", groups.Select(g => (g, (Control)Chip($"{g} · {options.Count(o => PlayerRules.ResolutionGroup(o.Source) == g)}", g == group,
-            () => { _group = g; Again(); }))), gap: 12));
+        void Again() => Sources(options, chosen, loading, caption, empty, choose, play, missed, retry);
+        var filters = groups.Select(g => (g, (Control)Chip($"{g} · {options.Count(o => PlayerRules.ResolutionGroup(o.Source) == g)}", g == group,
+            () => { _group = g; Again(); }))).ToList();
+        if (missed > 0) filters.Add(("retry", Chip($"重试失败项 · {missed} 台", false, retry)));
+        Set("groups", Buttons("groups", filters, gap: 12));
         Set("sources", Cards("sources", new MediaRow("", MediaCardShape.Source, options.Where(o => PlayerRules.ResolutionGroup(o.Source) == group).Select(o =>
         {
             var on = o.VersionKey == chosen.VersionKey;

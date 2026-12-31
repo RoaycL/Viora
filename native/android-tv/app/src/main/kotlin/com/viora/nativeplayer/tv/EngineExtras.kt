@@ -61,6 +61,6 @@ private suspend fun fromServer(account: ServerAccount, source: MediaSource, one:
     val stream = account.fetchSubtitle(source, one.id) ?: return null
     val mime = EngineBrowser.subtitleMime(stream.codec) ?: return null
     return account.subtitleRequest(source, stream)?.let {
-        EngineBrowser.Subtitle(it.url, mime, stream.language, stream.title ?: one.name.take(60), isDefault = true)
+        EngineBrowser.Subtitle(it.url, mime, stream.language, stream.title ?: one.name.take(60), isDefault = true, streamIndex = stream.index)
     }
 }

@@ -40,11 +40,12 @@ internal sealed record PlayerContext(uniffi.viora_engine.MediaItem Item, string 
     public string VersionKey => PlayerSource.KeyFor(ServerId, Item, Source);
     public IReadOnlyList<PlayerSource> Sources { get; init; } = [];
     /// <summary>What the open detail page lists for this version (every server): null when no page lists it.</summary>
-    public Func<string, (IReadOnlyList<PlayerSource> Known, Task<IReadOnlyList<PlayerSource>>? All)?>? Listed { get; init; }
+    public Func<string, IReadOnlyList<PlayerSource>?>? Listed { get; init; }
     /// <summary>Resolve the target without changing playback or the active server.</summary>
+    public Func<string?, Task<ServerStream?>>? Reopen { get; init; }
     public required Func<PlayerSource, Task<ServerStream?>> PrepareSource { get; init; }
-    public required Func<uniffi.viora_engine.MediaItem, Task<ServerStream?>> PrepareEpisode { get; init; }
-    public required Func<uniffi.viora_engine.MediaItem, Task<string?>> Picture { get; init; }
+    public required Func<QueueEpisode, Task<ServerStream?>> PrepareEpisode { get; init; }
+    public required Func<QueueEpisode, Task<string?>> Picture { get; init; }
     public required Func<long, Task<uniffi.viora_engine.SkipSegment[]>> Segments { get; init; }
     public required Func<uniffi.viora_engine.SubtitleLanguage, Task<ServerOnlineSubtitles>> Subtitles { get; init; }
     /// <summary>The timeline's pictures, when the server has them.</summary>

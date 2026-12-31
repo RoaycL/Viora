@@ -313,11 +313,12 @@ fn marks_migrate_on_edit_and_share_by_work_and_season() {
     db.save_segment_mark("s".into(), item.clone(), mark.clone())
         .unwrap();
     assert!(app.marks().get("s/show#s1").is_none());
+    assert_eq!(get("s", &item), mark);
     item.series_id = Some("other-show".into());
     item.series_name = Some("Loki".into());
     item.year = Some(2022);
     item.tmdb_id = Some("456".into());
-    assert_eq!(get("b", &item), mark);
+    assert_eq!(get("b", &item), SegmentMark::default());
     item.season_number = Some(2);
     assert_eq!(get("b", &item), SegmentMark::default());
     let mut mixed = app.marks();
@@ -438,4 +439,43 @@ fn offline_episode_list_is_scoped_deduplicated_and_skips_incomplete_files() {
     let found = episodes("s", &app.scope);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, "1");
+}
+
+#[test]
+fn conflicting_secondary_ids_and_switched_accounts_cannot_reuse_or_clear_marks() {
+    use viora_engine::SegmentMark;
+    let app = Install::new();
+    app.write(json!([app.offline("1")]));
+    app.import().unwrap();
+    let mut a = app.queue().entries().unwrap().remove(0).item;
+    let store = &app.store;
+    a.imdb_id = Some("tt001".into());
+    let mut b = a.clone();
+    b.imdb_id = Some("tt002".into());
+    let mark = SegmentMark {
+        intro_end_ms: Some(20_000),
+        ..Default::default()
+    };
+    let blank = SegmentMark::default();
+    store
+        .save_segment_mark("s".into(), a.clone(), mark.clone())
+        .unwrap();
+    assert_eq!(store.segment_mark("b".into(), b.clone()).unwrap(), blank);
+    store
+        .save_segment_mark("b".into(), b.clone(), blank.clone())
+        .unwrap();
+    assert_eq!(store.segment_mark("s".into(), a).unwrap(), mark);
+
+    b.kind = ItemKind::Episode;
+    b.series_name = Some("Remake".into());
+    b.series_id = Some("series".into());
+    b.season_number = Some(1);
+    store
+        .save_segment_mark("s".into(), b.clone(), mark.clone())
+        .unwrap();
+    assert_eq!(store.segment_mark("s".into(), b.clone()).unwrap(), mark);
+    let db = Connection::open(app.base.join("db")).unwrap();
+    db.execute("UPDATE servers SET user_id='another-account'", [])
+        .unwrap();
+    assert_eq!(store.segment_mark("s".into(), b).unwrap(), blank);
 }

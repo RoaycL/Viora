@@ -304,7 +304,11 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             if (copy.item.kind == ItemKind.MOVIE) { ask(copy.serverId, copy.item); continue }
             val (s, number) = if (isEpisode) (item!!.seasonNumber ?: 1) to item!!.episodeNumber else at!!.first to at.second
             if (number == null || copy.item.kind != ItemKind.SERIES) continue
-            for (same in episodes[key(copy)].orEmpty()) if ((same.seasonNumber ?: 1) == s && same.episodeNumber == number) ask(copy.serverId, same)
+            for (same in episodes[key(copy)].orEmpty()) {
+                if ((same.seasonNumber ?: 1) != s || same.episodeNumber != number) continue
+                if (isEpisode && !uniffi.viora_engine.samePlaybackItem(item!!, same, true)) continue
+                ask(copy.serverId, same)
+            }
         }
     }
 
@@ -326,7 +330,8 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
                 try {
                     // The index does not know how far a movie was watched.
                     val fresh = if (one.kind == ItemKind.MOVIE && server != home?.serverId) browser.item(server, one.id) else one
-                    found = browser.sourcesOf(server, fresh)
+                    if (fresh === one || uniffi.viora_engine.samePlaybackItem(one, fresh, false))
+                        found = browser.sourcesOf(server, fresh)
                 } finally {
                     if (asked === batch) {
                         pending--
@@ -339,16 +344,17 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         }
     }
 
-    private val ordered get() = browser.ranked(options, home?.serverId)
-    private fun picked(list: List<PlayerSource>) = list.firstOrNull { it.version == chosen } ?: list.firstOrNull()
+    private var recommendation = ""
+    private val ordered get() = browser.ranked(options, home?.serverId) { recommendation = it }
+    private fun picked(list: List<PlayerSource>) = if (chosen == null) list.firstOrNull() else list.firstOrNull { it.version == chosen }
     private val loading get() = pending > 0 || !copiesKnown || series && (!episodesKnown || !nextKnown)
 
     private var warmed: PlayerSource.Version? = null
     private var warming: kotlinx.coroutines.Job? = null
 
     /** 播放预加载: somebody who stays on this page for a moment is likely to press 播放. */
-    private fun warm() {
-        val o = picked(ordered) ?: return
+    private fun warm(selected: PlayerSource?) {
+        val o = selected ?: return
         if (loading || warmed == o.version) return
         warmed = o.version
         warming?.cancel()
@@ -358,9 +364,9 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         }
     }
 
-    private fun play(o: PlayerSource, fromStart: Boolean = false) {
+    private fun play(o: PlayerSource, fromStart: Boolean = false, manual: Boolean = chosen == o.version) {
         val at = if (fromStart) 0L else quietly { browser.resumeAcross(options, o) }
-        if (at == null) stage.toast("读取续播位置失败，请重试或选择从头播放") else app.play(o, at)
+        if (at == null) stage.toast("读取续播位置失败，请重试或选择从头播放") else app.play(o, at, manual)
     }
 
     // ---- drawing ----
@@ -447,11 +453,12 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private fun showButtons() {
         val list = ordered
         val o = picked(list)
-        warm()
+        warm(o)
         val resume = if (o == null) 0L else quietly { browser.resumeAcross(list, o) }
         val code = o?.item?.let(PlayerRules::episodeCode)?.let { " $it" }.orEmpty()
         val label = when {
             o == null && loading -> "正在获取资源"
+            o == null && chosen != null -> "所选版本不可用，请重新选择"
             o == null && series -> "暂无${target?.ifEmpty { null }?.let { " $it" }.orEmpty()} 资源"
             o == null -> "暂无可播放资源"
             resume == null -> "重试读取续播位置"
@@ -671,13 +678,21 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             val on = one.number == e
             val data = o?.item?.userData
             val length = o?.item?.runtimeMs ?: 0L
+            fun activate(menu: Boolean) {
+                val manual = target == "S${s}E${one.number}" && chosen != null
+                val selected = if (manual) picked(ordered) else null
+                if (manual && selected == null) return stage.toast("所选版本不可用，请重新选择")
+                val copy = selected?.let { ServerItem(it.serverId, it.item) } ?: o ?: return
+                val start = { if (selected == null) app.cards.play(copy) else play(selected, manual = true) }
+                if (menu) app.cards.menu(copy, start) { returned() } else start()
+            }
             Card(
                 "$s/${one.number}", "${one.number}. ${one.name}",
                 listOfNotNull(if (aired != null) (if (upcoming) "预计播出 " else "") + aired else "播出日期待定".takeIf { o == null || tmdb != null }, one.runtimeMinutes?.takeIf { it > 0 }?.let { "$it 分钟" }).joinToString(" · "),
                 o?.let { app.cards.serverPic(it, Shape.LANDSCAPE.w) } ?: app.cards.tmdbPic(one.stillPath, "w500"),
                 tag = status.ifEmpty { "已选择".takeIf { on } }, tagIcon = Icon.CHECK_CIRCLE.takeIf { on },
                 progress = if (data?.played == true) 1f else if (length > 0 && (data?.positionMs ?: 0) > 0) data!!.positionMs.toFloat() / length else null,
-                chosen = on, onMenu = o?.let { { app.cards.menu(it) { returned() } } }, onPlay = o?.let { { app.cards.play(it) } },
+                chosen = on, onMenu = o?.let { { activate(true) } }, onPlay = o?.let { { activate(false) } },
             ) {
                 val ready = picked(ordered)
                 if (e == one.number && target == "S${s}E$e" && ready != null) play(ready) else { season = s; episode = one.number; showBelow() }
@@ -699,7 +714,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
     private fun showSources() {
         val list = ordered
         val o = picked(list)
-        warm()
+        warm(o)
         val empty = when {
             browser.visibleServers().isEmpty() -> "还没有添加服务器"
             series && copies.isEmpty() -> "暂未找到资源"
@@ -714,6 +729,7 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         val caption = if (series) target else if (isEpisode) PlayerRules.episodeCode(item!!) else null
         sourceHead.visibility = View.VISIBLE
         sourceNote.text = listOfNotNull(if (list.isEmpty()) null else "${list.size} 个版本 · ${list.map { it.serverId }.distinct().size} 台服务器", caption?.ifEmpty { null },
+            (if (chosen == null) recommendation else "手动选择").takeIf { list.size > 1 && o != null },
             "正在获取其他服务器的资源…".takeIf { list.isNotEmpty() && loading }).joinToString(" · ")
         val was = listOf(groups, sources, moreLine).firstOrNull { it.hasFocus() }
         val at = was?.findFocus()?.tag
@@ -726,7 +742,10 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
         moreLine.forget()
         facts.removeAllViews()
         if (o == null) {
-            groups.addView(Chip(app, if (loading) "正在获取资源" else empty) {})
+            if (chosen != null && list.isNotEmpty()) groups.addView(Chip(app, "所选版本已失效 · 查看其他版本") {
+                chosen = null; showSources(); showButtons()
+            })
+            else groups.addView(Chip(app, if (loading) "正在获取资源" else empty) {})
             for (v in listOf(sources, moreLine, facts)) v.visibility = View.GONE
         } else {
             for (g in names) groups.addView(Chip(app, "$g · ${list.count { PlayerRules.resolutionGroup(it.source) == g }}", g == shown) { group = g; showSources() }.apply { tag = g }, linear(end = 12))
@@ -763,10 +782,11 @@ internal class DetailPage private constructor(app: EngineTvActivity, private var
             }, linear(FILL, top = 12))
         }, FILL, FILL)
         paint = { focused -> background = Tv.round(if (focused) 0x40FFFFFF else 0x12FFFFFF, 16f, if (on) 2 else 1, if (on) 0xB3FFFFFF.toInt() else 0x1FFFFFFF) }
-        onOpen = { if (on) play(o) else { chosen = o.version; showSources(); showButtons() } }
-        onPlay = { play(o) }
+        onOpen = { if (on) play(o, manual = true) else { chosen = o.version; showSources(); showButtons() } }
+        onPlay = { play(o, manual = true) }
         onMenu = {
-            stage.menu(o.serverName, listOf(MenuItem("播放这个版本", Icon.PLAY_ARROW) { play(o) }, MenuItem("从头播放", Icon.REPLAY) { play(o, fromStart = true) }),
+            stage.menu(o.serverName, listOf(MenuItem("播放这个版本", Icon.PLAY_ARROW) { play(o, manual = true) },
+                MenuItem("从头播放", Icon.REPLAY) { play(o, fromStart = true, manual = true) }),
                 "${PlayerRules.resolution(s)} · ${PlayerRules.range(s)}")
         }
     }

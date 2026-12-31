@@ -203,7 +203,8 @@ const CACHE_LIMIT: i64 = 256;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lookup {
     pub query: rules::Query,
-    episode_id: Option<String>,
+    item_id: String,
+    series_id: Option<String>,
     pub tmdb_id: Option<i64>,
     pub imdb_id: Option<String>,
 }
@@ -217,7 +218,8 @@ impl Lookup {
             _ => return None,
         };
         Some(Self {
-            episode_id: (item.kind == ItemKind::Episode).then(|| item.id.clone()),
+            item_id: item.id.clone(),
+            series_id: item.series_id.clone(),
             query: rules::Query {
                 kind,
                 season: item.season_number,
@@ -815,7 +817,7 @@ fn parse_publicmetadb(reply: &Map<String, Value>) -> Option<Vec<Candidate>> {
 fn cache_key(config: &SegmentConfig, lookup: &Lookup, account: &str, source_id: &str) -> String {
     let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
     let signature = json!({
-        "version": 2,
+        "version": 3,
         "providers": config.providers.iter().map(|p| json!({
             "id": p.id, "base_url": p.base_url, "enabled": p.enabled, "key_hash": hash(&p.api_key),
         })).collect::<Vec<_>>(),
@@ -826,13 +828,11 @@ fn cache_key(config: &SegmentConfig, lookup: &Lookup, account: &str, source_id: 
     // The episode's own server ID is known before opening. Series database
     // IDs require a network lookup, so never depend on them for a cache hit.
     let identity = json!([
-        lookup.is_movie(),
-        if lookup.is_movie() {
-            lookup.tmdb_id
-        } else {
-            None
-        },
-        lookup.episode_id.as_ref().or(lookup.imdb_id.as_ref()),
+        lookup.item_id,
+        lookup.series_id,
+        lookup
+            .is_movie()
+            .then_some((lookup.tmdb_id, &lookup.imdb_id)),
         q.season,
         q.episode,
         account,

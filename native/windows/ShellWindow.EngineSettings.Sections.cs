@@ -30,8 +30,9 @@ internal sealed partial class ShellWindow
                 "停留在首页影片上时，静音播放 Emby 或 Jellyfin 媒体库里的本地预告片。会使用额外流量，没有预告片时保留海报。");
             Pick("播放缓冲上限（边播边预读的最大数据量；超过 256 MB 时写入磁盘缓存，不占内存）",
                 PlaybackOptions.BufferChoices.Select(m => (m, m >= 1024 ? $"{m / 1024} GB" : $"{m} MB")).ToList(), o.BufferMb, v => o.BufferMb = v, 20);
-            Pick("资源排序（一部片有多个版本时默认选哪个；播放失败自动换源也按这个顺序。这部剧上次用的服务器始终排最前）",
-                [(SourceOrder.Quality, "画质优先"), (SourceOrder.Speed, "速度优先"), (SourceOrder.Server, "指定服务器优先")], o.Order, v => o.Order = v, 20);
+            Pick("资源排序（同一作品优先使用上次成功播放的服务器。指定服务器时优先使用指定项。速度参考当前线路的测速、起播和卡顿情况）",
+                [(SourceOrder.Quality, "画质优先"), (SourceOrder.Speed, "速度优先"), (SourceOrder.Server, "指定服务器优先"),
+                 (SourceOrder.Bitrate, "高码率优先"), (SourceOrder.Hdr, "HDR 优先"), (SourceOrder.Subtitle, "中文字幕优先"), (SourceOrder.Bilingual, "双语字幕优先")], o.Order, v => o.Order = v, 20);
             if (o.Order == SourceOrder.Server)
             {
                 var servers = Engine.VisibleServers();
@@ -132,7 +133,10 @@ internal sealed partial class ShellWindow
             Toggle("API 与图片请求也使用播放 UA", o.UaForApi, v => Renamed(() => o.UaForApi = v), "默认只有视频流使用播放 UA", 20);
 
             var servers = Engine.VisibleServers();
-            Subtitle("聚合搜索", "进入详情页时，会在勾选的服务器上查找同一部作品，列出各服务器的版本供选择、播放中切换。不勾选的服务器不参与查找，只在浏览它自己的媒体库时使用；「搜索」页仍然会搜索所有服务器。");
+            Subtitle("参与全局搜索", "搜索页只查询勾选的服务器。单字搜索只使用这些服务器的本地索引。");
+            foreach (var s in servers)
+                Toggle(EngineTrialSession.NameOf(s), Engine.SearchEnabled(s.Id), v => Engine.SetSearchEnabled(s.Id, v), KindName(s.Kind), s == servers[0] ? 20 : 10, "search:" + s.Id);
+            Subtitle("参与同片查找", "勾选后可在详情页和播放中查找其他版本、补集和自动换源。关闭后仍可单独浏览该媒体库。");
             if (servers.Length == 0) Text("no-servers", "还没有添加服务器", 20, 22, Muted);
             foreach (var s in servers)
                 Toggle(EngineTrialSession.NameOf(s), s.Aggregate, v => Engine.SetAggregate(s.Id, v), KindName(s.Kind), s == servers[0] ? 20 : 10, "aggregate:" + s.Id);

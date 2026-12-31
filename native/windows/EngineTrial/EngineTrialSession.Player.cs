@@ -13,6 +13,16 @@ namespace Viora.WinUI.EngineTrial;
 /// <summary>One version of what is playing, on one server.</summary>
 internal sealed record PlayerSource(string ServerId, string ServerName, ServerKind Kind, MediaItem Item, MediaSource Source)
 {
+    public string? Owner { get; init; }
+    public MediaItem? Parent { get; init; }
+    public bool SharesTimeline(PlayerSource other)
+    {
+        if (ServerId == other.ServerId && Item.Id == other.Item.Id) return Owner is null || other.Owner is null || Owner == other.Owner;
+        var related = Item.Kind == ItemKind.Episode && Parent is not null && other.Parent is not null &&
+            VioraEngineMethods.SamePlaybackItem(Parent, other.Parent, false);
+        return VioraEngineMethods.SamePlaybackItem(Item, other.Item, related);
+    }
+
     // A Plex part ID (or an episode's source ID) is local to the server and item.
     public string VersionKey => KeyFor(ServerId, Item, Source);
     public long? RuntimeMs => Source.RuntimeMs is > 0 ? Source.RuntimeMs : Item.RuntimeMs;
@@ -157,53 +167,11 @@ internal sealed partial class EngineTrialSession
         var id = session.ServerId;
         var name = ServerName(id);
         var kind = KindOf(id);
-        return session.Sources.Select(s => new PlayerSource(id, name, kind, session.Item, s)).ToList();
+        var owner = ScopeOf(id);
+        return session.Sources.Select(s => new PlayerSource(id, name, kind, session.Item, s) { Owner = owner }).ToList();
     }
 
     private ServerKind KindOf(string id) => _store.Server(id)?.Kind ?? ServerKind.Emby;
-
-    /// <summary>
-    /// Every version of this movie or episode on every saved server, through the local index:
-    /// other copies on this server and copies elsewhere. A server that fails is left out.
-    /// </summary>
-    public async Task<IReadOnlyList<PlayerSource>> SourcesEverywhere(TrialPlayback playback)
-    {
-        if (!AllowsPlayback(playback)) return [];
-        var item = playback.Item;
-        var here = playback.ServerId;
-        var episode = item.Kind == ItemKind.Episode;
-        var titleId = episode ? item.SeriesId : item.Id;
-        var name = episode ? item.SeriesName : item.Name;
-        if (titleId is null || string.IsNullOrWhiteSpace(name)) return [];
-        await EnsureIndex();
-        await PrepareOtherServers();
-        var eligible = VisibleServers().Where(r => r.IndexEnabled && (r.Id == here || r.Aggregate))
-            .Select(r => r.Id).ToArray();
-        var title = _store.SearchIndexFor(name, SearchLimit, eligible).FirstOrDefault(t => t.Copies.Any(c => c.ServerId == here && c.Item.Id == titleId));
-        if (title is null) return [];
-        var lists = await Task.WhenAll(title.Copies.Where(c => c.ServerId != here || c.Item.Id != titleId).Select(async copy =>
-        {
-            try
-            {
-                var account = AccountOf(copy.ServerId);
-                if (account is null) return [];
-                var target = copy.Item;
-                if (episode)
-                {
-                    var same = (await account.Episodes(copy.Item.Id, null)).FirstOrDefault(e =>
-                        (e.SeasonNumber ?? 1) == (item.SeasonNumber ?? 1) && e.EpisodeNumber == item.EpisodeNumber && e.EpisodeNumber is not null);
-                    if (same is null) return [];
-                    target = same;
-                }
-                if (!ReferenceEquals(account, AccountOf(copy.ServerId))) return [];
-                var info = await _playbackInfo.Request(account, target.Id);
-                if (!ReferenceEquals(account, AccountOf(copy.ServerId))) return [];
-                return info.Sources.Select(s => new PlayerSource(copy.ServerId, ServerName(copy.ServerId), KindOf(copy.ServerId), target, s)).ToArray();
-            }
-            catch (EngineException) { return Array.Empty<PlayerSource>(); }
-        }));
-        return lists.SelectMany(l => l).ToList();
-    }
 
     /// <summary>The title drawn as art (TMDB); null without one, or without TMDB.</summary>
     public async Task<string?> TmdbLogo(bool tv, long id)
@@ -253,30 +221,48 @@ internal sealed partial class EngineTrialSession
         foreach (var copy in _store.IndexCopies(probe))
             if (eligible.Contains(copy.ServerId) && (home is null || copy.ServerId != home.ServerId || copy.Item.Id != home.Item.Id))
                 found.Add(copy);
-        return found;
+        return ConfirmCopies(home, probe, found);
+    }
+
+    private static ServerItem[] ConfirmCopies(ServerItem? home, TitleProbe probe, IEnumerable<ServerItem> rows)
+    {
+        var candidates = rows.ToArray();
+        var matched = VioraEngineMethods.ConfirmedCopies(probe, candidates);
+        // A directly opened item can lack IDs, a name, or a season. Never lose the explicit pick.
+        return home is not null && candidates.Contains(home) && !matched.Any(c => c.ServerId == home.ServerId && c.Item.Id == home.Item.Id) ? [home, .. matched] : matched;
+    }
+
+    internal sealed class CopyLookup
+    {
+        public readonly Dictionary<string, ServerReply> Replies = [];
+        public readonly HashSet<string> Failed = [];
     }
 
     public async Task<IReadOnlyList<ServerItem>> CopiesOf(ServerItem? home, bool series, string? tmdbId, string? imdbId,
-        Action<IReadOnlyList<ServerItem>>? partial = null, TmdbCard? card = null)
+        Action<IReadOnlyList<ServerItem>>? partial = null, TmdbCard? card = null, CopyLookup? lookup = null)
     {
         var probe = DetailProbe(home, series, tmdbId, imdbId, card);
-        var offline = OfflineServers();
-        var servers = VisibleServers().Where(r => r.Aggregate && !offline.Contains(r.Id)).ToArray();
-        var live = new Dictionary<string, ServerReply>();
+        var retry = lookup?.Failed.Count > 0;
+        var offline = retry ? new HashSet<string>() : OfflineServers();
+        var servers = VisibleServers().Where(r => r.Aggregate).ToArray();
+        var live = lookup?.Replies ?? [];
+        var missed = lookup?.Failed ?? [];
+        foreach (var s in servers)
+            if (s.Id != home?.ServerId && offline.Contains(s.Id)) missed.Add(s.Id);
         ServerItem[] Read()
         {
             var remote = servers.Where(r => live.TryGetValue(r.Id, out var reply) && Current(reply) &&
                 Record(r.Id) is { Aggregate: true } current && VioraEngineMethods.ParentalServerVisible(current))
                 .SelectMany(r => live[r.Id].Items!.Select(item => new ServerItem(r.Id, item)));
-            return LocalCopiesOf(home, probe).Concat(remote).DistinctBy(c => (c.ServerId, c.Item.Id)).ToArray();
+            return ConfirmCopies(home, probe, LocalCopiesOf(home, probe).Concat(remote));
         }
         var shown = Read();
         if (shown.Length > 0) partial?.Invoke(shown);
         var ready = Ready(offline);
         var primary = _primaryId;
-        var pending = new List<Task>(RefreshIndexes(ready, primary, offline, all: false));
+        var pending = retry ? new List<Task>() : new List<Task>(RefreshIndexes(ready, primary, offline, all: false));
         if (!string.IsNullOrWhiteSpace(probe.Name) || !string.IsNullOrWhiteSpace(probe.OriginalTitle))
-            pending.AddRange(servers.Where(r => r.Id != home?.ServerId)
+            pending.AddRange(servers.Where(r => r.Id != home?.ServerId && !offline.Contains(r.Id) && (!retry || missed.Contains(r.Id)))
                 .Select(r => ReadServer(r, a => a.SearchCopies(probe), SideTimeout + TimeSpan.FromSeconds(1), r.Id == primary ? ready : null)));
         await foreach (var task in Task.WhenEach(pending))
         {
@@ -285,7 +271,9 @@ internal sealed partial class EngineTrialSession
                 if (task is Task<ServerReply> reply)
                 {
                     var result = await reply;
-                    if (!Current(result) || result.Items!.Length == 0) continue;
+                    if (!Current(result)) { missed.Add(result.Id); continue; }
+                    missed.Remove(result.Id);
+                    if (result.Items!.Length == 0) continue;
                     live[result.Id] = result;
                 }
                 else if (!(await (Task<IndexReply>)task).Changed) continue;
@@ -309,8 +297,14 @@ internal sealed partial class EngineTrialSession
         var server = series.ServerId;
         var scope = ScopeOf(server);
         var local = await Task.Run(() => _store.DownloadedEpisodes(server, scope, series.Item.Id));
-        async Task<MediaItem[]> Remote() =>
-            await CardAccount(server) is { } account ? await account.Episodes(series.Item.Id, null) : [];
+        async Task<MediaItem[]> Remote()
+        {
+            if (await CardAccount(server) is not { } account) throw new FormException("剧集来源不可用");
+            var rows = await account.Episodes(series.Item.Id, null);
+            if (!ReferenceEquals(account, AccountOf(server))) throw new FormException("剧集账号已变更");
+            return rows.Where(row => row.Kind == ItemKind.Episode && (string.IsNullOrEmpty(row.SeriesId) || row.SeriesId == series.Item.Id))
+                .Select(row => row.SeriesId == series.Item.Id ? row : row with { SeriesId = series.Item.Id }).ToArray();
+        }
         if (local.Length == 0) return await Remote();
         try
         {
@@ -337,10 +331,13 @@ internal sealed partial class EngineTrialSession
     /// <summary>The versions of one movie or episode on its server.</summary>
     public async Task<PlayerSource[]> SourcesOf(string server, MediaItem item)
     {
-        if (await CardAccount(server) is not { } account) return [];
+        if (await CardAccount(server) is not { } account) throw new FormException("无法连接片源服务器，请重试");
         var info = await _playbackInfo.Request(account, item.Id);
-        if (!ReferenceEquals(account, AccountOf(server))) return [];
-        return info.Sources.Select(s => new PlayerSource(server, ServerName(server), KindOf(server), item, s)).ToArray();
+        if (!ReferenceEquals(account, AccountOf(server))) throw new FormException("片源账号已变更，请重新选择");
+        var owner = ScopeOf(server);
+        var name = ServerName(server);
+        var kind = KindOf(server);
+        return info.Sources.Select(s => new PlayerSource(server, name, kind, item, s) { Owner = owner }).ToArray();
     }
 
     // A title keeps its own server while another one plays, so these name the server.
@@ -429,7 +426,7 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>A whole series' episodes, for 选集 and 下一集.</summary>
-    public async Task<MediaItem[]> SeriesEpisodes(TrialPlayback playback)
+    private async Task<MediaItem[]> OwnEpisodes(TrialPlayback playback)
     {
         if (playback.Item.SeriesId is not { Length: > 0 } id) return [];
         var account = PlaybackAccount(playback);

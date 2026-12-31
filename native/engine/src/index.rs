@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::{params, OptionalExtension};
-use viora_core::grouping::{group_server_copies, Kind, Title};
+use viora_core::grouping::{compare_ids, group_server_copies_with_aliases, Kind, Title};
 
 use crate::ffi::ServerAccount;
 use crate::models::{ItemKind, MediaItem};
@@ -102,7 +102,7 @@ pub(crate) const SEARCH_INDEXES: &str = "
         WHERE initials <> norm AND instr(initials, ' ') = 0;
     CREATE INDEX index_items_search ON index_items (added_ms, norm, initials, pinyin);";
 
-/// Detail lookup has looser ID precedence than grouping search results.
+/// Detail lookup follows the same provider conflict rules as search.
 /// Compare names only when neither side has an ID in common to compare.
 #[derive(Clone, uniffi::Record)]
 pub struct TitleProbe {
@@ -123,69 +123,150 @@ impl TitleProbe {
         ]
     }
 
-    fn matches(&self, item: &MediaItem, names: &[String; 2]) -> bool {
-        if item.kind != self.kind {
-            return false;
-        }
-        let mut compared = false;
-        for (a, b) in [
-            (&self.tmdb_id, &item.tmdb_id),
-            (&self.imdb_id, &item.imdb_id),
-            (&self.tvdb_id, &item.tvdb_id),
-        ] {
-            if let (Some(a), Some(b)) = (id(a), id(b)) {
-                if a == b {
-                    return true;
-                }
-                compared = true;
-            }
-        }
-        if compared
-            || self
-                .year
-                .zip(item.year)
-                .is_some_and(|(a, b)| a.abs_diff(b) > 1)
-        {
-            return false;
-        }
-        std::iter::once(&item.name)
-            .chain(&item.original_title)
-            .any(|s| {
-                let norm = normalize_title(s);
-                !norm.is_empty() && names.contains(&norm)
-            })
+    fn ids(&self) -> [Option<&str>; 3] {
+        [id(&self.tmdb_id), id(&self.imdb_id), id(&self.tvdb_id)]
     }
+
+    fn provider_filter(&self) -> String {
+        ["tmdb", "imdb", "tvdb"]
+            .into_iter()
+            .zip(self.ids())
+            .filter_map(|(provider, raw)| {
+                let value = raw?;
+                let digits = if provider == "imdb" {
+                    value.strip_prefix("tt")?
+                } else {
+                    value
+                };
+                (digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits.parse::<u64>().is_ok_and(|n| n > 0))
+                .then(|| format!("{provider}.{value}"))
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn matches(&self, item: &MediaItem, names: &[String; 2]) -> bool {
+        if item.kind != self.kind || !matches!(item.kind, ItemKind::Movie | ItemKind::Series) {
+            return false;
+        }
+        if let Some(same) = compare_ids(self.ids(), item_ids(item)) {
+            return same;
+        }
+        self.year
+            .zip(item.year)
+            .is_none_or(|(a, b)| a.abs_diff(b) <= 1)
+            && name_match(item, names)
+    }
+}
+
+pub(crate) fn item_ids(item: &MediaItem) -> [Option<&str>; 3] {
+    [id(&item.tmdb_id), id(&item.imdb_id), id(&item.tvdb_id)]
+}
+
+fn name_match(item: &MediaItem, names: &[String; 2]) -> bool {
+    std::iter::once(&item.name)
+        .chain(&item.original_title)
+        .any(|title| {
+            let name = normalize_title(title);
+            !name.is_empty() && names.contains(&name)
+        })
+}
+
+/// Apply after merging visible local and live results. An incomplete probe
+/// cannot choose between conflicting identities by server response order.
+#[uniffi::export]
+pub fn confirmed_copies(probe: TitleProbe, mut candidates: Vec<ServerItem>) -> Vec<ServerItem> {
+    let names = probe.names();
+    let mut seen = HashSet::new();
+    candidates.retain(|c| {
+        probe.matches(&c.item, &names) && seen.insert((c.server_id.clone(), c.item.id.clone()))
+    });
+    let mut known = probe.ids();
+    let mut years = probe.year.map(|year| (year, year));
+    let mut weak = false;
+    for c in &candidates {
+        let incoming = item_ids(&c.item);
+        if compare_ids(known, incoming) == Some(false) {
+            // Only the caller knows which local entry was explicitly opened.
+            // Do not lend its position or version choices to either side.
+            return Vec::new();
+        }
+        weak |= compare_ids(probe.ids(), incoming).is_none();
+        if let Some(year) = c.item.year {
+            let (min, max) = years.unwrap_or((year, year));
+            years = Some((min.min(year), max.max(year)));
+        }
+        for (slot, value) in known.iter_mut().zip(incoming) {
+            *slot = slot.or(value);
+        }
+    }
+    if weak && years.is_some_and(|(min, max)| min.abs_diff(max) > 1) {
+        candidates.retain(|c| compare_ids(probe.ids(), item_ids(&c.item)) == Some(true));
+    }
+    candidates
 }
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ServerAccount {
-    /// One independent timeout per distinct term. Keep the other reply on failure.
-    pub async fn search_copies(&self, probe: TitleProbe) -> Vec<MediaItem> {
+    /// Keep a successful term (including a valid empty result). If all
+    /// attempted searches failed, the UI must be able to retry this server.
+    pub async fn search_copies(&self, probe: TitleProbe) -> Result<Vec<MediaItem>, Error> {
+        use tokio::time::{timeout_at, Duration, Instant};
+        if !matches!(probe.kind, ItemKind::Movie | ItemKind::Series) {
+            return Ok(Vec::new());
+        }
         let name = probe.name.trim();
         let original = id(&probe.original_title)
             .filter(|s| *s != name)
             .unwrap_or_default();
-        let search = |term: &str| {
-            let term = term.to_owned();
-            async move {
-                if term.is_empty() {
-                    return Vec::new();
-                }
-                tokio::time::timeout(std::time::Duration::from_secs(8), self.search(term, 20))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default()
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let timeout = |_| Error::Timeout("operation=search_copies deadlineMs=8000".into());
+        let client = timeout_at(deadline, self.copy_client())
+            .await
+            .map_err(timeout)?;
+        let search = async |term: &str| {
+            if term.is_empty() {
+                return None;
             }
+            Some(
+                timeout_at(deadline, client.search(term, 20))
+                    .await
+                    .unwrap_or_else(|e| Err(timeout(e))),
+            )
         };
         let (first, second) = tokio::join!(search(name), search(original));
+        let mut results = match (first, second) {
+            (Some(Ok(mut a)), Some(Ok(b))) => {
+                a.extend(b);
+                a
+            }
+            (Some(Ok(rows)), _) | (_, Some(Ok(rows))) => rows,
+            (Some(Err(error)), _) | (_, Some(Err(error))) => return Err(error),
+            (None, None) => return Ok(Vec::new()),
+        };
         let names = probe.names();
         let mut seen = HashSet::new();
-        first
-            .into_iter()
-            .chain(second)
-            .filter(|it| probe.matches(it, &names) && seen.insert(it.id.clone()))
-            .collect()
+        results.retain(|it| probe.matches(it, &names) && seen.insert(it.id.clone()));
+        results = self.kids(results);
+        // Only retry a valid empty match. Share the same deadline, and do
+        // not assume every Jellyfin endpoint implements Emby's ID filter.
+        if results.is_empty() && Instant::now() < deadline {
+            let filter = probe.provider_filter();
+            if !filter.is_empty() {
+                results = timeout_at(deadline, client.search_provider_ids(&filter))
+                    .await
+                    .map_err(timeout)??;
+                seen.clear();
+                results.retain(|it| {
+                    it.kind == probe.kind
+                        && compare_ids(probe.ids(), item_ids(it)) == Some(true)
+                        && seen.insert(it.id.clone())
+                });
+                results = self.kids(results);
+            }
+        }
+        Ok(results)
     }
 }
 
@@ -229,6 +310,9 @@ struct Keyed {
 }
 
 fn title<'a>(it: &'a MediaItem, norm: &'a str, scope: &'a str) -> Title<'a> {
+    // Seasons and episodes need parent and sequence evidence which a title
+    // key cannot provide. Keep those rows separate in a mixed search feed.
+    let is_title = matches!(it.kind, ItemKind::Movie | ItemKind::Series);
     Title {
         scope,
         item: &it.id,
@@ -239,15 +323,88 @@ fn title<'a>(it: &'a MediaItem, norm: &'a str, scope: &'a str) -> Title<'a> {
             ItemKind::Episode => Kind::Episode,
             ItemKind::Other => Kind::Other,
         },
-        normalized: norm,
+        normalized: if is_title { norm } else { "" },
         year: it.year,
-        ids: [id(&it.tmdb_id), id(&it.imdb_id), id(&it.tvdb_id)],
+        ids: if is_title { item_ids(it) } else { [None; 3] },
     }
+}
+
+fn match_items(a: &MediaItem, b: &MediaItem, playback: bool, same_series: bool) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    let ids = compare_ids(item_ids(a), item_ids(b));
+    if a.kind == ItemKind::Episode {
+        let season = a.season_number.unwrap_or(1);
+        return season >= 0
+            && season == b.season_number.unwrap_or(1)
+            && a.episode_number.is_some_and(|e| e > 0)
+            && a.episode_number == b.episode_number
+            && ids.unwrap_or(same_series);
+    }
+    if !matches!(a.kind, ItemKind::Movie | ItemKind::Series) {
+        return false;
+    }
+    if let Some(same) = ids {
+        return same;
+    }
+    let years = a.year.zip(b.year);
+    if playback && !years.is_some_and(|(x, y)| x == y && (1..=9999).contains(&x))
+        || years.is_some_and(|(x, y)| x.abs_diff(y) > 1)
+    {
+        return false;
+    }
+    name_match(
+        b,
+        &[
+            normalize_title(&a.name),
+            normalize_title(a.original_title.as_deref().unwrap_or_default()),
+        ],
+    )
 }
 
 #[uniffi::export]
 pub fn same_title(a: MediaItem, b: MediaItem) -> bool {
-    title(&a, &normalize_title(&a.name), "").matches(&title(&b, &normalize_title(&b.name), ""))
+    match_items(&a, &b, false, false)
+}
+
+/// A stricter test for automatic handover and resume. Only pass same_series
+/// when the parents have been identified, never just because S/E agree.
+#[uniffi::export]
+pub fn same_playback_item(a: MediaItem, b: MediaItem, same_series: bool) -> bool {
+    match_items(&a, &b, true, same_series)
+}
+
+/// Scope episode keys to their server and account in the caller. Per-episode
+/// provider IDs do not identify a series. Empty means insufficient evidence.
+#[uniffi::export]
+pub fn playback_title_key(item: MediaItem) -> String {
+    if item.kind == ItemKind::Episode {
+        return match id(&item.series_id) {
+            Some(series) => format!("episode:series:{series}"),
+            None if !item.id.trim().is_empty() => format!("episode:item:{}", item.id),
+            None => String::new(),
+        };
+    }
+    if !matches!(item.kind, ItemKind::Movie | ItemKind::Series) {
+        return String::new();
+    }
+    let kind = kind_key(item.kind);
+    for (provider, value) in ["tmdb", "imdb", "tvdb"].into_iter().zip(item_ids(&item)) {
+        if let Some(value) = value {
+            return format!("{kind}:{provider}:{value}");
+        }
+    }
+    let Some(year) = item.year.filter(|y| (1..=9999).contains(y)) else {
+        return String::new();
+    };
+    for raw in std::iter::once(&item.name).chain(&item.original_title) {
+        let name = normalize_title(raw);
+        if !name.is_empty() {
+            return format!("{kind}:year:{year}:{name}");
+        }
+    }
+    String::new()
 }
 
 /// With complete TMDB coverage even the title text is irrelevant.
@@ -274,7 +431,25 @@ fn group_keyed(items: Vec<Keyed>) -> Vec<AggregatedTitle> {
         .iter()
         .map(|k| title(&k.copy.item, &k.norm, &k.copy.server_id))
         .collect();
-    let groups = group_server_copies(&keys);
+    let aliases = if keys.iter().any(|k| k.ids[0].is_none())
+        && items.iter().any(|k| k.copy.item.original_title.is_some())
+    {
+        items
+            .iter()
+            .zip(&keys)
+            .map(|(k, key)| {
+                if matches!(key.kind, Kind::Movie | Kind::Series) {
+                    if let Some(original) = &k.copy.item.original_title {
+                        return normalize_title(original);
+                    }
+                }
+                String::new()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let groups = group_server_copies_with_aliases(&keys, &aliases);
     // Move each payload exactly once, in first-seen order. Avoid cloning artwork,
     // plot text or user data while grouping.
     let mut copies: Vec<_> = items.into_iter().map(|k| Some(k.copy)).collect();
@@ -849,26 +1024,35 @@ impl Store {
         self.ranked_search(query, limit, Some(servers))
     }
 
+    /// The caller verifies the active account's index binding. No name
+    /// search or rank limit may hide the series of the playing episode.
+    pub fn index_item(
+        &self,
+        server_id: String,
+        item_id: String,
+    ) -> Result<Option<MediaItem>, Error> {
+        if server_id.trim().is_empty() || item_id.trim().is_empty() {
+            return Err(Error::InvalidArgument(
+                "index_item requires a server ID and item ID".into(),
+            ));
+        }
+        Ok(self.index_query(
+            "SELECT server_id, norm, json FROM index_items WHERE server_id = ?1 AND item_id = ?2",
+            &[&server_id, &item_id],
+        )?.pop().map(|r| r.copy.item))
+    }
+
     /// Every copy of this title on any server, itself included when indexed.
     pub fn index_matches(&self, item: MediaItem) -> Result<Vec<ServerItem>, Error> {
-        let norm = normalize_title(&item.name);
-        let probe = title(&item, &norm, "");
-        let rows = self.index_query(
-            "SELECT server_id, norm, json FROM index_items WHERE kind = ?1 AND
-                (tmdb = ?2 OR imdb = ?3 OR tvdb = ?4 OR norm = ?5)",
-            &[
-                &kind_key(item.kind),
-                &probe.ids[0],
-                &probe.ids[1],
-                &probe.ids[2],
-                &(!norm.is_empty()).then_some(&norm),
-            ],
-        )?;
-        Ok(rows
-            .into_iter()
-            .filter(|c| probe.matches(&title(&c.copy.item, &c.norm, "")))
-            .map(|c| c.copy)
-            .collect())
+        self.index_copies(TitleProbe {
+            kind: item.kind,
+            name: item.name,
+            original_title: item.original_title,
+            year: item.year,
+            tmdb_id: item.tmdb_id,
+            imdb_id: item.imdb_id,
+            tvdb_id: item.tvdb_id,
+        })
     }
 
     /// Same matching rule for existing index rows and live results.
@@ -903,7 +1087,8 @@ impl Store {
         }
         self.index_query(
             "SELECT server_id, norm, json FROM index_items WHERE kind = ?1 AND
-             (tmdb = ?2 OR (imdb = ?3 AND (tmdb IS NULL OR ?2 = '')))",
+             ((tmdb = ?2 AND (?3 IS NULL OR imdb IS NULL OR imdb = ?3))
+                  OR (imdb = ?3 AND (tmdb IS NULL OR ?2 = '')))",
             &[&kind_key(kind), &tmdb, &imdb],
         )
         .map(|rows| rows.into_iter().map(|k| k.copy).collect())

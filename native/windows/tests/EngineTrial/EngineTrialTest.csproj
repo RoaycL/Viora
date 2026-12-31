@@ -28,6 +28,7 @@
     <Compile Include="../../EngineTrial/StableVault.cs" />
     <Compile Include="../../EngineTrial/DesktopNetwork.cs" />
     <Compile Include="../../EngineTrial/PlayerRules.cs" />
+    <Compile Include="../../EngineTrial/PlaybackCatalog.cs" />
     <Compile Include="../../EngineTrial/SubtitleTranslator.cs" />
     <Compile Include="../../EngineTrial/DanmakuLoad.cs" />
     <Compile Include="../../EngineTrial/DanmakuLayout.cs" />

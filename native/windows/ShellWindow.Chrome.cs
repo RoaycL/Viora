@@ -186,18 +186,21 @@ internal sealed partial class ShellWindow
             (ShapePath)((DataTemplate)Application.Current.Resources[$"VioraRail{page}{suffix}"]).LoadContent();
         var icon = LoadIcon("");
         var activeIcon = page == ShellPage.History ? icon : LoadIcon("Active");
-        var glyph = new Viewbox { Child = icon, HorizontalAlignment = HorizontalAlignment.Center };
+        var scale = new ScaleTransform();
+        var glyph = new Viewbox
+        {
+            Child = icon, HorizontalAlignment = HorizontalAlignment.Center,
+            RenderTransformOrigin = new Windows.Foundation.Point(.5, .5), RenderTransform = scale,
+        };
         var iconSlot = new Grid();
         iconSlot.Children.Add(glyph);
         row.Children.Add(iconSlot);
         row.Children.Add(label);
-        var scale = new ScaleTransform();
         var button = new Button
         {
             Style = style, Content = row, BorderThickness = new Thickness(0),
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
             VerticalContentAlignment = VerticalAlignment.Center,
-            RenderTransformOrigin = new Windows.Foundation.Point(0, .5), RenderTransform = scale,
         };
         var nav = new NavigationRow(page, button, label, row, iconSlot, icon, activeIcon, glyph, scale);
         AutomationProperties.SetName(button, label.Text);
@@ -254,11 +257,10 @@ internal sealed partial class ShellWindow
         _rail.Padding = new Thickness(0, ShellLayout.RailVerticalPadding * s, 0, ShellLayout.RailVerticalPadding * s);
         _rail.CornerRadius = new CornerRadius(ShellLayout.RailRadius * s);
         _rail.BorderThickness = new Thickness(s);
-        // Keep the side insets inside the scroll viewport. Left-anchored focus scaling
-        // paints into the right inset for both page and pinned server buttons.
+        // Only the glyph grows on focus. All row backgrounds keep the same insets.
         // Count the border in the inset so the collapsed rail still fits a 56-unit slot.
         double inset = ShellLayout.RailHorizontalPadding * s - _rail.BorderThickness.Left;
-        // Share the divider gap with the viewport so the last pin can grow downwards.
+        // Share the divider gap with the scroll viewport.
         double bottomInset = ShellLayout.RuleTop * s / 2;
         _pages.Padding = new Thickness(inset, 0, inset, bottomInset);
         _railFooter.Padding = new Thickness(inset, 0, inset, 0);

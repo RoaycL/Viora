@@ -45,7 +45,10 @@ internal data class PlayerSource(
 }
 
 /** 资源排序: which of a title's versions comes first. */
-internal enum class SourceOrder(val label: String) { QUALITY("画质优先"), SPEED("速度优先"), SERVER("指定服务器优先") }
+internal enum class SourceOrder(val label: String) {
+    QUALITY("画质优先"), SPEED("速度优先"), SERVER("指定服务器优先"), BITRATE("高码率优先"),
+    HDR("HDR 优先"), SUBTITLE("中文字幕优先"), BILINGUAL("双语字幕优先"),
+}
 
 internal enum class SkipMode(val id: String, val label: String) { AUTO("auto", "自动跳过"), BUTTON("button", "显示按钮"), OFF("off", "关闭") }
 
@@ -133,6 +136,15 @@ internal object PlayerRules {
         else -> "SDR"
     }
 
+    fun preferredSubtitle(source: MediaSource, bilingual: Boolean) = source.streams.any { stream ->
+        if (stream.kind != StreamKind.SUBTITLE) return@any false
+        val name = stream.title.orEmpty().lowercase()
+        val dual = listOf("双语", "雙語", "中英", "英中", "bilingual", "chs&eng", "cht&eng").any(name::contains)
+        if (dual || bilingual) return@any dual
+        stream.language?.lowercase()?.substringBefore('-')?.substringBefore('_') in listOf("zh", "chi", "zho", "chs", "cht", "cmn") ||
+            listOf("中文", "简体", "繁體", "繁体").any(name::contains)
+    }
+
     fun rate(rate: Float) = if (rate % 1f == 0f) "${rate.toInt()}" else "$rate"
 
     /** 1:02:03 or 02:03. */
@@ -160,9 +172,11 @@ internal object PlayerRules {
     /** Limit the cards, not the episodes. A single long series must not crowd out other titles. */
     fun oncePerTitle(items: List<ServerItem>, limit: Int = Int.MAX_VALUE): List<ServerItem> = items.asSequence().distinctBy { (server, i) ->
         when {
-            i.kind == ItemKind.EPISODE && !i.seriesName.isNullOrBlank() -> i.kind to i.seriesName
             i.kind == ItemKind.EPISODE && !i.seriesId.isNullOrBlank() -> Triple("series", server, i.seriesId)
-            i.kind != ItemKind.EPISODE && !i.tmdbId.isNullOrBlank() -> i.kind to i.tmdbId
+            i.kind == ItemKind.EPISODE && !i.seriesName.isNullOrBlank() -> Triple(server, i.seriesName, i.year)
+            i.kind != ItemKind.EPISODE && !i.tmdbId.isNullOrBlank() -> Triple(i.kind, "tmdb", i.tmdbId)
+            i.kind != ItemKind.EPISODE && !i.imdbId.isNullOrBlank() -> Triple(i.kind, "imdb", i.imdbId)
+            i.kind != ItemKind.EPISODE && !i.tvdbId.isNullOrBlank() -> Triple(i.kind, "tvdb", i.tvdbId)
             i.kind != ItemKind.EPISODE && i.name.isNotBlank() -> Triple(i.kind, i.name, i.year)
             else -> Triple(i.kind, server, i.id)
         }
@@ -204,7 +218,7 @@ internal object PlayerRules {
     }
 
     /**
-     * 资源排序: the server this title was last watched on, then by [order]. 画质: resolution, line speed,
+     * 资源排序: pinned server, remembered server, then [order]. 画质: resolution, line speed,
      * bitrate, with the server being browsed first; 速度: line speed first; 指定服务器: that one first.
      * Same anchored 80 ms bands and stable tie-breaks as native/core/src/sources.rs.
      */
@@ -217,10 +231,17 @@ internal object PlayerRules {
         val pin = pinned.takeIf { order == SourceOrder.SERVER }
         class Candidate(val option: PlayerSource) {
             val quality = when (resolution(option.source)) { "4K" -> 3; "1080P" -> 2; "720P" -> 1; else -> 0 }
+            val preference: Long = when (order) {
+                SourceOrder.BITRATE -> option.source.bitrate ?: 0L
+                SourceOrder.HDR -> if (range(option.source) != "SDR") 1L else 0L
+                SourceOrder.SUBTITLE, SourceOrder.BILINGUAL -> if (preferredSubtitle(option.source, order == SourceOrder.BILINGUAL)) 1L else 0L
+                else -> 0L
+            }
             val delay = latency(option.serverId)?.takeIf { it >= 0 }?.toLong() ?: Long.MAX_VALUE
         }
-        val priority = compareBy<Candidate> { it.option.serverId != first }
-            .thenBy { it.option.serverId != pin }
+        val priority = compareBy<Candidate> { it.option.serverId != pin }
+            .thenBy { it.option.serverId != first }
+            .thenByDescending { it.preference }
             .thenByDescending { if (order == SourceOrder.SPEED) 0 else it.quality }
         val withinBand = compareByDescending<Candidate> { it.quality }
             .thenByDescending { it.option.source.bitrate ?: 0L }

@@ -11,7 +11,8 @@ using uniffi.viora_engine;
 namespace Viora.WinUI.EngineTrial;
 
 /// <summary>Something the person can put right; the message is shown as it is.</summary>
-internal sealed class FormException(string message) : Exception(message);
+internal class FormException(string message) : Exception(message);
+internal sealed class VersionUnavailable() : FormException("所选版本已不可用，请重新选择版本");
 
 /// <summary>What the 添加服务器 form holds. Lines are (name, address) as typed.</summary>
 internal sealed record ServerDraft(
@@ -63,9 +64,6 @@ internal sealed record ServerDraft(
         return result.Count > 0 ? result.ToArray() : throw new FormException("请至少填写一个服务器地址");
     }
 }
-
-/// <summary>Titles from every server; <see cref="Missed"/> names the ones that didn't answer.</summary>
-internal sealed record ServerFeed(IReadOnlyList<ServerItem> Items, IReadOnlyList<string> Missed);
 
 internal sealed partial class EngineTrialSession
 {
@@ -209,7 +207,7 @@ internal sealed partial class EngineTrialSession
         return await opening.Value && ServerId == primary.Id;
     }
 
-    private sealed record ServerReply(string Id, ServerAccount? Owner, MediaItem[]? Items, EngineException? Error = null);
+    internal sealed record ServerReply(string Id, ServerAccount? Owner, MediaItem[]? Items, EngineException? Error = null);
 
     private async Task<ServerReply> ReadServer(ServerRecord record, Func<ServerAccount, Task<MediaItem[]>> read, TimeSpan timeout,
         Task<bool>? primaryReady)
@@ -248,32 +246,28 @@ internal sealed partial class EngineTrialSession
     }
 
     /// <summary>Movies and series marked as favorites anywhere; the same title on several servers is one.</summary>
-    public async Task<(IReadOnlyList<AggregatedTitle> Titles, IReadOnlyList<string> Missed)> FavoritesEverywhere(
-        Action<IReadOnlyList<AggregatedTitle>>? partial = null)
-    {
-        static AggregatedTitle[] Group(ServerFeed f) => VioraEngineMethods.GroupTitles(f.Items.ToArray());
-        var feed = await Everywhere(FeedKind.Favorites, a => a.Favorites(), partial is null ? null : f => partial(Group(f)));
-        return (Group(feed), feed.Missed);
-    }
+    public Task<(IReadOnlyList<AggregatedTitle> Titles, IReadOnlyList<string> Missed)> FavoritesEverywhere(
+        Action<IReadOnlyList<AggregatedTitle>>? partial = null) =>
+        Everywhere<IReadOnlyList<AggregatedTitle>>(FeedKind.Favorites, a => a.Favorites(), VioraEngineMethods.GroupTitles, partial);
 
     private static Task<MediaItem[]> ReadHistory(ServerAccount account) => account.WatchHistory(HistoryLimit);
 
-    private static List<ServerItem> Newest(ServerFeed feed) =>
-        feed.Items.OrderByDescending(entry => entry.Item.UserData?.LastPlayedMs ?? 0).ToList();
+    private static List<ServerItem> Newest(ServerItem[] items) =>
+        items.OrderByDescending(entry => entry.Item.UserData?.LastPlayedMs ?? 0).ToList();
 
     /// <summary>没看完的 and 看完的, newest first on each side, one entry per series.</summary>
     public async Task<(IReadOnlyList<ServerItem> Resume, IReadOnlyList<ServerItem> Played, IReadOnlyList<string> Missed)> HistoryEverywhere(
         Action<IReadOnlyList<ServerItem>, IReadOnlyList<ServerItem>>? partial = null)
     {
-        (IReadOnlyList<ServerItem>, IReadOnlyList<ServerItem>) Sort(ServerFeed f)
+        (IReadOnlyList<ServerItem>, IReadOnlyList<ServerItem>) Sort(ServerItem[] f)
         {
             var newest = Newest(f);
             static bool Going(ServerItem i) => i.Item.UserData is { Played: false, PositionMs: > 0 };
             return (PlayerRules.OncePerTitle(newest.Where(Going)), PlayerRules.OncePerTitle(newest.Where(i => !Going(i))));
         }
-        var feed = await Everywhere(FeedKind.History, ReadHistory, partial is null ? null : f => { var (r, p) = Sort(f); partial(r, p); });
-        var (resume, played) = Sort(feed);
-        return (resume, played, feed.Missed);
+        var ((resume, played), missed) = await Everywhere(FeedKind.History, ReadHistory, Sort,
+            partial is null ? null : rows => partial(rows.Item1, rows.Item2));
+        return (resume, played, missed);
     }
 
     private const int LiveLimit = 20, RenamedLimit = 10;
@@ -287,15 +281,14 @@ internal sealed partial class EngineTrialSession
     private static bool SameMedia(MediaItem[] before, MediaItem[] after) =>
         before.Length == after.Length && before.Zip(after, SameMedia).All(same => same);
 
+    internal static bool SameItem(ServerItem a, ServerItem b) =>
+        a.ServerId == b.ServerId && SameMedia(a.Item, b.Item);
+
     internal static bool SameItems(IReadOnlyList<ServerItem> before, IReadOnlyList<ServerItem> after)
     {
         if (before.Count != after.Count) return false;
         for (var n = 0; n < after.Count; n++)
-        {
-            var a = before[n];
-            var b = after[n];
-            if (a.ServerId != b.ServerId || !SameMedia(a.Item, b.Item)) return false;
-        }
+            if (!SameItem(before[n], after[n])) return false;
         return true;
     }
 
@@ -341,6 +334,14 @@ internal sealed partial class EngineTrialSession
         return SearchAll(retry.Query, next, null, retry);
     }
 
+    public bool SearchEnabled(string id) => !Local("search_excluded." + id);
+
+    public void SetSearchEnabled(string id, bool enabled)
+    {
+        SetLocal("search_excluded." + id, !enabled);
+        ResetSearch();
+    }
+
     /// <summary>Local results first, then live matches and TMDB aliases as their sources answer.</summary>
     public Task<IReadOnlyList<AggregatedTitle>> SearchEverywhere(string query, Action<IReadOnlyList<AggregatedTitle>>? partial = null) =>
         SearchAll(query.Trim(), ResetSearch(), partial, null);
@@ -353,12 +354,12 @@ internal sealed partial class EngineTrialSession
         // already grouped these results; do not flatten and send them back to Rust.
         if (new System.Globalization.StringInfo(query).LengthInTextElements == 1)
         {
-            var matches = _store.SearchIndexFor(query, SearchLimit, BoundVisibleIndexes().Keys.ToArray());
+            var matches = _store.SearchIndexFor(query, SearchLimit, BoundVisibleIndexes().Keys.Where(SearchEnabled).ToArray());
             if (turn == _searchTurn) partial?.Invoke(matches);
             return matches;
         }
 
-        var servers = VisibleServers();
+        var servers = VisibleServers().Where(r => SearchEnabled(r.Id)).ToArray();
         var live = retry?.Replies.ToDictionary(r => r.Id) ?? [];
         var missed = new HashSet<string>();
         var owners = new Dictionary<string, string>();
@@ -373,7 +374,7 @@ internal sealed partial class EngineTrialSession
         {
             if (refresh || checkAccounts)
             {
-                var current = BoundVisibleIndexes();
+                var current = BoundVisibleIndexes().Where(pair => servers.Any(s => s.Id == pair.Key)).ToDictionary();
                 if (refresh || !owners.SequenceEqual(current))
                 {
                     owners = current;
@@ -411,7 +412,7 @@ internal sealed partial class EngineTrialSession
         }
 
         // Keep local copies and the missed-server notice even when all lines failed.
-        var skipped = servers.Select(r => r.Id).Where(id => retry is null ? Offline(id) : !retry.Missed.Contains(id)).ToHashSet();
+        var skipped = VisibleServers().Where(r => !servers.Any(s => s.Id == r.Id) || (retry is null ? Offline(r.Id) : !retry.Missed.Contains(r.Id))).Select(r => r.Id).ToHashSet();
         Dictionary<string, ProbeRun>? probes = null;
         if (retry is not null)
             lock (_probes) probes = _probes.Where(p => retry.Missed.Contains(p.Key)).ToDictionary();
@@ -638,6 +639,7 @@ internal sealed partial class EngineTrialSession
         lock (_probes)
         {
             _store.RemoveServer(id);
+            _feedAudience = new();
             _probes.Remove(id);
             Drop(id);
             _secrets.Put(Pw + id, null);
@@ -765,6 +767,8 @@ internal sealed partial class EngineTrialSession
                 }
                 record = record with { UserId = userId };
                 _store.SaveServer(record);
+                if (before is not null && (before.UserId != userId || before.Username != user ||
+                    before.Kind != record.Kind || before.Adult != record.Adult)) _feedAudience = new();
                 _probes.Remove(record.Id);
                 if (newSession is not null) _secrets.Put(SessionKey + record.Id, newSession);
                 _secrets.Put(Pw + record.Id, draft.Password);
@@ -864,10 +868,10 @@ internal sealed partial class EngineTrialSession
 
     public async Task<MediaItem[]> ResumeOf(string id, int count, Action<MediaItem[]>? partial = null)
     {
-        MediaItem[] Items(ServerFeed f) => f.Items.Take(count).Select(o => o.Item).ToArray();
-        var feed = await Everywhere(FeedKind.Resume, a => a.Resume(count), partial is null ? null : f => partial(Items(f)), only: id);
-        if (feed.Missed.Count > 0 && feed.Items.Count == 0 && FeedOwner(id) is not null) throw new InvalidOperationException("服务器没有响应");
-        return Items(feed);
+        MediaItem[] Items(ServerItem[] rows) => rows.Take(count).Select(o => o.Item).ToArray();
+        var feed = await Everywhere(FeedKind.Resume, a => a.Resume(count), Items, partial, only: id);
+        if (feed.Missed.Count > 0 && feed.Items.Length == 0 && FeedOwner(id) is not null) throw new InvalidOperationException("服务器没有响应");
+        return feed.Items;
     }
 
     public Task<MediaItem[]> LatestOf(string id, string library, int count) => On(id).Latest(library, count);

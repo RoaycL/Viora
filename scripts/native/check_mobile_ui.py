@@ -17,7 +17,14 @@ def system_ui_wait(tree):
     # The AOSP runner can show a system ANR over the already loaded home page.
     # Never acknowledge a dialog for Viora or click a bare "Wait" button.
     system = [n for n in tree.iter("node") if n.get("package") in ("android", "com.android.systemui")]
-    if not any(n.get("text", "").replace("’", "'").strip() == "System UI isn't responding" for n in system):
+    labels = {n.get("text", "").replace("’", "'").strip() for n in system}
+    if "Quickstep isn't responding" in labels:
+        # The AOSP launcher can time out behind Viora during an in-place upgrade.
+        # Check the focused dialog owner as well as the system button and label.
+        focus = shell("dumpsys", "window")
+        if not re.search(r"mCurrentFocus=.*Application Not Responding: com\.android\.launcher3\b", focus):
+            return None
+    elif "System UI isn't responding" not in labels:
         return None
     return next((n for n in system if n.get("resource-id") == "android:id/aerr_wait"
                  and n.get("text") == "Wait" and n.get("enabled") == "true"), None)
@@ -37,7 +44,7 @@ def find(label, *, click=False, rotation=None, allow_system_wait=False):
         tree = ElementTree.fromstring(result)
         if allow_system_wait and (wait := system_ui_wait(tree)) is not None:
             allow_system_wait = False
-            print("System UI stopped responding at startup. Waiting once for the emulator.", flush=True)
+            print("The emulator's system UI or launcher stopped responding at startup. Waiting once.", flush=True)
             capture("system-ui-wait")
             x1, y1, x2, y2 = map(int, re.findall(r"\d+", wait.get("bounds")))
             shell("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))

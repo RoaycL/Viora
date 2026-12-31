@@ -10,7 +10,7 @@ python3 native/fixtures/verify_playback.py
 
 ## 五组判定规则
 
-1. **选源顺序 `sourceOrder`（有意修正）。** [sources.dart:94–147](../lib/data/aggregate/sources.dart#L94) 先过滤登录、账号、视图和家长限制，然后考虑上次服务器、固定服务器和排序模式。样例只使用已通过过滤的三个源。速度模式下，旧版把相差 ≤80 ms 的两项当平手，再比清晰度。A/B/C 分别为 30/110/190 ms、720P/1080P/4K，比较会出现 B 胜 A、C 胜 B、A 又胜 C。原生目标：先按上次服务器、固定服务器（仅 server 模式）、清晰度（仅非 speed 模式）分优先级；每组按延迟升序，以组内剩余最快值为起点，直到起点 +80 ms 为同一档，再开下一档。档内依次按清晰度、码率降序和稳定标识排序。样例每台仅一个源，稳定标识简写为服务器名，生产端需区分账号、服务器、条目和版本。6 种到达顺序下，speed 都应得到 BAC，quality 为 CBA，上次 B、固定 A 时为 BAC。已有基础用例见 [media_index_test.dart:87](../test/media_index_test.dart#L87)。
+1. **选源顺序 `sourceOrder`（有意修正）。** [sources.dart:94–147](../lib/data/aggregate/sources.dart#L94) 先过滤登录、账号、视图和家长限制，然后考虑上次服务器、固定服务器和排序模式。样例只使用已通过过滤的三个源。速度模式下，旧版把相差 ≤80 ms 的两项当平手，再比清晰度。A/B/C 分别为 30/110/190 ms、720P/1080P/4K，比较会出现 B 胜 A、C 胜 B、A 又胜 C。原生版先按固定服务器（仅 server 模式）、上次服务器、清晰度（仅非 speed 模式）分优先级。每组按延迟升序，以组内剩余最快值为起点，直到起点 +80 ms 为同一档，再开下一档。档内依次按清晰度、码率降序和稳定标识排序。样例每台仅一个源，稳定标识简写为服务器名，生产端需区分账号、服务器、条目和版本。6 种到达顺序下，speed 都应得到 BAC，quality 为 CBA，上次 B、固定 A 时为 ABC。已有基础用例见 [media_index_test.dart:87](../test/media_index_test.dart#L87)。
 
 2. **跨服续播 `resumeMs`（沿用）。** [sources.dart:61–90](../lib/data/aggregate/sources.dart#L61) 和 [player_page.dart:670–693](../lib/features/player/player_page.dart#L670) 按最近播放时间，不按最大进度选取。明确从头播放或指定位置时不接受服务端覆盖。续播时 fresh 为 null 表示失败或超时（旧版最多等 3 秒）。同服返回 0 且未标记已看时保留传入位置。跨服用 carriedAtMs 和 fresh.atMs（UTC 毫秒）比较，只有严格更新的记录才覆盖，包括回退和已看归零。9 个向量涵盖相差 1 ms 和相等。参见 [player_page_test.dart:761](../test/player_page_test.dart#L761)。
 

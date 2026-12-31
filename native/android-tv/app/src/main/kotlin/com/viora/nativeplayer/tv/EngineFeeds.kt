@@ -3,6 +3,7 @@ package com.viora.nativeplayer.tv
 import android.util.Log
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -44,6 +45,9 @@ import uniffi.viora_engine.TmdbEpisode
 import uniffi.viora_engine.TmdbPersonPage
 import uniffi.viora_engine.TitleProbe
 import uniffi.viora_engine.groupTitles
+import uniffi.viora_engine.confirmedCopies
+import uniffi.viora_engine.playbackTitleKey
+import uniffi.viora_engine.samePlaybackItem
 import uniffi.viora_engine.parentalAllowsItem
 import uniffi.viora_engine.parentalServerVisible
 import uniffi.viora_engine.tmdbEnabled
@@ -66,7 +70,7 @@ private const val SEARCH_LIMIT = 100
 private const val LIVE_LIMIT = 20
 private const val LIVE_TIMEOUT_MS = 5_000L
 private const val RENAMED_LIMIT = 10
-private const val WATCHED_ON = "local.watched_on"
+private const val WATCHED_ON = "local.watched_on.v2"
 private const val LAST_SERVERS_KEPT = 500
 private const val RECENT = "search.recent"
 private const val RECENT_LIMIT = 10
@@ -106,7 +110,7 @@ private class ServerReply(
 private suspend fun EngineBrowser.everywhere(
     read: suspend (String, ServerAccount) -> List<MediaItem>, partial: (suspend (ServerFeed) -> Unit)? = null,
 ): ServerFeed = coroutineScope {
-    val records = visibleServers()
+    val records = withContext(Dispatchers.IO) { visibleServers() }
     val replies = mutableMapOf<String, ServerReply>()
     // Keep configured order for ties. An account can be removed while waiting on another one.
     fun feed(): ServerFeed {
@@ -120,8 +124,8 @@ private suspend fun EngineBrowser.everywhere(
         return ServerFeed(items, missed)
     }
     val asked = records.map { record ->
-        async {
-            val account = signedIn(record.id)
+        async(Dispatchers.IO) {
+            val account = quietly { signedIn(record.id) }
             try {
                 val items = account?.let { withTimeoutOrNull(SIDE_TIMEOUT_MS * 2) { read(record.id, it) } }
                 ServerReply(record.id, account, items)
@@ -252,17 +256,18 @@ internal suspend fun EngineBrowser.recentlyAdded(
 
 /** Movies and series marked as favorites anywhere; the same title on several servers is one. */
 internal suspend fun EngineBrowser.favorites(partial: (suspend (List<AggregatedTitle>) -> Unit)? = null): Pair<List<AggregatedTitle>, List<String>> {
-    val feed = everywhere({ _, account -> account.favorites() }, partial?.let { show -> { show(groupTitles(it.items)) } })
-    return groupTitles(feed.items) to feed.missed
+    suspend fun group(feed: ServerFeed) = withContext(Dispatchers.Default) { groupTitles(feed.items) }
+    val feed = everywhere({ _, account -> account.favorites() }, partial?.let { show -> { show(group(it)) } })
+    return group(feed) to feed.missed
 }
 
 internal class History(val resume: List<ServerItem>, val played: List<ServerItem>, val missed: List<String>)
 
 /** 没看完的 and 看完的, newest first on each side, one entry per series. */
 internal suspend fun EngineBrowser.history(partial: (suspend (History) -> Unit)? = null): History {
-    suspend fun sort(feed: ServerFeed): History {
+    suspend fun sort(feed: ServerFeed): History = withContext(Dispatchers.Default) {
         val (going, done) = newest(feed).partition { it.item.userData?.let { d -> !d.played && d.positionMs > 0 } == true }
-        return History(PlayerRules.oncePerTitle(going), PlayerRules.oncePerTitle(done), feed.missed)
+        History(PlayerRules.oncePerTitle(going), PlayerRules.oncePerTitle(done), feed.missed)
     }
     return sort(everywhere(::readHistory, partial?.let { show -> { show(sort(it)) } }))
 }
@@ -275,8 +280,10 @@ private sealed interface SearchReply {
 
 /** Local results first, then other names and live copies, always in configured server order. */
 internal suspend fun EngineBrowser.search(query: String, partial: (suspend (List<AggregatedTitle>) -> Unit)? = null): Pair<List<AggregatedTitle>, List<String>> = coroutineScope {
-    val servers = visibleServers()
-    if (servers.isEmpty()) throw FormException("还没有登录媒体服务器，到「资源库」添加一台")
+    val available = visibleServers()
+    if (available.isEmpty()) throw FormException("还没有登录媒体服务器，到「资源库」添加一台")
+    val servers = available.filterNot { local("search_excluded.${it.id}") }
+    if (servers.isEmpty()) throw FormException("没有参与全局搜索的服务器，请在媒体服务器设置中开启")
     val visible = servers.filter { it.indexEnabled }.map { it.id }
     // Check the owner before the first indexed result, even when a server is unreachable.
     // A single character never starts a login, sync, TMDB lookup or live search.
@@ -393,12 +400,12 @@ private suspend fun EngineBrowser.detailCopies(
 ) = withContext(Dispatchers.IO) {
     val visible = visibleServers().associateBy { it.id }
     val local = store.indexCopies(probe).filter {
-        it.serverId in owners && visible[it.serverId]?.aggregate == true
+        visible[it.serverId]?.let { s -> s.aggregate && s.indexEnabled && owners[s.id] == scopeOf(s) } == true
     }
     val remote = visible.values.filter { it.aggregate }.flatMap { server ->
         live[server.id]?.takeIf { it.account === accountOf(server.id) }?.items.orEmpty()
     }
-    (listOfNotNull(home?.takeIf { it.serverId in visible }) + local + remote).distinctBy { it.serverId to it.item.id }
+    (listOfNotNull(home?.takeIf { it.serverId in visible }) + confirmedCopies(probe, local + remote)).distinctBy { it.serverId to it.item.id }
 }
 
 internal suspend fun EngineBrowser.localCopiesOf(home: ServerItem?, series: Boolean, card: TmdbCard?) =
@@ -407,25 +414,33 @@ internal suspend fun EngineBrowser.localCopiesOf(home: ServerItem?, series: Bool
 /** Publish bound indexes first. Only aggregation controls live lookup, even without a local index. */
 internal suspend fun EngineBrowser.copiesOf(
     home: ServerItem?, series: Boolean, tmdbId: String?, imdbId: String?, card: TmdbCard? = null,
+    playback: Boolean = false, only: Set<String>? = null, missed: (String) -> Unit = {},
     partial: (suspend (List<ServerItem>) -> Unit)? = null,
 ): List<ServerItem> = coroutineScope {
     val probe = detailProbe(home, series, tmdbId, imdbId, card)
-    val servers = visibleServers().filter { it.aggregate }
+    val servers = visibleServers().filter { it.aggregate && (only == null || it.id in only) }
     val bound = bindIndexes()
     val live = mutableMapOf<String, SearchReply.Live>()
     suspend fun read(owners: Map<String, String>) = detailCopies(home, probe, owners, live)
     var shown = read(bound)
     if (shown.isNotEmpty()) partial?.invoke(shown)
+    // Avoid a full inventory during playback when an index or live search already found the title.
+    val known = shown.mapTo(hashSetOf()) { it.serverId }
     val fresh = freshIndexes(servers.filter { it.indexEnabled }.map { it.id }, bound)
     val asked = buildList<Deferred<SearchReply>> {
         for (server in servers) {
+            if (playback && server.id == home?.serverId) continue
             val login = async { quietly { signedIn(server.id) } }
             if (server.id != home?.serverId && (probe.name.isNotBlank() || !probe.originalTitle.isNullOrBlank())) add(async {
                 val account = login.await()
                 val items = account?.let { quietly { it.searchCopies(probe) } }
+                if (playback && server.indexEnabled && server.id !in known && items?.isEmpty() == true) {
+                    val indexed = quietly { refreshIndex(server.id, fresh[server.id], account) }
+                    if (indexed == null || indexed == IndexState.MISSED) missed(server.id)
+                }
                 SearchReply.Live(server, account, items?.map { ServerItem(server.id, it) })
             })
-            if (server.indexEnabled) add(async(Dispatchers.IO) {
+            if (!playback && server.indexEnabled) add(async(Dispatchers.IO) {
                 SearchReply.Index(server, quietly { refreshIndex(server.id, fresh[server.id], login.await()) } ?: IndexState.MISSED)
             })
         }
@@ -433,8 +448,9 @@ internal suspend fun EngineBrowser.copiesOf(
     asked.receiveReplies({ reply ->
         when (reply) {
             is SearchReply.Live -> {
+                if (reply.items == null) missed(reply.server.id)
                 live[reply.server.id] = reply
-                !reply.items.isNullOrEmpty()
+                playback || !reply.items.isNullOrEmpty()
             }
             is SearchReply.Index -> reply.state == IndexState.UPDATED
             is SearchReply.Aliases -> false
@@ -450,8 +466,15 @@ internal suspend fun EngineBrowser.episodesOf(series: ServerItem): List<MediaIte
     val server = series.serverId
     val owner = scopeOf(server)
     val local = withContext(Dispatchers.IO) { store.downloadedEpisodes(server, owner, series.item.id) }
-    if (local.isEmpty()) return on(server).episodes(series.item.id, null)
-    val remote = quietly { withTimeoutOrNull(3_000) { on(server).episodes(series.item.id, null) } }
+    suspend fun read(): List<MediaItem> {
+        val account = on(server)
+        val scope = scopeOf(server)
+        val rows = account.episodes(series.item.id, null)
+        requireOwner(server, scope, account)
+        return rows.filter { it.kind == ItemKind.EPISODE && (it.seriesId.isNullOrBlank() || it.seriesId == series.item.id) }
+    }
+    if (local.isEmpty()) return read()
+    val remote = quietly { withTimeoutOrNull(3_000) { read() } }
     if (!allowsDownload(server, owner, local.first())) return emptyList()
     return remote?.takeIf { it.isNotEmpty() } ?: local
 }
@@ -471,93 +494,221 @@ internal suspend fun EngineBrowser.sourcesOf(server: String, item: MediaItem): L
     return info.sources.map { PlayerSource(server, nameOf(record), record.kind, item, it, scope) }
 }
 
-/** Give automatic failover the replies already received at its deadline. The manual panel can wait for slow indexes. */
-internal suspend fun EngineBrowser.sourcesEverywhere(home: ServerItem, budgetMs: Long = Long.MAX_VALUE): List<PlayerSource> = withContext(Dispatchers.IO) {
+/** Discover the parent before matching an episode. Never compare an episode ID with a series ID. */
+private suspend fun EngineBrowser.playbackPeers(
+    home: ServerItem, missed: (String) -> Unit, only: Set<String>? = null, visit: (ServerItem) -> Unit,
+) {
+    val episode = home.item.kind == ItemKind.EPISODE
+    val title = if (!episode) home.item else {
+        val seriesId = home.item.seriesId?.takeIf { it.isNotBlank() } ?: return
+        val indexed = if (bindIndexes()[home.serverId] == scopeOf(home.serverId))
+            store.indexItem(home.serverId, seriesId) else null
+        indexed ?: quietly { on(home.serverId).item(seriesId) } ?: return missed(home.serverId)
+    }
+    if (episode && title.id != home.item.seriesId) return missed(home.serverId)
+    if (title.kind != (if (episode) ItemKind.SERIES else ItemKind.MOVIE)) return
+    if (title.tmdbId.isNullOrBlank() && title.imdbId.isNullOrBlank() && title.tvdbId.isNullOrBlank()) return
+    val seen = mutableSetOf(home.serverId to title.id)
+    fun add(all: List<ServerItem>) {
+        for (copy in all) if (seen.add(copy.serverId to copy.item.id) && samePlaybackItem(title, copy.item, false)) visit(copy)
+    }
+    add(copiesOf(ServerItem(home.serverId, title), episode, title.tmdbId, title.imdbId, playback = true,
+        only = only, missed = missed, partial = { add(it) }))
+}
+
+/** One failed server or an expired budget must not discard another server's usable replies. */
+internal suspend fun EngineBrowser.sourcesEverywhere(
+    home: ServerItem, budgetMs: Long = SIDE_TIMEOUT_MS * 2, only: Set<String>? = null, expectedOwner: String? = null,
+    missed: (Set<String>) -> Unit = {}, partial: suspend (List<PlayerSource>) -> Unit = {},
+): List<PlayerSource> = withContext(Dispatchers.IO) {
     require(budgetMs > 0) { "获取播放资源的等待时间必须大于 0 毫秒" }
-    val item = home.item
-    val episode = item.kind == ItemKind.EPISODE
-    val replies = ConcurrentLinkedQueue<Result<List<PlayerSource>>>()
+    val servers = visibleServers()
+    if (servers.none { it.id == home.serverId }) return@withContext emptyList()
+    val owner = scopeOf(home.serverId)
+    if (expectedOwner != null && expectedOwner != owner) throw FormException("服务器账号已切换，请重新选择影片")
+    val started = System.nanoTime()
+    val replies = ConcurrentLinkedQueue<PlayerSource>()
+    val errors = ConcurrentLinkedQueue<Exception>()
+    val failed = ConcurrentLinkedQueue<String>()
+    val completed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    fun current(): List<PlayerSource> {
+        val owners = visibleServers().filter { it.id == home.serverId || it.aggregate }.associate { it.id to scopeOf(it) }
+        if (owners[home.serverId] != owner) return emptyList()
+        return replies.filter { accountOf(it.serverId) != null && owners[it.serverId] == it.accountScope }.distinctBy { it.version }.sortedBy { it.serverId != home.serverId }
+    }
     suspend fun fetch(copy: ServerItem) {
+        val id = copy.serverId
+        if (only != null && id !in only) return
         try {
             val sources = withTimeoutOrNull(SIDE_TIMEOUT_MS) {
-                val target = if (copy === home || !episode) copy.item else episodesOf(copy).firstOrNull {
-                    it.episodeNumber != null && it.episodeNumber == item.episodeNumber && (it.seasonNumber ?: 1) == (item.seasonNumber ?: 1)
-                }
-                target?.let { sourcesOf(copy.serverId, it) }.orEmpty()
+                val account = on(id)
+                val scope = scopeOf(id)
+                val targets = if (copy === home || home.item.kind != ItemKind.EPISODE) listOf(copy.item)
+                    else episodesOf(copy).filter {
+                        (it.seriesId.isNullOrBlank() || it.seriesId == copy.item.id) && samePlaybackItem(home.item, it, true)
+                    }
+                requireOwner(id, scope, account)
+                targets.flatMap { sourcesOf(id, it) }.also { requireOwner(id, scope, account) }
             } ?: throw EngineException.Timeout("获取播放资源超时")
-            replies.add(Result.success(sources))
+            completed += id
+            if (sources.isNotEmpty()) {
+                replies.addAll(sources)
+                partial(current())
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             AppLog.write("operation=playback_sources outcome=failed primary=${copy === home} errorCode=${failure.javaClass.simpleName}")
-            replies.add(Result.failure(failure))
+            errors.add(failure)
+            failed.add(id)
         }
     }
-    val servers = visibleServers()
-    if (servers.none { it.id == home.serverId }) return@withContext emptyList()
     val complete = withTimeoutOrNull(budgetMs) {
         launch { fetch(home) }
-        val title = if (!episode) item else item.seriesId?.let { id -> quietly { on(home.serverId).item(id) } }
-        if (title == null || title.tmdbId.isNullOrBlank() && title.imdbId.isNullOrBlank()) return@withTimeoutOrNull
-        val ids = servers.filter { it.indexEnabled && it.aggregate }.map { it.id }
-        val bound = bindIndexes()
-        val fresh = freshIndexes(ids, bound)
-        fun copies() = store.indexByTmdb(if (episode) ItemKind.SERIES else ItemKind.MOVIE, title.tmdbId.orEmpty(), title.imdbId)
-        val known = copies().groupBy { it.serverId }
-        // A saved index can be used immediately after its owner signs in. A new or
-        // stale index can add copies as soon as that server alone finishes refreshing.
-        for (id in ids) launch {
-            val account = signedIn(id) ?: return@launch
-            val asked = mutableSetOf<String>()
-            if (id == home.serverId) asked += title.id
-            fun ask(items: List<ServerItem>) {
-                for (copy in items) if (copy.serverId == id && asked.add(copy.item.id)) launch {
-                    if (account === accountOf(id)) fetch(copy)
-                }
-            }
-            if (bound[id] == scopeOf(id)) ask(known[id].orEmpty())
-            if (refreshIndex(id, fresh[id], account) == IndexState.UPDATED) ask(copies())
-        }
+        playbackPeers(home, { if (only == null || it in only) failed.add(it) }, only) { copy -> launch { fetch(copy) } }
     } != null
-    val owners = visibleServers().filter { accountOf(it.id) != null }.associate { it.id to scopeOf(it) }
-    val found = replies.flatMap { it.getOrNull().orEmpty() }.filter { owners[it.serverId] == it.accountScope }
+    val found = current()
     if (!complete) {
         AppLog.write("operation=playback_sources outcome=timeout received=${found.size}")
-        if (found.isEmpty()) throw EngineException.Timeout("获取播放资源超时")
+        failed.addAll(servers.filter { it.id !in completed && (it.id == home.serverId || it.aggregate) && (only == null || it.id in only) }.map { it.id })
+        errors.add(EngineException.Timeout("获取播放资源超时"))
     }
-    if (found.isEmpty()) replies.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
-    found.sortedBy { it.serverId != home.serverId }
+    val failures = failed.toSet()
+    val outcome = when {
+        !complete -> "timeout"
+        failures.isNotEmpty() -> if (found.isEmpty()) "failed" else "partial"
+        found.isEmpty() -> "empty"
+        else -> "ok"
+    }
+    AppLog.write("operation=playback_sources outcome=$outcome received=${found.size} failed=${failures.size} elapsedMs=${(System.nanoTime() - started) / 1_000_000}")
+    missed(failures)
+    if (found.isEmpty()) errors.peek()?.let { throw it }
+    found
 }
 
-private fun titleKey(item: MediaItem) = (if (item.kind == ItemKind.EPISODE) item.seriesName ?: item.name else item.name).trim().lowercase()
+/** A slow peer must not make the player wait once a compatible version is available. */
+internal suspend fun EngineBrowser.fallbackSource(
+    o: PlayerSource, tried: Set<PlayerSource.Version>, at: Long, budgetMs: Long,
+): PlayerSource? = coroutineScope {
+    val ready = CompletableDeferred<PlayerSource?>()
+    val lookup = launch(Dispatchers.IO) {
+        fun pick(batch: List<PlayerSource>) = ranked(batch, o.serverId).firstOrNull {
+            it.version !in tried && uniffi.viora_engine.compatibleResume(at, o.resumeRuntimeMs, it.resumeRuntimeMs)
+        }
+        try {
+            val remaining = quietly {
+                sourcesEverywhere(ServerItem(o.serverId, o.item), budgetMs, expectedOwner = o.accountScope) { batch -> pick(batch)?.let(ready::complete) }
+            }
+            ready.complete(remaining?.let(::pick))
+        } finally {
+            ready.complete(null)
+        }
+    }
+    try { ready.await() } finally { lookup.cancel() }
+}
+
+/** Include the current server even when the parent metadata is unavailable or aggregation is off. */
+internal suspend fun EngineBrowser.episodeQueue(o: PlayerSource): List<EpisodeSlot> = withContext(Dispatchers.IO) {
+    val seriesId = o.item.seriesId ?: throw FormException("服务器没有说这一集属于哪部剧")
+    val found = ConcurrentLinkedQueue<List<EpisodeRef>>()
+    val missed = ConcurrentLinkedQueue<String>()
+    val home = ServerItem(o.serverId, o.item)
+    suspend fun load(id: String, parent: String) {
+        val items = quietly {
+            val account = on(id)
+            val scope = scopeOf(id)
+            if (id == o.serverId) requireOwner(id, o.accountScope, account)
+            account.episodes(parent, null).also { requireOwner(id, scope, account) }.mapNotNull {
+                if (it.kind != ItemKind.EPISODE || !it.seriesId.isNullOrBlank() && it.seriesId != parent) null
+                else EpisodeRef(id, scope, it.copy(seriesId = parent))
+            }
+        }
+        if (items == null) missed.add(id) else found.add(items)
+    }
+    val complete = withTimeoutOrNull(SIDE_TIMEOUT_MS) {
+        launch { load(o.serverId, seriesId) }
+        playbackPeers(home, missed::add) { copy -> launch { load(copy.serverId, copy.item.id) } }
+    } != null
+    requireOwner(o.serverId, o.accountScope)
+    if (!complete || missed.isNotEmpty()) AppLog.write("operation=episode_queue complete=$complete missed=${missed.distinct().size}")
+    val owners = visibleServers().filter { it.id == o.serverId || it.aggregate }.associate { it.id to scopeOf(it) }
+    val candidates = found.flatten().filter { owners[it.server] == it.scope }
+    if (candidates.isEmpty() && (!complete || missed.isNotEmpty())) throw FormException("获取分集失败，请重新打开选集")
+    episodeSlots(o, candidates, complete && missed.isEmpty())
+}
+
+private fun titleKey(item: MediaItem, scope: String): String? {
+    val key = playbackTitleKey(item).takeIf { it.isNotBlank() } ?: return null
+    return if (item.kind == ItemKind.EPISODE) "$scope/$key" else key
+}
 
 private fun EngineBrowser.json(key: String) = store.setting(key)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
 
 /** This title (for an episode its series) plays from [server]: that server's versions come first next time. */
 internal fun EngineBrowser.rememberServer(item: MediaItem, server: String) {
     val all = json(WATCHED_ON)
-    val key = titleKey(item)
-    if (all.optString(key) == server) return
+    val scope = scopeOf(server).takeIf { it.isNotEmpty() } ?: return
+    val key = titleKey(item, scope) ?: return
+    if (all.optString(key) == scope) return
     all.remove(key)
     while (all.length() >= LAST_SERVERS_KEPT) all.remove(all.keys().next())
-    store.setSetting(WATCHED_ON, all.put(key, server).toString())
+    store.setSetting(WATCHED_ON, all.put(key, scope).toString())
 }
 
 /** A title's versions in the order 设置 → 播放 asks for; [home] is the server being browsed. */
-internal fun EngineBrowser.ranked(found: List<PlayerSource>, home: String?): List<PlayerSource> {
-    if (found.size <= 1) return found.toList()
-    val known = found.map { it.serverId }.distinct().associateWith(::latencyOf)
+internal fun EngineBrowser.ranked(found: List<PlayerSource>, home: String?, reason: (String) -> Unit = {}): List<PlayerSource> {
+    if (found.size <= 1) {
+        reason(if (found.isEmpty()) "" else "唯一版本")
+        return found.toList()
+    }
+    val order = options.order
+    val known = found.map { it.serverId }.distinct().associateWith { lineCost(it, order == SourceOrder.SPEED) }
     // Translated names can differ. Conflicting memories fall back to policy.
     val saved = json(WATCHED_ON)
     val remembered = if (saved.length() == 0) null else found.asSequence()
-        .mapNotNull { saved.opt(titleKey(it.item)) as? String }
-        .filter { it in known }.distinct().singleOrNull()
-    return PlayerRules.rank(found, home, options.order, options.pinnedServer, remembered) { known[it] }
+        .distinctBy { it.accountScope to it.item.id }
+        .filter { titleKey(it.item, it.accountScope)?.let(saved::opt) == it.accountScope }
+        .map { it.serverId }.distinct().singleOrNull()
+    val pin = options.pinnedServer
+    val ranked = PlayerRules.rank(found, home, order, pin, remembered) { known[it] }
+    val best = ranked.first()
+    reason(when {
+        order == SourceOrder.SERVER && best.serverId == pin -> "指定服务器"
+        best.serverId == remembered -> "上次选择"
+        order == SourceOrder.QUALITY && best.serverId == home -> "当前服务器 · 画质优先"
+        order == SourceOrder.SERVER -> "指定服务器不可用 · 按画质"
+        order == SourceOrder.SPEED -> if (known[best.serverId] == null) "线路未测速 · 按画质" else "线路表现"
+        order == SourceOrder.BITRATE && (best.source.bitrate ?: 0L) > 0L -> "高码率"
+        order == SourceOrder.HDR && PlayerRules.range(best.source) != "SDR" -> PlayerRules.range(best.source)
+        order == SourceOrder.SUBTITLE && PlayerRules.preferredSubtitle(best.source, false) -> "中文字幕"
+        order == SourceOrder.BILINGUAL && PlayerRules.preferredSubtitle(best.source, true) -> "双语字幕"
+        else -> "综合画质"
+    })
+    return ranked
 }
 
-/** How far away the server was when its lines were last measured: the line in use, else the nearest. */
-internal fun EngineBrowser.latencyOf(server: String) =
-    store.server(server)?.let { r -> r.lines.firstOrNull { it.id == r.activeLineId }?.latencyMs ?: r.lines.mapNotNull { it.latencyMs }.minOrNull() }
+/** Keep observed stalls separate from the displayed ping. An unmeasured fixed route never borrows a backup's RTT. */
+internal data class LineSample(val lineId: String, val at: Long, val startupMs: Int, val stalls: Int) {
+    fun fresh(line: String, now: Long) = lineId == line && now - at in 0..600_000L
+}
+
+internal fun EngineBrowser.sampleLine(server: String, lineId: String, startupMs: Long?) {
+    val now = System.nanoTime() / 1_000_000
+    val old = lineSamples[server]?.takeIf { it.fresh(lineId, now) }
+    val stalls = old?.stalls ?: 0
+    lineSamples[server] = LineSample(lineId, now, startupMs?.coerceIn(0, 30_000)?.toInt() ?: old?.startupMs ?: 0,
+        if (startupMs == null) minOf(5, stalls + 1) else stalls / 2)
+}
+
+private fun EngineBrowser.lineCost(server: String, recent: Boolean): Int? {
+    val line = store.server(server)?.let { uniffi.viora_engine.bestLine(it) } ?: return null
+    val sample = lineSamples[server]?.takeIf { recent && it.fresh(line.id, System.nanoTime() / 1_000_000) }
+        ?: return line.latencyMs
+    val cost = (line.latencyMs ?: sample.startupMs).toLong() + maxOf(0, sample.startupMs - 1_000) / 4 + sample.stalls * 500L
+    return cost.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+}
+
+internal fun EngineBrowser.latencyOf(server: String) = lineCost(server, false)
 
 internal suspend fun EngineBrowser.setFavorite(o: ServerItem, favorite: Boolean) = on(o.serverId).setFavorite(o.item.id, favorite)
 

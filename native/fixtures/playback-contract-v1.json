@@ -14,7 +14,7 @@
           {"order":"server", "pinned":"A", "preferred":"B"}
         ]
       },
-      "expected":[["B","A","C"],["C","B","A"],["B","A","C"]]
+      "expected":[["B","A","C"],["C","B","A"],["A","B","C"]]
     },
     "resumeMs": {
       "input":[

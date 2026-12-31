@@ -378,7 +378,7 @@ internal sealed partial class ShellWindow
                 await engine.Preload(first, engine.ResumeAt([first], first), stop.Token);
             }
         }
-        catch (Exception e) when (e is EngineException or InvalidOperationException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
+        catch (Exception e) when (e is EngineException or InvalidOperationException or FormException or TimeoutException) { Viora.WinUI.Mpv.MpvTrace.Write($"preload: {e.GetType().Name}"); }
         finally { if (ReferenceEquals(stop, _homeWarm)) _homeWarm = null; }
     }
 
@@ -465,15 +465,15 @@ internal sealed partial class ShellWindow
 
     private bool _openingStream;
 
-    private async Task PlayOnEngine(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = true)
+    private async Task PlayOnEngine(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = true, bool manual = false)
     {
-        if (await PrepareStream(selected, sourceId, atMs, ask) is { } stream)
+        if (await PrepareStream(selected, sourceId, atMs, ask, manual: manual) is { } stream)
             OpenServerPlayer(stream);
     }
 
     // Resolution may take seconds. Neither the current login nor its player is
     // touched until the caller explicitly adopts the returned stream.
-    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false, DownloadEntry? requested = null, MediaSource? previous = null)
+    private async Task<ServerStream?> PrepareStream(ServerItem selected, string? sourceId = null, long? atMs = null, bool ask = false, bool nextEpisode = false, DownloadEntry? requested = null, MediaSource? previous = null, bool refresh = false, string? lineId = null, bool manual = false)
     {
         var started = Environment.TickCount64;
         if (_exiting) return null;
@@ -491,7 +491,7 @@ internal sealed partial class ShellWindow
         PlaybackSession? session = null;
         try
         {
-            var local = await engine.LocalPlayback(selected, sourceId, atMs, requested);
+            var local = refresh ? null : await engine.LocalPlayback(selected, sourceId, atMs, requested);
             if (local is not null)
             {
                 try
@@ -504,7 +504,7 @@ internal sealed partial class ShellWindow
                 finally { local?.Restored?.Dispose(); }
             }
             if (Cancelled()) return null;
-            session = await engine.Versions(selected, allowSide: true, nextEpisode: nextEpisode);
+            session = await engine.Versions(selected, allowSide: true, nextEpisode: nextEpisode, refresh: refresh, lineId: lineId);
             if (Cancelled()) return null;
             HomeQuality(home, selected.ServerId, selected.Item, session.Sources);
             if (ask && sourceId is null && session.Sources.Length > 1 && !Watched)
@@ -527,8 +527,10 @@ internal sealed partial class ShellWindow
                 }
                 if (Cancelled() || !origin.IsLoaded || !ReferenceEquals(origin.XamlRoot, root) || list.SelectedIndex < 0) return null;
                 sourceId = session.Sources[list.SelectedIndex].Id;
+                manual = true;
             }
             if (nextEpisode) sourceId ??= PlayerRules.EpisodeSourceId(previous, session.Sources);
+            session.ExplicitVersion = manual;
             var playback = await engine.Open(session, sourceId, atMs);
             if (Cancelled()) return null;
             var url = new Uri(await session.VideoAddress(playback));
@@ -565,7 +567,7 @@ internal sealed partial class ShellWindow
             : session is not null ? engine.SourcesHere(session) : [];
         var agent = engine.PlayerUserAgent(server);
         var stream = new ServerStream(url, PlayerRules.Title(item), playback.StartMs, engine.BeginPlayback(playback),
-            at => PrepareStream(new ServerItem(server, item), source.Id, at, requested: playback.Download),
+            at => PrepareStream(new ServerItem(server, item), source.Id, at, requested: playback.Download, manual: session?.ExplicitVersion == true),
             session is null ? null : async at =>
             {
                 var fallback = await engine.Transcoded(playback, at);
@@ -583,10 +585,15 @@ internal sealed partial class ShellWindow
                 Playback = playback,
                 Sources = sources,
                 Listed = ListedSources,
-                PrepareSource = option => PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0),
-                PrepareEpisode = episode => engine.AllowsPlayback(playback)
-                    ? PrepareStream(new ServerItem(server, episode), nextEpisode: true, previous: source) : Task.FromResult<ServerStream?>(null),
-                Picture = episode => EngineImages.File(server, episode, HomePosterWidth),
+                Reopen = session is null ? null : line => PrepareStream(new ServerItem(server, item), source.Id, 0, refresh: true, lineId: line, manual: session.ExplicitVersion),
+                PrepareSource = option => engine.SourceAllowed(option, server)
+                    ? PrepareStream(new ServerItem(option.ServerId, option.Item), option.Source.Id, 0, manual: true)
+                    : Task.FromException<ServerStream?>(new FormException("片源账号或可见性已变更，请重新选择")),
+                PrepareEpisode = episode => engine.AllowsPlayback(playback) && engine.EpisodeAllowed(episode, server)
+                    ? PrepareStream(new ServerItem(episode.ServerId, episode.Item), nextEpisode: true, previous: source)
+                    : Task.FromException<ServerStream?>(new FormException("剧集来源已变更，请重新选择")),
+                Picture = episode => engine.EpisodeAllowed(episode, server)
+                    ? EngineImages.File(episode.ServerId, episode.Item, HomePosterWidth) : Task.FromResult<string?>(null),
                 Segments = duration => engine.Segments(playback, duration),
                 Subtitles = language => OnlineSubtitlesFor(playback, language),
                 Previews = () => engine.PreviewsOf(playback),

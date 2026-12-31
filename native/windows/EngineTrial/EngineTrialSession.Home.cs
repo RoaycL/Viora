@@ -48,10 +48,10 @@ internal sealed partial class EngineTrialSession
     public async Task<IReadOnlyList<ServerItem>> ContinueWatching(Action<IReadOnlyList<ServerItem>>? partial = null,
         Task<bool>? homeReady = null, Action<int>? missed = null)
     {
-        IReadOnlyList<ServerItem> Sort(ServerFeed feed) => PlayerRules.OncePerTitle(Newest(feed), ContinueLimit);
-        var feed = await Everywhere(FeedKind.History, ReadHistory, partial is null ? null : f => partial(Sort(f)), homeReady);
+        IReadOnlyList<ServerItem> Sort(ServerItem[] feed) => PlayerRules.OncePerTitle(Newest(feed), ContinueLimit);
+        var feed = await Everywhere(FeedKind.History, ReadHistory, Sort, partial, homeReady);
         missed?.Invoke(feed.Missed.Count);
-        return Sort(feed);
+        return feed.Items;
     }
 
     /// <summary>

@@ -33,7 +33,7 @@ fn late_alias_and_duplicate_preserve_kind_and_arrival_order() {
     }
     assert_eq!(
         group_titles(&items).unwrap(),
-        [vec![0, 1, 2], vec![4], vec![5]]
+        [vec![0, 1], vec![2], vec![4], vec![5]]
     );
     items[0].ids[0] = Some(" ");
     assert!(group_titles(&items).is_err());
@@ -60,7 +60,10 @@ fn complete_id_path_matches_alias_path_on_duplicates_across_scopes() {
                 ..sample(&ids[pick(6)], &ids[pick(5)], None)
             })
             .collect();
-        assert_eq!(group_titles(&rows).unwrap(), group_by_alias(&rows, true));
+        assert_eq!(
+            group_titles(&rows).unwrap(),
+            group_by_alias(&rows, true, &[])
+        );
     }
 }
 
@@ -87,13 +90,16 @@ fn benchmark_grouping() {
                 )
             })
             .collect();
-        assert_eq!(group_by_alias(&rows, true), group_titles(&rows).unwrap());
+        assert_eq!(
+            group_by_alias(&rows, true, &[]),
+            group_titles(&rows).unwrap()
+        );
         let mut samples = [Vec::with_capacity(11), Vec::with_capacity(11)];
         for round in 0..11 {
             for variant in [round % 2, 1 - round % 2] {
                 let now = Instant::now();
                 if variant == 0 {
-                    black_box(group_by_alias(&rows, true));
+                    black_box(group_by_alias(&rows, true, &[]));
                 } else {
                     black_box(group_titles(&rows).unwrap());
                 }
@@ -116,7 +122,7 @@ fn benchmark_grouping() {
 }
 
 // Scan accepted copies in arrival order, independent of the production index.
-// A missing TMDB can bridge aliases on *different* copies of the same group.
+// No accepted copy may conflict, even when an intermediate copy has no ID.
 #[test]
 fn mixed_alias_results_match_an_ordered_scan_in_both_duplicate_modes() {
     let values = ["a", "b", "c", "d", "e", "f", "g", "h"];
@@ -141,11 +147,29 @@ fn mixed_alias_results_match_an_ordered_scan_in_both_duplicate_modes() {
             let mut accepted = Vec::<(usize, usize)>::new();
             for (i, row) in rows.iter().enumerate() {
                 let g = row
-                    .keys()
+                    .keys("")
                     .find_map(|key| {
                         accepted.iter().find_map(|&(j, g)| {
-                            (rows[j].keys().any(|k| k == key)
-                                && groups[g].iter().any(|&x| row.matches(&rows[x])))
+                            if !rows[j].keys("").any(|k| k == key) {
+                                return None;
+                            }
+                            let mut strong = false;
+                            for &x in &groups[g] {
+                                for (a, b) in row.ids.into_iter().zip(rows[x].ids) {
+                                    if let (Some(left), Some(right)) = (a, b) {
+                                        if left != right {
+                                            return None;
+                                        }
+                                        strong = true;
+                                    }
+                                }
+                            }
+                            (strong
+                                || groups[g].iter().all(|&x| {
+                                    row.year
+                                        .zip(rows[x].year)
+                                        .is_none_or(|(a, b)| a.abs_diff(b) <= 1)
+                                }))
                             .then_some(g)
                         })
                     })
@@ -161,7 +185,7 @@ fn mixed_alias_results_match_an_ordered_scan_in_both_duplicate_modes() {
                 groups[g].push(i);
                 accepted.push((i, g));
             }
-            assert_eq!(group(&rows, local), groups);
+            assert_eq!(group(&rows, local, &[]), groups);
         }
     }
 }
