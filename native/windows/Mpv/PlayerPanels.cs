@@ -355,7 +355,8 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         var s = option.Source;
         var resolution = PlayerRules.Resolution(s);
         var range = PlayerRules.Video(s) is null ? "" : PlayerRules.Range(s);
-        var restart = !current && !VioraEngineMethods.CompatibleResume(_position, _runtime, option.RuntimeMs);
+        var differs = !current && !VioraEngineMethods.CompatibleResume(_position, _runtime, option.RuntimeMs);
+        var restart = differs && !PlayerRules.FitsIn(_position, option.RuntimeMs);
 
         var top = new Grid { ColumnSpacing = 10, Height = 30 };
         top.ColumnDefinitions.Add(new ColumnDefinition());
@@ -365,9 +366,9 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
         if (resolution != "未知") badges.Children.Add(PlayerUi.Badge(resolution, 0xFFFFFFFF));
         if (range.Length > 0) badges.Children.Add(PlayerUi.RangeBadge(range));
         top.Children.Add(badges);
-        // Only this panel knows the lengths differ: the stable app said so after the switch.
+        // Only this panel knows the lengths differ. A hand-picked version keeps the time unless it ends before it.
         var warning = PlayerUi.Text(17, color: PlayerUi.Warn);
-        warning.Text = restart ? "从头播放" : "";
+        warning.Text = restart ? "从头播放" : differs ? "时长不同" : "";
         warning.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(warning, 1);
         top.Children.Add(warning);
@@ -417,7 +418,7 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
             BorderThickness = new Thickness(1.5), Margin = new Thickness(0, 0, 8, 0),
         };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(card,
-            $"{resolution} {range} {name.Text} {size} {rate}{(current ? "，正在播放" : restart ? "，从头播放" : "")}");
+            $"{resolution} {range} {name.Text} {size} {rate}{(current ? "，正在播放" : restart ? "，从头播放" : differs ? "，时长不同，接着当前进度播放" : "")}");
         void Paint(bool on)
         {
             card.BorderBrush = PlayerUi.Brush(on ? 0xE6FFFFFFu : current ? 0x99FFFFFFu : 0x1AFFFFFFu);
