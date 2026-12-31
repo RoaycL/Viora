@@ -1052,6 +1052,10 @@ impl EmbyClient {
         ))
     }
 
+    /// Titles a server may add while one catalog read pages through it. A
+    /// total that keeps climbing past this is not a scan settling down.
+    pub(crate) const MAX_GROWTH: i32 = 1000;
+
     pub async fn library_items(&self, library_id: &str) -> Result<Vec<MediaItem>, Error> {
         self.catalog(vec![("ParentId", library_id.to_owned())])
             .await
@@ -1096,12 +1100,14 @@ impl EmbyClient {
         let favorites = query
             .iter()
             .any(|(k, v)| *k == "Filters" && v == "IsFavorite");
+        let incremental = query.iter().any(|(k, _)| *k == "MinDateLastSaved");
         let max_rows = if favorites {
             catalog::MAX_ROWS
         } else {
             catalog::MAX_LIBRARY_ROWS
         };
         let (mut offset, mut expected) = (0, -1);
+        let (mut repeated, mut grown_by) = (0u32, 0i32);
         loop {
             query.push(("StartIndex", offset.to_string()));
             let page = self
@@ -1137,10 +1143,19 @@ impl EmbyClient {
             let count = i32::try_from(rows.len()).unwrap_or(i32::MAX);
             let next = match total {
                 Some(total) => {
+                    // Results are newest first, so a title the server adds while
+                    // we page (a library scan, a metadata save) lands in front and
+                    // only pushes rows down: the next page repeats the last row,
+                    // which is skipped below, and nothing is missed. A shrinking
+                    // total pulls rows up past us and still fails.
+                    let grew = expected >= 0
+                        && total > expected
+                        && grown_by + (total - expected) <= Self::MAX_GROWTH;
+                    let known = if grew { total } else { expected };
                     let checked = if favorites {
-                        catalog::next_page_sized(200, offset, expected, total, count, limit)
+                        catalog::next_page_sized(200, offset, known, total, count, limit)
                     } else {
-                        catalog::next_library_page(offset, expected, total, count)
+                        catalog::next_library_page(offset, known, total, count)
                     };
                     checked.map_err(|_| {
                         invalid(match total {
@@ -1161,6 +1176,7 @@ impl EmbyClient {
                 }
                 None => return Err(invalid("missing_total")),
             };
+            let repeated_before = repeated;
             for row in rows {
                 match row.kind.as_deref() {
                     Some("Movie" | "Series") => {}
@@ -1168,13 +1184,45 @@ impl EmbyClient {
                     _ => return Err(invalid("unexpected_media_type")),
                 }
                 let item = parse_item(row).ok_or_else(|| invalid("missing_id"))?;
+                // A row pushed across a page boundary, or one title listed by
+                // two overlapping libraries in an account-wide query.
                 if !seen.insert(item.id.clone()) {
-                    return Err(invalid("duplicate_id"));
+                    repeated += 1;
+                    continue;
                 }
                 item.charge_catalog(&mut bytes)?;
                 items.push(item);
             }
-            let Some(start) = next else { return Ok(items) };
+            if expected >= 0 {
+                grown_by += total.unwrap_or(expected).saturating_sub(expected).max(0);
+            }
+            // A server that ignores StartIndex repeats whole pages. A snapshot
+            // (library, favorites) only tolerates as many repeats as titles the
+            // server added meanwhile; an incremental read never deletes, so an
+            // overlap across libraries is fine there.
+            let page_repeated = repeated - repeated_before;
+            if count > 0
+                && i64::from(page_repeated) == i64::from(count)
+                && page_repeated as i64 > i64::from(grown_by)
+            {
+                return Err(invalid("repeated_page"));
+            }
+            if !incremental && i64::from(repeated) > i64::from(grown_by) {
+                return Err(invalid("duplicate_id"));
+            }
+            let Some(start) = next else {
+                if repeated > 0 || grown_by > 0 {
+                    crate::log::emit(
+                        crate::log::Level::Info,
+                        &format!(
+                            "{} Items stage=done rows={} repeated={repeated} grownBy={grown_by}",
+                            self.provider(),
+                            items.len()
+                        ),
+                    );
+                }
+                return Ok(items);
+            };
             expected = total.unwrap_or(expected);
             offset = start;
         }

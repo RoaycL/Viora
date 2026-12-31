@@ -213,12 +213,12 @@ async fn rejected_catalog_page_logs_only_the_numeric_shape_and_reason() {
 async fn incomplete_or_inconsistent_pages_never_look_like_a_library() {
     type Case = fn(usize) -> (u16, String);
     let cases: [(Case, Error); 5] = [
-        // Total changes between pages.
+        // Total shrinks between pages: rows moved up past the cursor.
         (
             |start| {
                 (
                     200,
-                    json!({"Items": [item(&format!("a{start}"))], "TotalRecordCount": 2 + start})
+                    json!({"Items": [item(&format!("a{start}"))], "TotalRecordCount": 3 - start})
                         .to_string(),
                 )
             },
@@ -269,6 +269,69 @@ async fn incomplete_or_inconsistent_pages_never_look_like_a_library() {
         let e = client.library_items("lib").await.unwrap_err();
         assert!(e.same_kind(&expected), "{e}");
     }
+}
+
+fn ids(items: &[viora_engine::models::MediaItem]) -> Vec<&str> {
+    items.iter().map(|i| i.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn a_title_added_while_paging_shifts_rows_without_failing_the_read() {
+    // Newest first: "d" arrives in front after the first page, so the second
+    // page repeats "b". Nothing older is missed; "d" waits for the next sync.
+    let (base, _) = serve(Box::new(|seen| {
+        let reply = match query(&seen.target, "StartIndex").as_deref() {
+            Some("0") => json!({"Items": [item("c"), item("b")], "TotalRecordCount": 3}),
+            _ => json!({"Items": [item("b"), item("a")], "TotalRecordCount": 4}),
+        };
+        (200, reply.to_string())
+    }));
+    let client = signed_in(ServerKind::Emby, &base);
+    let items = client.library_items("lib").await.unwrap();
+    assert_eq!(ids(&items), ["c", "b", "a"]);
+}
+
+#[tokio::test]
+async fn a_library_snapshot_rejects_repeats_the_total_does_not_explain() {
+    let (base, _) = serve(Box::new(|seen| {
+        let reply = match query(&seen.target, "StartIndex").as_deref() {
+            Some("0") => json!({"Items": [item("c"), item("b")], "TotalRecordCount": 4}),
+            _ => json!({"Items": [item("b"), item("a")], "TotalRecordCount": 4}),
+        };
+        (200, reply.to_string())
+    }));
+    let client = signed_in(ServerKind::Emby, &base);
+    let err = client.library_items("lib").await.unwrap_err().to_string();
+    assert!(err.contains("reason=duplicate_id"), "{err}");
+}
+
+#[tokio::test]
+async fn an_incremental_read_skips_a_title_listed_twice() {
+    // Account-wide queries list a title once per library that holds it.
+    let (base, _) = serve(Box::new(|seen| {
+        let reply = match query(&seen.target, "StartIndex").as_deref() {
+            Some("0") => json!({"Items": [item("a"), item("b")], "TotalRecordCount": 4}),
+            _ => json!({"Items": [item("b"), item("c")], "TotalRecordCount": 4}),
+        };
+        (200, reply.to_string())
+    }));
+    let client = signed_in(ServerKind::Emby, &base);
+    let items = client.changed_since(0).await.unwrap();
+    assert_eq!(ids(&items), ["a", "b", "c"]);
+}
+
+#[tokio::test]
+async fn a_server_that_ignores_start_index_is_rejected() {
+    let (base, log) = serve(Box::new(|_| {
+        (
+            200,
+            json!({"Items": [item("a"), item("b")], "TotalRecordCount": 4}).to_string(),
+        )
+    }));
+    let client = signed_in(ServerKind::Emby, &base);
+    let err = client.changed_since(0).await.unwrap_err().to_string();
+    assert!(err.contains("reason=repeated_page"), "{err}");
+    assert_eq!(log.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
