@@ -16,6 +16,7 @@ internal static class AggregationTest
         public int FailuresC;
         public volatile bool RejectC = true;
         public volatile bool RejectSeries, MissingSeason, ExtraCopy, SameEpisode;
+        public volatile TaskCompletionSource? HoldEpisodesB;
 
         public async Task Respond(string name, HttpListenerContext context)
         {
@@ -65,6 +66,7 @@ internal static class AggregationTest
             }
             else if (path == $"/Shows/{show}/Episodes")
             {
+                if (name == "B" && HoldEpisodesB is { } hold) await hold.Task;
                 if (name == "A" && MissingSeason) { context.Response.StatusCode = 503; return; }
                 int[] numbers = name == "A" ? [1, 3] : name == "B" ? [MissingSeason || SameEpisode ? 1 : 2] : [];
                 reply = new
@@ -171,6 +173,19 @@ internal static class AggregationTest
                 "a failed first-season request cannot turn the next season into the next episode");
             fixture.MissingSeason = false;
             check((await trial.PlaybackQueue(stream)).Next?.Is(b, "epB2") == true, "the missing season is recoverable");
+
+            // A slow library must not hold back this server's own episodes in 选集.
+            fixture.HoldEpisodesB = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var first = new TaskCompletionSource<EpisodeQueue>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var slow = trial.PlaybackQueue(stream, early: q => first.TrySetResult(q));
+            var shown = await first.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            check(!slow.IsCompleted && shown.Incomplete && shown.Next is null &&
+                shown.Items.Select(e => e.Item.Id).SequenceEqual(["epA1", "epA3"]),
+                "own episodes show before a slow library answers, without a next episode across the gap");
+            fixture.HoldEpisodesB.TrySetResult();
+            fixture.HoldEpisodesB = null;
+            var whole = await slow;
+            check(!whole.Incomplete && whole.Next?.Is(b, "epB2") == true, "the slow library's episode joins the queue when it answers");
 
             var groups = await trial.SearchEverywhere("Conflict");
             check(groups.Count == 2 && groups.Any(g => g.Copies.Length == 2 && g.Copies.All(x => x.Item.TmdbId == "100")),

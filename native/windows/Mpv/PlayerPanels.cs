@@ -432,49 +432,78 @@ internal sealed class PlayerSourcesPanel : PlayerPanel
 internal sealed class PlayerEpisodesPanel : PlayerPanel
 {
     private QueueEpisode? _current;
-    private bool _incomplete;
+    private bool _incomplete, _pending, _done;
     private readonly Action<QueueEpisode> _pick;
     private readonly Func<QueueEpisode, Task<string?>>? _picture;
     private QueueEpisode[] _episodes = [];
     private int? _season;
 
-    public PlayerEpisodesPanel(Task<EpisodeQueue> episodes, Func<QueueEpisode, Task<string?>>? picture, Action<QueueEpisode> pick) : base(310, 230)
+    // sofar: episodes already known (this server's own, or the last try), shown at once
+    // while the other libraries are still being asked.
+    public PlayerEpisodesPanel(Task<EpisodeQueue> episodes, EpisodeQueue? sofar, Func<QueueEpisode, Task<string?>>? picture,
+        Action<QueueEpisode> pick) : base(310, 230)
     {
         (_picture, _pick) = (picture, pick);
         if (!episodes.IsCompletedSuccessfully)
         {
-            Head("选集", []);
-            Cards(Enumerable.Range(0, 7).Select(_ => Skeleton()).ToList(), -1);
+            if (sofar is not null) Early(sofar);
+            else
+            {
+                Head("选集", []);
+                Cards(Enumerable.Range(0, 7).Select(_ => Skeleton()).ToList(), -1);
+            }
         }
         _ = Load(episodes);
     }
 
+    /// <summary>A first look while other libraries are still answering. Ignored once the whole list is in.</summary>
+    public void Early(EpisodeQueue sofar)
+    {
+        if (_done || sofar.Items.Length == 0) return;
+        var same = _pending && Same(sofar);
+        (_episodes, _current, _incomplete, _pending) = (sofar.Items, sofar.Current, false, true);
+        Show(cards: !same);
+    }
+
+    private bool Same(EpisodeQueue queue) => queue.Current == _current && queue.Items.SequenceEqual(_episodes);
+
     private async Task Load(Task<EpisodeQueue> episodes)
     {
-        try
-        {
-            var result = await episodes;
-            (_episodes, _current, _incomplete) = (result.Items, result.Current, result.Incomplete);
-        }
+        EpisodeQueue result;
+        try { result = await episodes; }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
+            _done = true;
+            if (_pending)
+            {
+                // Keep what is already on screen; say the rest didn't come.
+                (_pending, _incomplete) = (false, true);
+                Show(cards: false);
+                return;
+            }
             Head("获取集列表失败", []);
             Cards([], -1);
             return;
         }
-        Show();
+        _done = true;
+        // Other libraries usually only fill gaps: don't rebuild cards (and lose the scroll
+        // position) when nothing changed.
+        var same = _pending && Same(result);
+        (_episodes, _current, _incomplete, _pending) = (result.Items, result.Current, result.Incomplete, false);
+        Show(cards: !same);
     }
 
-    private void Show()
+    private void Show(bool cards = true)
     {
         var seasons = PlayerRules.Seasons(_episodes.Select(e => e.Item));
         var current = _current;
         int? season = _season ?? (current is null ? seasons.Length > 0 ? seasons[0] : null : current.Season);
         var shown = _episodes.Where(e => (e.Season) == season).ToList();
-        var count = _incomplete ? $"已找到 {shown.Count} 集 · 部分服务器未响应，重新打开可重试" : $"共 {shown.Count} 集";
+        var count = _pending ? $"共 {shown.Count} 集 · 正在查找其他媒体库"
+            : _incomplete ? $"已找到 {shown.Count} 集 · 部分服务器未响应，重新打开可重试" : $"共 {shown.Count} 集";
         Head(seasons.Length > 1 ? $"选集 · {count}" : $"选集{(season is { } s ? " · " + PlayerRules.SeasonLabel(s) : "")} · {count}",
             seasons.Length > 1 ? seasons.Select(n => (PlayerRules.SeasonLabel(n), n == season, (Action)(() => { _season = n; Show(); }))) : []);
-        Cards(shown.Select(Card).ToList(), Math.Max(0, shown.FindIndex(e => e == _current)));
+        if (cards) Cards(shown.Select(Card).ToList(), Math.Max(0, shown.FindIndex(e => e == _current)));
     }
 
     protected override void NextGroup(int way)
