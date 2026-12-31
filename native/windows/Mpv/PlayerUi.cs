@@ -389,24 +389,29 @@ internal static class PlayerUi
         return words;
     }
 
-    /// <summary>「弹」 in a ring; a slash across it while danmaku is off.</summary>
+    private static Grid DanmakuFrame(uint color)
+    {
+        var word = Text(19, bold: true, color: color);
+        word.Text = "弹";
+        word.HorizontalAlignment = HorizontalAlignment.Center;
+        return new Grid
+        {
+            Width = 44, Height = 40, IsHitTestVisible = false,
+            Children = { new Border { Width = 34, Height = 31, CornerRadius = new CornerRadius(7), BorderBrush = Brush(color), BorderThickness = new Thickness(2.2), Child = word } },
+        };
+    }
+
+    /// <summary>「弹」 in a rounded frame; a slash across it while danmaku is off.</summary>
     public static UIElement DanmakuGlyph(bool on, bool hover)
     {
         var color = hover ? Ink : 0xFFFFFFFF;
-        var word = Text(14, bold: true, color: color);
-        word.Text = "弹";
-        word.HorizontalAlignment = HorizontalAlignment.Center;
-        var glyph = new Grid { Width = 36, Height = 36, IsHitTestVisible = false };
-        glyph.Children.Add(new Border
-        {
-            Width = 26, Height = 26, CornerRadius = new CornerRadius(13), BorderBrush = Brush(color), BorderThickness = new Thickness(2), Child = word,
-        });
+        var glyph = DanmakuFrame(color);
         if (!on)
         {
             glyph.Children.Add(new Border
             {
-                Width = 34, Height = 2.6, CornerRadius = new CornerRadius(1.3), Background = Brush(color),
-                BorderBrush = Brush(hover ? 0xFFFFFFFF : Ink), BorderThickness = new Thickness(0.6),
+                Width = 46, Height = 4.4, CornerRadius = new CornerRadius(2.2), Background = Brush(color),
+                BorderBrush = Brush(hover ? 0xFFFFFFFF : Ink), BorderThickness = new Thickness(1),
                 VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
                 RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5), RenderTransform = new RotateTransform { Angle = -45 },
             });
@@ -414,29 +419,19 @@ internal static class PlayerUi
         return glyph;
     }
 
-    /// <summary>「弹」 in a rounded frame with a gear on its corner: the 弹幕设置 button beside the on/off one.</summary>
+    /// <summary>The same frame with a gear on its corner: the 弹幕设置 button beside the on/off one.</summary>
     public static UIElement DanmakuSettingsGlyph(bool hover)
     {
         var color = hover ? Ink : 0xFFFFFFFF;
-        var word = Text(14, bold: true, color: color);
-        word.Text = "弹";
-        word.HorizontalAlignment = HorizontalAlignment.Center;
+        var glyph = DanmakuFrame(color);
         // The disc under the gear keeps it apart from the frame.
-        var gear = new Border
+        glyph.Children.Add(new Border
         {
-            Width = 19, Height = 19, CornerRadius = new CornerRadius(9.5), Background = Brush(hover ? 0xFFFFFFFF : Ink),
+            Width = 21, Height = 21, CornerRadius = new CornerRadius(10.5), Background = Brush(hover ? 0xFFFFFFFF : Ink),
             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
-            Child = PlayerIcons.Create(PlayerIcons.Settings, 17, Brush(color)),
-        };
-        return new Grid
-        {
-            Width = 36, Height = 36, IsHitTestVisible = false,
-            Children =
-            {
-                new Border { Width = 28, Height = 26, CornerRadius = new CornerRadius(6), BorderBrush = Brush(color), BorderThickness = new Thickness(2), Child = word },
-                gear,
-            },
-        };
+            Child = PlayerIcons.Create(PlayerIcons.SettingsFilled, 19, Brush(color)),
+        });
+        return glyph;
     }
 
     /// <summary>A thin line between groups of bar buttons.</summary>
