@@ -415,10 +415,11 @@ internal sealed partial class ShellWindow
                                 mpv.ShotShowChrome();
                                 await Shot("5b-player", 1, mpv);
                                 Note($"player state: {mpv.ShotState}");
-                                foreach (var view in new[] { "more", "picture", "subtitles", "audio", "danmaku", "sources", "info", "seek", "slider", "subtitle-position" })
+                                foreach (var view in new[] { "more", "picture", "subtitles", "audio", "danmaku", "sources", "info", "seek", "slider", "subtitle-position",
+                                    "more>音轨", "more>字幕", "more>弹幕", "more>倍速", "more>倍速>1.5x", "more>画面比例" })
                                 {
                                     mpv.ShotOpen(view);
-                                    await Shot($"5b-player-{view}", 2, mpv);
+                                    await Shot($"5b-player-{view.Replace('>', '-')}", 2, mpv);
                                 }
                                 mpv.ShotOpen("slider-done");
                                 var probe = await mpv.ShotProbe(Path.Combine(dir, "5c-mpv-frame.bmp"));
